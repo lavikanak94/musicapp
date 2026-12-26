@@ -86,23 +86,28 @@ object NewPipeStreamResolver {
     suspend fun resolveAudioStream(videoId: String): ResolvedStream? = resolveAudioStreams(videoId).firstOrNull()
 
     fun probeRangeCode(urlStr: String, headers: StreamHttpHeaders): Int {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 4_500
-                readTimeout = 4_500
-                setRequestProperty("User-Agent", headers.userAgent)
-                if (headers.origin.isNotEmpty()) setRequestProperty("Origin", headers.origin)
-                if (headers.referer.isNotEmpty()) setRequestProperty("Referer", headers.referer)
-                setRequestProperty("Range", "bytes=1048576-1052671")
+        fun singleProbe(range: String): Int {
+            var conn: HttpURLConnection? = null
+            return try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 4_500
+                    readTimeout = 4_500
+                    setRequestProperty("User-Agent", headers.userAgent)
+                    if (headers.origin.isNotEmpty()) setRequestProperty("Origin", headers.origin)
+                    if (headers.referer.isNotEmpty()) setRequestProperty("Referer", headers.referer)
+                    setRequestProperty("Range", range)
+                }
+                conn.responseCode
+            } catch (_: Throwable) {
+                -1
+            } finally {
+                conn?.disconnect()
             }
-            conn.responseCode
-        } catch (_: Throwable) {
-            -1
-        } finally {
-            conn?.disconnect()
         }
+        val head = singleProbe("bytes=0-2047")
+        if (head != 206 && head != 200) return head
+        return singleProbe("bytes=1048576-1052671")
     }
 
     private class SimpleHttpDownloader : Downloader() {

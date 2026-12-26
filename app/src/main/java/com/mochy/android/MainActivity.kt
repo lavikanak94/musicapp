@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
 
             MochyApp(
                 state = state,
+                positionMsFlow = viewModel.positionMsFlow,
                 viewModel = viewModel,
                 hasAudioPermission = hasPermission,
                 onRequestPermission = {

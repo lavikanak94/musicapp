@@ -1,5 +1,6 @@
 package com.mochy.android.ui.glass
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -27,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -35,50 +37,80 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.ui.theme.InterFontFamily
+import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Reusable Liquid Glass surface with rich opaque obsidian tint scrim (prevents scrolled text bleed),
- * directional top-left specular rim highlight, and soft elevation shadow.
+ * Zero-jank crystal-clear Liquid Glass surface matching desktop shaders/liquid_glass.frag:
+ * - Translucent frosted backdrop fill (NO ugly black drop-shadow muddying the translucent center!)
+ * - Soft directional top-left/bottom-right specular bevel & ambient diagonal glass sheen via drawWithCache
+ * - 60/120fps friendly with zero per-card RenderEffect offscreen FBO overhead
  */
 @Composable
 fun LiquidGlassSurface(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 24.dp,
-    tintAlpha: Float = 0.94f,
-    tintColor: Color = Color(0xFF10121A),
-    borderAlpha: Float = 0.24f,
-    elevation: Dp = 14.dp,
+    tintAlpha: Float = 0.50f,
+    tintColor: Color = Color(0xFF161A28),
+    borderAlpha: Float = 0.34f,
+    elevation: Dp = 0.dp, // Kept for signature compatibility; avoids dark rectangle artifact behind translucent glass
+    useShaderChrome: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val fillBrush = Brush.verticalGradient(
-        colors = listOf(
-            tintColor.copy(alpha = (tintAlpha + 0.02f).coerceIn(0f, 1.0f)),
-            tintColor.copy(alpha = tintAlpha.coerceIn(0f, 1.0f)),
-        ),
-    )
     val rimBrush = Brush.linearGradient(
         colors = listOf(
-            Color.White.copy(alpha = borderAlpha * 1.45f),
-            Color.White.copy(alpha = borderAlpha * 0.45f),
-            Color.White.copy(alpha = borderAlpha * 0.85f),
+            Color.White.copy(alpha = (borderAlpha * 1.45f).coerceIn(0f, 0.92f)),
+            Color.White.copy(alpha = (borderAlpha * 0.22f).coerceIn(0f, 0.92f)),
+            Color.White.copy(alpha = (borderAlpha * 0.90f).coerceIn(0f, 0.92f)),
         ),
+        start = Offset.Zero,
+        end = Offset(900f, 600f),
     )
+
     Box(
         modifier = modifier
-            .shadow(elevation = elevation, shape = shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black)
             .clip(shape)
-            .background(fillBrush)
+            .drawWithCache {
+                val rPx = cornerRadius.toPx().coerceAtMost(size.minDimension * 0.5f)
+                val cr = CornerRadius(rPx, rPx)
+                val topBg = tintColor.copy(alpha = (tintAlpha + 0.05f).coerceIn(0f, 0.96f))
+                val botBg = tintColor.copy(alpha = tintAlpha.coerceIn(0f, 0.96f))
+                val glassBg = Brush.verticalGradient(colors = listOf(topBg, botBg))
+                val sheen = Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = if (useShaderChrome) 0.13f else 0.07f),
+                        Color.White.copy(alpha = 0.02f),
+                        Color.Transparent,
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(size.width * 0.72f, size.height * 0.85f),
+                )
+                val innerBevel = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = borderAlpha * 0.35f),
+                        Color.Transparent,
+                    ),
+                    endY = minOf(size.height * 0.45f, 44f),
+                )
+                onDrawBehind {
+                    drawRoundRect(brush = glassBg, cornerRadius = cr)
+                    drawRoundRect(brush = sheen, cornerRadius = cr)
+                    drawRoundRect(brush = innerBevel, cornerRadius = cr, style = Stroke(width = 1.5.dp.toPx()))
+                }
+            }
             .border(width = 1.dp, brush = rimBrush, shape = shape),
         content = content,
     )
@@ -86,7 +118,7 @@ fun LiquidGlassSurface(
 
 data class NavTabItem(
     val label: String,
-    val icon: ImageVector,
+    @param:DrawableRes val iconRes: Int,
 )
 
 @Composable
@@ -101,26 +133,26 @@ fun GlassPillBar(
             .fillMaxWidth()
             .height(62.dp),
         cornerRadius = 31.dp,
-        tintAlpha = 0.99f,
-        tintColor = Color(0xFF0E1017),
-        borderAlpha = 0.24f,
+        tintAlpha = 0.80f,
+        tintColor = Color(0xFF10131D),
+        borderAlpha = 0.36f,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items.forEachIndexed { idx, item ->
                 val selected = idx == selectedIndex
                 val bgColor by animateColorAsState(
-                    if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent,
+                    if (selected) Color.White.copy(alpha = 0.22f) else Color.Transparent,
                     tween(200),
                     label = "tabBg",
                 )
                 val fgColor by animateColorAsState(
-                    if (selected) Color.White else Color.White.copy(alpha = 0.62f),
+                    if (selected) Color.White else Color.White.copy(alpha = 0.68f),
                     tween(200),
                     label = "tabFg",
                 )
@@ -138,10 +170,10 @@ fun GlassPillBar(
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Icon(
-                        imageVector = item.icon,
+                        painter = painterResource(item.iconRes),
                         contentDescription = item.label,
                         tint = fgColor,
-                        modifier = Modifier.size(21.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                     Text(
                         text = item.label,
@@ -157,17 +189,14 @@ fun GlassPillBar(
     }
 }
 
-/**
- * Exact Apple Music–style slim rounded tracking bar (no chunky Material 3 thumb or stop dot).
- * Expands smoothly from 6 dp to 12 dp while dragging/scrubbing.
- */
 @Composable
 fun AppleScrubber(
-    positionMs: Long,
+    positionMsFlow: StateFlow<Long>,
     durationMs: Long,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val positionMs by positionMsFlow.collectAsState()
     val safeDur = durationMs.coerceAtLeast(1L)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
@@ -180,7 +209,7 @@ fun AppleScrubber(
         label = "scrubberHeight",
     )
     val fillAlpha by animateFloatAsState(
-        targetValue = if (dragging) 1.0f else 0.88f,
+        targetValue = if (dragging) 1.0f else 0.90f,
         animationSpec = tween(140),
         label = "fillAlpha",
     )

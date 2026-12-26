@@ -3,23 +3,26 @@ package com.mochy.android.ui.glass
 import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.graphicsLayer
 import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import com.mochy.android.ui.theme.MosaicPalette
 import com.mochy.android.ui.theme.OkLab
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
@@ -32,6 +35,8 @@ uniform float uTime;
 uniform float uScrim;
 uniform float uSharpness;
 uniform float uBeat;
+uniform float uLevel;
+uniform float uBrightness;
 uniform float3 uDeepLab;
 uniform float3 uScrimRgb;
 uniform float2 c0; uniform float2 c1; uniform float2 c2; uniform float2 c3;
@@ -68,13 +73,14 @@ float hash12(float2 p) {
 
 half4 main(float2 fragCoord) {
     float2 uv = fragCoord / max(uRes, float2(1.0));
+    vec2 p_unused;
     float aspect = uRes.x / max(uRes.y, 1.0);
     float t = uTime;
 
     float2 p = uv - 0.5;
     p.x *= aspect;
     p *= 1.0 - 0.025 * sin(t * 0.17) - 0.045 * uBeat;
-    float warp = 0.10;
+    float warp = 0.10 + 0.10 * uLevel;
     p += warp * float2(sin(p.y * 2.6 + t * 0.41), cos(p.x * 2.2 - t * 0.37));
     p += 0.55 * warp * float2(sin((p.x + p.y) * 4.3 - t * 0.63), cos((p.x - p.y) * 3.9 + t * 0.57));
 
@@ -102,21 +108,20 @@ half4 main(float2 fragCoord) {
     float wsum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
     float3 lab = (l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3 + l4 * w4 + l5 * w5 + l6 * w6 + l7 * w7) / max(wsum, 0.0001);
 
-    float coreR = 0.22 + 0.06 * uBeat;
+    float coreR = 0.24 + 0.06 * uBeat;
     float glow = exp(-dmin / (coreR * coreR));
-    lab.x *= 0.70 + 0.38 * glow;
-    float valley = smoothstep(0.18, 0.55, sqrt(dmin));
-    lab = mix(lab, float3(max(0.06, uDeepLab.x * 0.65), uDeepLab.y, uDeepLab.z), valley * 0.55);
-    lab.x *= 0.92 + 0.10 * uBeat;
-    lab.yz *= 0.96;
-    lab.x = min(lab.x, 0.80);
+    lab.x *= 0.74 + 0.38 * glow;
+    float valley = smoothstep(0.22, 0.62, sqrt(dmin));
+    lab = mix(lab, float3(max(0.11, uDeepLab.x * 0.80), uDeepLab.y, uDeepLab.z), valley * 0.42);
+    lab.x *= 0.92 + 0.14 * uLevel + 0.10 * uBeat;
+    lab.yz *= 0.96 + 0.22 * uLevel + 0.08 * uBrightness;
+    lab.x = min(lab.x, 0.82);
 
     float3 rgb = oklabToSrgb(lab);
-    float vig = 1.0 - 0.30 * smoothstep(0.34, 0.98, length((uv - 0.5) * float2(1.08, 1.00)));
+    float vig = 1.0 - 0.26 * smoothstep(0.36, 1.0, length((uv - 0.5) * float2(1.06, 0.98)));
     rgb *= vig;
     rgb = mix(rgb, uScrimRgb * 0.16, clamp(uScrim * 0.68, 0.0, 0.52));
 
-    // Micro-dither eliminates 8-bit gradient banding
     float grain = (hash12(fragCoord + fract(t) * 100.0) - 0.5) / 255.0;
     return half4(clamp(rgb + grain, 0.0, 1.0), 1.0);
 }
@@ -176,6 +181,20 @@ private fun buildPatchTargets(palette: MosaicPalette): List<OkLab> {
     return out
 }
 
+/**
+ * Isolated mutable animation state read strictly inside Canvas's draw lambda
+ * so 30/60fps mosaic motion triggers ZERO Compose tree recompositions!
+ */
+private class MeshClockState(initialLabs: List<OkLab>, initialDeep: OkLab) {
+    val curLabs = Array(8) { initialLabs[it] }
+    var deepCur: OkLab = initialDeep
+    var driftTime: Float = 0f
+    var beatPulse: Float = 0f
+    var level: Float = 0.18f
+    var brightness: Float = 0.15f
+    var frameCounter by mutableIntStateOf(0)
+}
+
 @Composable
 fun MeshBackdrop(
     palette: MosaicPalette,
@@ -189,10 +208,7 @@ fun MeshBackdrop(
     val deepTarget = remember(palette) {
         ArtworkPaletteExtractor.rgbToOklab(palette.deep.red, palette.deep.green, palette.deep.blue)
     }
-    val currentLabs = remember { MutableList(8) { targetLabs[it] } }
-    var deepCur by remember { mutableStateOf(deepTarget) }
-    var driftTime by remember { mutableFloatStateOf(0f) }
-    var beatPulse by remember { mutableFloatStateOf(0f) }
+    val anim = remember { MeshClockState(targetLabs, deepTarget) }
 
     val motionActive = when (ambientMotion) {
         "Static" -> false
@@ -200,62 +216,101 @@ fun MeshBackdrop(
         else -> true
     }
 
-    // 20 fps fixed step — silky, super battery-friendly; still eases color transitions even in Static mode.
-    LaunchedEffect(motionActive, isPlaying, targetLabs) {
-        val stepMs = 50L
-        val dt = stepMs / 1000f
-        val ease = 1f - exp(-dt / 0.35f)
+    LaunchedEffect(motionActive, isPlaying, targetLabs, deepTarget) {
+        var lastNs = 0L
+        var accumNs = 0L
+        // 15 fps draw-only clock matching desktop MeshBackdrop.qml -> silky & zero UI frame starvation!
+        val stepIntervalNs = 66_666_666L
         while (isActive) {
-            if (motionActive) {
-                val speed = if (isPlaying) 0.90f else 0.36f
-                driftTime += dt * speed
-                beatPulse = if (isPlaying) (0.5f + 0.5f * sin(driftTime * 2.1f)) * 0.45f else 0f
-            } else {
-                beatPulse = 0f
+            withFrameNanos { nowNs ->
+                if (lastNs == 0L) {
+                    lastNs = nowNs
+                    return@withFrameNanos
+                }
+                val dtNs = (nowNs - lastNs).coerceIn(0L, 100_000_000L)
+                lastNs = nowNs
+                accumNs += dtNs
+                if (accumNs < stepIntervalNs) return@withFrameNanos
+
+                val dt = (accumNs / 1_000_000_000f).coerceAtMost(0.1f)
+                accumNs = 0L
+                val ease = 1f - exp(-dt / 0.35f)
+                if (motionActive) {
+                    val speed = if (isPlaying) 0.90f else 0.36f
+                    anim.driftTime += dt * speed
+                    anim.beatPulse = if (isPlaying) (0.5f + 0.5f * sin(anim.driftTime * 2.1f)) * 0.45f else 0f
+                    anim.level = if (isPlaying) 0.54f + 0.12f * sin(anim.driftTime * 1.4f) else 0.22f
+                    anim.brightness = if (isPlaying) 0.42f else 0.18f
+                } else {
+                    anim.beatPulse = 0f
+                    anim.level = if (isPlaying) 0.48f else 0.20f
+                    anim.brightness = if (isPlaying) 0.36f else 0.16f
+                }
+                var maxDelta = 0f
+                for (i in 0 until 8) {
+                    val cur = anim.curLabs[i]
+                    val tgt = targetLabs[i]
+                    val nl = cur.l + (tgt.l - cur.l) * ease
+                    val na = cur.a + (tgt.a - cur.a) * ease
+                    val nb = cur.b + (tgt.b - cur.b) * ease
+                    maxDelta = maxOf(maxDelta, abs(nl - cur.l), abs(na - cur.a), abs(nb - cur.b))
+                    anim.curLabs[i] = OkLab(nl, na, nb)
+                }
+                anim.deepCur = OkLab(
+                    anim.deepCur.l + (deepTarget.l - anim.deepCur.l) * ease,
+                    anim.deepCur.a + (deepTarget.a - anim.deepCur.a) * ease,
+                    anim.deepCur.b + (deepTarget.b - anim.deepCur.b) * ease,
+                )
+                anim.frameCounter++
+                if (!motionActive && maxDelta < 0.002f) {
+                    return@withFrameNanos
+                }
             }
-            var maxDelta = 0f
-            for (i in 0 until 8) {
-                val cur = currentLabs[i]
-                val tgt = targetLabs[i]
-                val nl = cur.l + (tgt.l - cur.l) * ease
-                val na = cur.a + (tgt.a - cur.a) * ease
-                val nb = cur.b + (tgt.b - cur.b) * ease
-                maxDelta = maxOf(maxDelta, kotlin.math.abs(nl - cur.l), kotlin.math.abs(na - cur.a), kotlin.math.abs(nb - cur.b))
-                currentLabs[i] = OkLab(nl, na, nb)
-            }
-            deepCur = OkLab(
-                deepCur.l + (deepTarget.l - deepCur.l) * ease,
-                deepCur.a + (deepTarget.a - deepCur.a) * ease,
-                deepCur.b + (deepTarget.b - deepCur.b) * ease,
-            )
-            if (!motionActive && maxDelta < 0.002f) {
-                break
-            }
-            delay(stepMs)
         }
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val shader = remember { RuntimeShader(MESH_AGSL) }
         val brush = remember(shader) { ShaderBrush(shader) }
-        Canvas(modifier = modifier.fillMaxSize()) {
-            val t = driftTime
-            val aspect = (size.width / size.height.coerceAtLeast(1f)).coerceAtLeast(0.25f)
-            shader.setFloatUniform("uRes", size.width, size.height)
-            shader.setFloatUniform("uTime", t)
-            shader.setFloatUniform("uScrim", scrim)
-            shader.setFloatUniform("uSharpness", sharpness)
-            shader.setFloatUniform("uBeat", beatPulse)
-            shader.setFloatUniform("uDeepLab", deepCur.l, deepCur.a, deepCur.b)
-            shader.setFloatUniform("uScrimRgb", palette.deep.red, palette.deep.green, palette.deep.blue)
-            for (i in 0 until 8) {
-                val cx = ORBIT_AMP[i].first * aspect * sin(t * ORBIT_FREQ[i].first + ORBIT_PHASE[i].first)
-                val cy = ORBIT_AMP[i].second * cos(t * ORBIT_FREQ[i].second + ORBIT_PHASE[i].second)
-                shader.setFloatUniform("c$i", cx, cy)
-                val l = currentLabs[i]
-                shader.setFloatUniform("l$i", l.l, l.a, l.b)
+        // Exact match to desktop MeshBackdrop.qml: render mosaic at 1/4 resolution offscreen (16x fewer pixels!),
+        // then let GPU bilinear filter upscale 4x -> eliminates UI frame starvation & jank!
+        Box(
+            modifier = modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize(0.25f)
+                    .graphicsLayer(
+                        compositingStrategy = CompositingStrategy.Offscreen,
+                        scaleX = 4.02f,
+                        scaleY = 4.02f,
+                    ),
+            ) {
+                @Suppress("UNUSED_VARIABLE")
+                val tick = anim.frameCounter
+                val t = anim.driftTime
+                val aspect = (size.width / size.height.coerceAtLeast(1f)).coerceAtLeast(0.25f)
+                val orbitX = maxOf(aspect, 0.72f)
+                val orbitY = if (aspect < 0.72f) 1.24f else 1.0f
+                shader.setFloatUniform("uRes", size.width, size.height)
+                shader.setFloatUniform("uTime", t)
+                shader.setFloatUniform("uScrim", scrim)
+                shader.setFloatUniform("uSharpness", sharpness)
+                shader.setFloatUniform("uBeat", anim.beatPulse)
+                shader.setFloatUniform("uLevel", anim.level)
+                shader.setFloatUniform("uBrightness", anim.brightness)
+                shader.setFloatUniform("uDeepLab", anim.deepCur.l, anim.deepCur.a, anim.deepCur.b)
+                shader.setFloatUniform("uScrimRgb", palette.deep.red, palette.deep.green, palette.deep.blue)
+                for (i in 0 until 8) {
+                    val cx = ORBIT_AMP[i].first * orbitX * sin(t * ORBIT_FREQ[i].first + ORBIT_PHASE[i].first)
+                    val cy = ORBIT_AMP[i].second * orbitY * cos(t * ORBIT_FREQ[i].second + ORBIT_PHASE[i].second)
+                    shader.setFloatUniform("c$i", cx, cy)
+                    val l = anim.curLabs[i]
+                    shader.setFloatUniform("l$i", l.l, l.a, l.b)
+                }
+                drawRect(brush = brush)
             }
-            drawRect(brush = brush)
         }
     } else {
         Canvas(modifier = modifier.fillMaxSize()) {

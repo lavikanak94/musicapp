@@ -1,6 +1,11 @@
 package com.mochy.android.lyrics
 
 import org.json.JSONObject
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.xml.sax.InputSource
+import java.io.StringReader
+import javax.xml.parsers.DocumentBuilderFactory
 
 object LrcParser {
     private val lineTimeRegex = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
@@ -114,6 +119,147 @@ object LrcParser {
     }
 
     fun parseTtml(xml: String, source: String = "TTML"): ParsedLyrics {
+        val doc = runCatching {
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+                isCoalescing = false
+            }
+            factory.newDocumentBuilder().parse(InputSource(StringReader(xml)))
+        }.getOrNull() ?: return parseTtmlFallbackRegex(xml, source)
+
+        var primaryAgent = ""
+        val lines = mutableListOf<LyricLine>()
+        var anyWords = false
+
+        val pNodes = doc.getElementsByTagName("p")
+        for (i in 0 until pNodes.length) {
+            val pEl = pNodes.item(i) as? Element ?: continue
+            val pStart = parseTtmlTime(pEl.getAttribute("begin")) ?: continue
+            val pEnd = parseTtmlTime(pEl.getAttribute("end")) ?: (pStart + 3_000L)
+            val agent = pEl.getAttribute("ttm:agent").ifEmpty { pEl.getAttribute("agent") }
+            val pRole = pEl.getAttribute("ttm:role").ifEmpty { pEl.getAttribute("role") }.lowercase()
+            if (pRole == "x-translation" || pRole == "x-roman") continue
+
+            if (agent.isNotEmpty() && agent != "v1000" && primaryAgent.isEmpty()) primaryAgent = agent
+            val isRight = agent.isNotEmpty() && agent != "v1000" && agent != primaryAgent && agent != "v1"
+            val pBg = pRole == "x-bg"
+
+            val leadWords = mutableListOf<LyricWord>()
+            val bgWords = mutableListOf<LyricWord>()
+
+            fun walk(node: Node, inheritedBg: Boolean, curBegin: Long?, curEnd: Long?) {
+                val children = node.childNodes
+                for (cIdx in 0 until children.length) {
+                    val child = children.item(cIdx)
+                    when (child.nodeType) {
+                        Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> {
+                            val txt = child.nodeValue.orEmpty()
+                            if (txt.isEmpty()) continue
+                            val targetList = if (inheritedBg) bgWords else leadWords
+                            if (txt.isBlank()) {
+                                if (targetList.isNotEmpty() && !targetList.last().text.endsWith(" ")) {
+                                    val prev = targetList.removeAt(targetList.lastIndex)
+                                    targetList += prev.copy(text = prev.text + " ")
+                                }
+                            } else if (curBegin != null) {
+                                val ws = curBegin
+                                val we = maxOf(curEnd ?: (ws + 320L), ws + 1L)
+                                targetList += LyricWord(txt, ws, we, inheritedBg)
+                            } else {
+                                // Untimed inline text inside <p> -> keep whitespace or raw segment
+                                if (targetList.isNotEmpty() && txt.startsWith(" ") && !targetList.last().text.endsWith(" ")) {
+                                    val prev = targetList.removeAt(targetList.lastIndex)
+                                    targetList += prev.copy(text = prev.text + " ")
+                                }
+                                targetList += LyricWord(txt.trimStart(), pStart, maxOf(pEnd, pStart + 1L), inheritedBg)
+                            }
+                        }
+                        Node.ELEMENT_NODE -> {
+                            val el = child as Element
+                            val tag = el.tagName.lowercase()
+                            if (tag == "br") {
+                                val targetList = if (inheritedBg) bgWords else leadWords
+                                if (targetList.isNotEmpty() && !targetList.last().text.endsWith(" ")) {
+                                    val prev = targetList.removeAt(targetList.lastIndex)
+                                    targetList += prev.copy(text = prev.text + " ")
+                                }
+                                continue
+                            }
+                            if (tag == "span") {
+                                val role = el.getAttribute("ttm:role").ifEmpty { el.getAttribute("role") }.lowercase()
+                                if (role == "x-translation" || role == "x-roman") continue
+                                val spanBg = inheritedBg || role == "x-bg"
+                                val sBegin = parseTtmlTime(el.getAttribute("begin")) ?: curBegin
+                                val sEnd = parseTtmlTime(el.getAttribute("end")) ?: curEnd
+                                walk(el, spanBg, sBegin, sEnd)
+                            } else {
+                                walk(el, inheritedBg, curBegin, curEnd)
+                            }
+                        }
+                    }
+                }
+            }
+
+            walk(pEl, pBg, null, null)
+
+            if (leadWords.any { it.startMs != pStart || it.endMs != pEnd } || bgWords.size > 1 || leadWords.size > 1) {
+                anyWords = true
+            }
+
+            fun stripBgParens(words: List<LyricWord>): List<LyricWord> {
+                if (words.isEmpty()) return words
+                val out = words.toMutableList()
+                val first = out.first()
+                if (first.text.startsWith("(")) out[0] = first.copy(text = first.text.removePrefix("("))
+                val lastIdx = out.lastIndex
+                val last = out[lastIdx]
+                val trailing = if (last.text.endsWith(" ")) " " else ""
+                val core = last.text.trimEnd()
+                if (core.endsWith(")")) out[lastIdx] = last.copy(text = core.removeSuffix(")") + trailing)
+                return out.filter { it.text.isNotEmpty() }
+            }
+
+            val cleanBgWords = stripBgParens(bgWords)
+            val fullText = if (leadWords.isNotEmpty()) {
+                leadWords.joinToString("") { it.text }.trim()
+            } else {
+                pEl.textContent.orEmpty().trim()
+            }
+            val bgText = cleanBgWords.joinToString("") { it.text }.trim()
+            if (fullText.isEmpty() && bgText.isEmpty()) continue
+
+            if (pBg && fullText.isEmpty() && bgText.isNotEmpty() && lines.isNotEmpty()) {
+                val prev = lines.removeAt(lines.lastIndex)
+                val mergedBgText = listOf(prev.backgroundText, bgText).filter { it.isNotEmpty() }.joinToString(" ")
+                lines += prev.copy(
+                    endMs = maxOf(prev.endMs, pEnd),
+                    backgroundText = mergedBgText,
+                    backgroundWords = prev.backgroundWords + cleanBgWords,
+                )
+            } else {
+                lines += LyricLine(
+                    startMs = pStart,
+                    endMs = pEnd,
+                    text = fullText,
+                    words = leadWords,
+                    isDuetRight = isRight,
+                    backgroundText = bgText,
+                    backgroundWords = cleanBgWords,
+                )
+            }
+        }
+
+        val sorted = lines.sortedBy { it.startMs }
+        return ParsedLyrics(
+            lines = sorted,
+            isSynced = sorted.isNotEmpty(),
+            isWordSynced = anyWords,
+            isOfficialTtml = anyWords,
+            source = source,
+        )
+    }
+
+    private fun parseTtmlFallbackRegex(xml: String, source: String): ParsedLyrics {
         val pRegex = Regex("""<p\b([^>]*)>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val spanRegex = Regex("""<span\b([^>]*)>(.*?)</span>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val attrRegex = Regex("""([\w:-]+)="([^"]*)"""")
@@ -136,7 +282,7 @@ object LrcParser {
             var lastIdx = 0
             for (sm in spanRegex.findAll(inner)) {
                 val between = unescapeXml(inner.substring(lastIdx, sm.range.first))
-                if (between.isNotBlank() && mainWords.isNotEmpty() && !mainWords.last().text.endsWith(" ")) {
+                if (between.isNotEmpty() && mainWords.isNotEmpty() && !mainWords.last().text.endsWith(" ")) {
                     val prev = mainWords.removeAt(mainWords.lastIndex)
                     mainWords += prev.copy(text = prev.text + " ")
                 }

@@ -11,6 +11,7 @@ import com.mochy.android.lyrics.interludeStateAt
 import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.ui.components.computeLyricsTargetOffsetPx
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -167,5 +168,82 @@ class ParityFixesTest {
         assertTrue(p.meshColors.size >= 2)
         // Shadow luminance must stay deeply clamped (<= 0.024 + tolerance) matching ArtworkPalette.cpp
         assertTrue(p.deep.red < 0.30f && p.deep.green < 0.25f && p.deep.blue < 0.30f)
+    }
+
+    @Test
+    fun automixResponseParsesPanelTracksAndExcludesSeed() {
+        val json = """
+        {
+          "contents": {
+            "singleColumnMusicWatchNextResultsRenderer": {
+              "tabbedRenderer": {
+                "watchNextTabbedResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "musicQueueRenderer": {
+                          "content": {
+                            "playlistPanelRenderer": {
+                              "contents": [
+                                {"playlistPanelVideoRenderer": {"videoId": "SEED1", "title": {"runs": [{"text": "Levitating"}]}, "shortBylineText": {"runs": [{"text": "Dua Lipa • 3:23"}]}}},
+                                {"playlistPanelVideoRenderer": {"videoId": "AM1", "title": {"runs": [{"text": "Don't Start Now"}]}, "longBylineText": {"runs": [{"text": "Dua Lipa • Future Nostalgia"}]}, "lengthText": {"runs": [{"text": "3:03"}]}, "thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/am1=w120-h120", "width": 120}]}}},
+                                {"playlistPanelVideoWrapperRenderer": {"primaryRenderer": {"playlistPanelVideoRenderer": {"videoId": "AM2", "title": {"runs": [{"text": "Physical"}]}, "longBylineText": {"runs": [{"text": "Dua Lipa"}]}, "lengthText": {"runs": [{"text": "3:14"}]}}}}}
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+          }
+        }
+        """.trimIndent()
+        val page = YouTubeMusicClient.parseAutomixResponse("SEED1", json)
+        assertEquals(2, page.tracks.size)
+        assertEquals("Don't Start Now", page.tracks[0].title)
+        assertEquals("Physical", page.tracks[1].title)
+        assertEquals(183_000L, page.tracks[0].durationMs)
+        assertEquals("https://lh3.googleusercontent.com/am1=w544-h544-l90-rj", page.tracks[0].artUrl)
+    }
+
+    @Test
+    fun activeLyricAnchorsNearTopBelowHeader() {
+        val offset = computeLyricsTargetOffsetPx(1800)
+        assertTrue(offset in 280..360)
+    }
+
+    @Test
+    fun ttmlNestedBackgroundAndDuetBeatFlatJson() {
+        val xml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="0:10.000" end="0:13.000" ttm:agent="v1">
+                  <span begin="0:10.000" end="0:10.500">My</span> <span begin="0:10.500" end="0:11.000">sugarboo</span>
+                  <span ttm:role="x-bg" begin="0:11.200" end="0:12.800"><span begin="0:11.200" end="0:11.800">(I'm</span> <span begin="0:11.800" end="0:12.800">levitating)</span></span>
+                </p>
+                <p begin="0:14.000" end="0:16.000" ttm:agent="v2">
+                  <span begin="0:14.000" end="0:14.500">Yeah</span> <span begin="0:14.500" end="0:15.200">yeah</span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = com.mochy.android.lyrics.LrcParser.parseTtml(xml, "BetterLyrics • Apple")
+        assertEquals(2, parsed.lines.size)
+        assertEquals("My sugarboo", parsed.lines[0].text)
+        assertEquals("I'm levitating", parsed.lines[0].backgroundText)
+        assertEquals(2, parsed.lines[0].backgroundWords.size)
+        assertFalse(parsed.lines[0].isDuetRight)
+        assertTrue(parsed.lines[1].isDuetRight)
+        assertEquals("Yeah yeah", parsed.lines[1].text)
+        val flat = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(
+            """{"type":"Word","metadata":{"source":"Apple Music"},"lyrics":[{"time":10000,"duration":3000,"text":"My sugarboo","element":{"singer":""},"syllabus":[{"time":10000,"duration":1000,"text":"My "},{"time":11000,"duration":1000,"text":"sugarboo"}]}]}"""
+        )
+        assertTrue(
+            com.mochy.android.lyrics.LyricsRepository.rankScore(parsed) >
+                com.mochy.android.lyrics.LyricsRepository.rankScore(flat)
+        )
     }
 }

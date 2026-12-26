@@ -16,8 +16,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,30 +44,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.LibraryMusic
-import androidx.compose.material.icons.rounded.Lyrics
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.RepeatOne
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Shuffle
-import androidx.compose.material.icons.rounded.SkipNext
-import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -82,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -96,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -104,9 +80,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -114,6 +94,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.mochy.android.R
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.MochyDatabase
@@ -138,6 +119,7 @@ import com.mochy.android.ui.screens.SettingsScreen
 import com.mochy.android.ui.theme.InterFontFamily
 import com.mochy.android.ui.theme.MochyTypography
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 private val HeroEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
@@ -147,27 +129,38 @@ private val MOOD_CHIPS = listOf(
     "Energize", "Commute", "Sad", "Workout", "Focus", "Sleep",
 )
 
+private fun lerpFloat(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
 @Composable
 fun MochyApp(
     state: MochyUiState,
+    positionMsFlow: StateFlow<Long>,
     viewModel: MochyViewModel,
     hasAudioPermission: Boolean,
     onRequestPermission: () -> Unit,
     onPickFile: () -> Unit,
 ) {
     var nowPlayingOpen by remember { mutableStateOf(false) }
-    // Persisted sub-page when minimizing/reopening Now Playing ("artwork" | "lyrics" | "queue").
-    var npPage by remember { mutableStateOf("artwork") }
-    var activeTab by remember { mutableIntStateOf(0) } // 0=Home, 1=Search, 2=Library, 3=Queue, 4=Settings
+    var npPage by remember { mutableStateOf("artwork") } // "artwork" | "lyrics" | "queue"
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Home, 1=Search, 2=Library, 3=Settings (NO Queue tab!)
     var showWebLogin by remember { mutableStateOf(false) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
     var contextSheetTrack by remember { mutableStateOf<Track?>(null) }
     var showCreatePlaylist by remember { mutableStateOf(false) }
     var libraryFilter by remember { mutableStateOf("All") }
 
+    // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover!)
+    var miniArtRect by remember { mutableStateOf<Rect?>(null) }
+    var npArtRect by remember { mutableStateOf<Rect?>(null) }
+    val heroProgress by animateFloatAsState(
+        targetValue = if (nowPlayingOpen && state.currentTrack != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 360, easing = HeroEase),
+        label = "heroProgress",
+    )
+    val homeReveal = ((0.72f - heroProgress) / 0.72f).coerceIn(0f, 1f)
+
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-
     LaunchedEffect(nowPlayingOpen) {
         if (nowPlayingOpen) {
             focusManager.clearFocus(force = true)
@@ -175,13 +168,13 @@ fun MochyApp(
         }
     }
 
+    // 4 clean bottom tabs (NO Queue tab on Home — Queue + Infinite Automix live inside Now Playing!)
     val navItems = remember {
         listOf(
-            NavTabItem("Home", Icons.Rounded.Home),
-            NavTabItem("Search", Icons.Rounded.Search),
-            NavTabItem("Library", Icons.Rounded.LibraryMusic),
-            NavTabItem("Queue", Icons.AutoMirrored.Rounded.QueueMusic),
-            NavTabItem("Settings", Icons.Rounded.Settings),
+            NavTabItem("Home", R.drawable.ic_home),
+            NavTabItem("Search", R.drawable.ic_search),
+            NavTabItem("Library", R.drawable.ic_library),
+            NavTabItem("Settings", R.drawable.ic_settings),
         )
     }
 
@@ -199,8 +192,8 @@ fun MochyApp(
         colorScheme = darkColorScheme(primary = Color.White, background = Color(0xFF0A0B10)),
         typography = MochyTypography,
     ) {
-        // One continuous shared OKLab Voronoi mosaic backdrop behind EVERY screen (instant crossfade!).
         Box(modifier = Modifier.fillMaxSize()) {
+            // Single shared draw-phase GPU OKLab Voronoi mosaic backdrop (zero sibling recompositions!)
             MeshBackdrop(
                 palette = state.palette,
                 isPlaying = state.isPlaying,
@@ -213,302 +206,344 @@ fun MochyApp(
                 ambientMotion = state.settings.ambientMotion,
             )
 
-            // Main content shell (fades cleanly to 0 when Now Playing opens — zero ghost bleed!)
-            val homeAlpha by animateFloatAsState(
-                targetValue = if (nowPlayingOpen && state.currentTrack != null) 0f else 1f,
-                animationSpec = tween(durationMillis = 220),
-                label = "homeAlpha",
-            )
-            if (homeAlpha > 0.01f) Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = homeAlpha }
-                    .statusBarsPadding(),
-            ) {
-                if (state.openPlaylist == null && state.openLocalPlaylist == null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = when (activeTab) {
-                                0 -> "Home"
-                                1 -> "Search"
-                                2 -> "Library"
-                                3 -> "Queue"
-                                else -> "Settings"
-                            },
-                            color = Color.White,
-                            fontFamily = InterFontFamily,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.6).sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (activeTab == 0) {
-                            ActionPill("Open File", onClick = onPickFile)
-                        }
-                        if (activeTab == 2) {
-                            IconButton(onClick = { showCreatePlaylist = true }) {
-                                Icon(Icons.Rounded.Add, contentDescription = "New Playlist", tint = Color.White)
+            // Main content shell fades smoothly during hero open/close with a clean bottom edge fade under dock.
+            if (homeReveal > 0.01f) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = homeReveal }
+                        .statusBarsPadding(),
+                ) {
+                    if (state.openPlaylist == null && state.openLocalPlaylist == null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_mochy_mark),
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when (activeTab) {
+                                    0 -> "Home"
+                                    1 -> "Search"
+                                    2 -> "Library"
+                                    else -> "Settings"
+                                },
+                                color = Color.White,
+                                fontFamily = InterFontFamily,
+                                fontSize = 27.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.6).sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (activeTab == 0) {
+                                ActionPill("Open File", iconRes = R.drawable.ic_folder, onClick = onPickFile)
+                            }
+                            if (activeTab == 2) {
+                                IconButton(onClick = { showCreatePlaylist = true }) {
+                                    Icon(painterResource(R.drawable.ic_plus), contentDescription = "New Playlist", tint = Color.White, modifier = Modifier.size(22.dp))
+                                }
                             }
                         }
                     }
-                }
 
-                val bottomContentPad = if (state.currentTrack != null) 182.dp else 104.dp
-                Box(modifier = Modifier.weight(1f)) {
-                    when {
-                        state.openPlaylist != null -> {
-                            PlaylistDetailView(
-                                title = state.openPlaylist.title,
-                                subtitle = "${state.openPlaylistTracks.size} tracks",
-                                tracks = state.openPlaylistTracks,
-                                loading = state.openPlaylistLoading,
-                                currentTrackId = state.currentTrack?.id,
-                                bottomPad = bottomContentPad,
-                                onBack = viewModel::closeOnlinePlaylist,
-                                onPlay = { idx ->
-                                    viewModel.playTracks(state.openPlaylistTracks, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onMore = { contextSheetTrack = it },
-                            )
-                        }
-                        state.openLocalPlaylist != null -> {
-                            PlaylistDetailView(
-                                title = state.openLocalPlaylist.name,
-                                subtitle = "${state.openLocalPlaylistTracks.size} tracks",
-                                tracks = state.openLocalPlaylistTracks,
-                                loading = false,
-                                currentTrackId = state.currentTrack?.id,
-                                bottomPad = bottomContentPad,
-                                onBack = viewModel::closeLocalPlaylist,
-                                onPlay = { idx ->
-                                    viewModel.playTracks(state.openLocalPlaylistTracks, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onMore = { contextSheetTrack = it },
-                            )
-                        }
-                        activeTab == 0 -> {
-                            HomeScreen(
-                                state = state,
-                                bottomPad = bottomContentPad,
-                                onRefresh = {
-                                    if (hasAudioPermission) viewModel.scanLibrary()
-                                    viewModel.refreshYouTube()
-                                },
-                                onSignIn = { showWebLogin = true },
-                                onMoodToggle = viewModel::setMoodFilter,
-                                onOpenPlaylist = viewModel::openOnlinePlaylist,
-                                onPlayTrack = { list, idx ->
-                                    viewModel.playTracks(list, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onMore = { contextSheetTrack = it },
-                            )
-                        }
-                        activeTab == 1 -> {
-                            SearchScreen(
-                                state = state,
-                                filteredLocal = filteredLocal,
-                                bottomPad = bottomContentPad,
-                                onQueryChange = {
-                                    viewModel.setSearchQuery(it)
-                                    viewModel.searchYouTube(it)
-                                },
-                                onClearRecents = viewModel::clearRecentSearches,
-                                onRemoveRecent = viewModel::removeRecentSearch,
-                                onTapRecent = { q ->
-                                    viewModel.setSearchQuery(q)
-                                    viewModel.searchYouTube(q)
-                                },
-                                onPlayTrack = { list, idx ->
-                                    viewModel.playTracks(list, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onMore = { contextSheetTrack = it },
-                            )
-                        }
-                        activeTab == 2 -> {
-                            LibraryScreen(
-                                state = state,
-                                hasAudioPermission = hasAudioPermission,
-                                selectedFilter = libraryFilter,
-                                bottomPad = bottomContentPad,
-                                onSelectFilter = { libraryFilter = it },
-                                onRequestPermission = onRequestPermission,
-                                onPickFile = onPickFile,
-                                onCreatePlaylist = { showCreatePlaylist = true },
-                                onOpenLocalPlaylist = viewModel::openLocalPlaylist,
-                                onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
-                                onPlayTracks = { list, idx ->
-                                    viewModel.playTracks(list, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onMore = { contextSheetTrack = it },
-                            )
-                        }
-                        activeTab == 3 -> {
-                            QueueScreen(
-                                state = state,
-                                bottomPad = bottomContentPad,
-                                onPlayAt = { idx ->
-                                    viewModel.playTracks(state.queue, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onPlayHistory = { list, idx ->
-                                    viewModel.playTracks(list, idx)
-                                    nowPlayingOpen = true
-                                },
-                                onRemove = viewModel::removeFromQueue,
-                                onClearQueue = viewModel::clearQueue,
-                                onClearHistory = viewModel::clearHistory,
-                                onToggleShuffle = viewModel::toggleShuffle,
-                                onCycleRepeat = viewModel::cycleRepeatMode,
-                            )
-                        }
-                        else -> {
-                            SettingsScreen(
-                                state = state,
-                                bottomPad = bottomContentPad,
-                                onUpdateSettings = viewModel::updateSettings,
-                                onSignIn = { showWebLogin = true },
-                                onSignOut = viewModel::signOutYouTube,
-                                onSelectAccountProfile = viewModel::selectAccountProfile,
-                                onClearArtworkCache = viewModel::clearOnlineArtworkCache,
-                                onClearLyricsCache = viewModel::clearAllLyricsCache,
-                                onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
-                                onPickFile = onPickFile,
-                            )
+                    val hasMini = state.currentTrack != null
+                    val bottomContentPad = if (hasMini) 196.dp else 112.dp
+                    val fadeStart = if (hasMini) 0.72f else 0.82f
+                    val fadeEnd = if (hasMini) 0.82f else 0.91f
+                    // Fade scroll content cleanly ABOVE the translucent Liquid Glass dock (prevents any text clash).
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        0.0f to Color.White,
+                                        fadeStart to Color.White,
+                                        fadeEnd to Color.Transparent,
+                                        1.0f to Color.Transparent,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            },
+                    ) {
+                        when {
+                            state.openPlaylist != null -> {
+                                PlaylistDetailView(
+                                    title = state.openPlaylist.title,
+                                    subtitle = "${state.openPlaylistTracks.size} tracks",
+                                    tracks = state.openPlaylistTracks,
+                                    loading = state.openPlaylistLoading,
+                                    currentTrackId = state.currentTrack?.id,
+                                    bottomPad = bottomContentPad,
+                                    onBack = viewModel::closeOnlinePlaylist,
+                                    onPlay = { idx ->
+                                        viewModel.playTracks(state.openPlaylistTracks, idx)
+                                        nowPlayingOpen = true
+                                    },
+                                    onMore = { contextSheetTrack = it },
+                                )
+                            }
+                            state.openLocalPlaylist != null -> {
+                                PlaylistDetailView(
+                                    title = state.openLocalPlaylist.name,
+                                    subtitle = "${state.openLocalPlaylistTracks.size} tracks",
+                                    tracks = state.openLocalPlaylistTracks,
+                                    loading = false,
+                                    currentTrackId = state.currentTrack?.id,
+                                    bottomPad = bottomContentPad,
+                                    onBack = viewModel::closeLocalPlaylist,
+                                    onPlay = { idx ->
+                                        viewModel.playTracks(state.openLocalPlaylistTracks, idx)
+                                        nowPlayingOpen = true
+                                    },
+                                    onMore = { contextSheetTrack = it },
+                                )
+                            }
+                            activeTab == 0 -> {
+                                HomeScreen(
+                                    state = state,
+                                    bottomPad = bottomContentPad,
+                                    onRefresh = {
+                                        if (hasAudioPermission) viewModel.scanLibrary()
+                                        viewModel.refreshYouTube()
+                                    },
+                                    onSignIn = { showWebLogin = true },
+                                    onMoodToggle = viewModel::setMoodFilter,
+                                    onOpenPlaylist = viewModel::openOnlinePlaylist,
+                                    onPlayTrack = { list, idx ->
+                                        viewModel.playTracks(list, idx)
+                                        nowPlayingOpen = true
+                                    },
+                                    onMore = { contextSheetTrack = it },
+                                )
+                            }
+                            activeTab == 1 -> {
+                                SearchScreen(
+                                    state = state,
+                                    filteredLocal = filteredLocal,
+                                    bottomPad = bottomContentPad,
+                                    onQueryChange = {
+                                        viewModel.setSearchQuery(it)
+                                        viewModel.searchYouTube(it)
+                                    },
+                                    onClearRecents = viewModel::clearRecentSearches,
+                                    onRemoveRecent = viewModel::removeRecentSearch,
+                                    onTapRecent = { q ->
+                                        viewModel.setSearchQuery(q)
+                                        viewModel.searchYouTube(q)
+                                    },
+                                    onPlayTrack = { list, idx ->
+                                        viewModel.playTracks(list, idx)
+                                        nowPlayingOpen = true
+                                    },
+                                    onMore = { contextSheetTrack = it },
+                                )
+                            }
+                            activeTab == 2 -> {
+                                LibraryScreen(
+                                    state = state,
+                                    hasAudioPermission = hasAudioPermission,
+                                    selectedFilter = libraryFilter,
+                                    bottomPad = bottomContentPad,
+                                    onSelectFilter = { libraryFilter = it },
+                                    onRequestPermission = onRequestPermission,
+                                    onPickFile = onPickFile,
+                                    onCreatePlaylist = { showCreatePlaylist = true },
+                                    onOpenLocalPlaylist = viewModel::openLocalPlaylist,
+                                    onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
+                                    onPlayTracks = { list, idx ->
+                                        viewModel.playTracks(list, idx)
+                                        nowPlayingOpen = true
+                                    },
+                                    onMore = { contextSheetTrack = it },
+                                )
+                            }
+                            else -> {
+                                SettingsScreen(
+                                    state = state,
+                                    bottomPad = bottomContentPad,
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onSignIn = { showWebLogin = true },
+                                    onSignOut = viewModel::signOutYouTube,
+                                    onSelectAccountProfile = viewModel::selectAccountProfile,
+                                    onClearArtworkCache = viewModel::clearOnlineArtworkCache,
+                                    onClearLyricsCache = viewModel::clearAllLyricsCache,
+                                    onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
+                                    onPickFile = onPickFile,
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Dismissible transient error toast (NEVER stuck raw red text across every screen!)
+            // Dismissible Liquid Glass error toast
             AnimatedVisibility(
                 visible = state.statusError.isNotEmpty(),
-                enter = fadeIn(tween(180)) + slideInVertically(tween(240)) { -it },
-                exit = fadeOut(tween(180)) + slideOutVertically(tween(220)) { -it },
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xEB2A1115))
-                        .border(1.dp, Color(0x66FF7777), RoundedCornerShape(16.dp))
-                        .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                LiquidGlassSurface(
+                    cornerRadius = 16.dp,
+                    tintColor = Color(0xFF3A1218),
+                    tintAlpha = 0.78f,
+                    borderAlpha = 0.42f,
                 ) {
-                    Text(
-                        text = state.statusError,
-                        color = Color(0xFFFFD6D6),
-                        fontFamily = InterFontFamily,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = viewModel::dismissError, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = Color.White, modifier = Modifier.size(16.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = state.statusError,
+                            color = Color(0xFFFFD8D8),
+                            fontFamily = InterFontFamily,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = viewModel::dismissError, modifier = Modifier.size(32.dp)) {
+                            Icon(painterResource(R.drawable.ic_close), contentDescription = "Dismiss", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
 
-            // Floating Liquid Glass bottom dock: Mini-Player Pill + 5-tab Capsule (< 1000 px desktop layout)
-            if (homeAlpha > 0.01f) Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .graphicsLayer { alpha = homeAlpha }
-                    .navigationBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (state.currentTrack != null) {
-                    MiniPlayerBar(
-                        state = state,
-                        onOpen = { nowPlayingOpen = true },
-                        onPlayPause = viewModel::playPause,
-                        onNext = viewModel::next,
-                        onPrevious = viewModel::previous,
-                        onToggleShuffle = viewModel::toggleShuffle,
-                        onCycleRepeat = viewModel::cycleRepeatMode,
-                        onQualityClick = { qualityDialogOpen = true },
+            // Floating Liquid Glass bottom dock: Mini-Player Pill + 4-tab Capsule
+            if (homeReveal > 0.01f) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .graphicsLayer { alpha = homeReveal }
+                        .navigationBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.currentTrack != null) {
+                        MiniPlayerBar(
+                            state = state,
+                            positionMsFlow = positionMsFlow,
+                            hideThumbForHero = heroProgress > 0.01f && miniArtRect != null && npArtRect != null,
+                            onArtPositioned = { miniArtRect = it },
+                            onOpen = { nowPlayingOpen = true },
+                            onPlayPause = viewModel::playPause,
+                            onNext = viewModel::next,
+                            onPrevious = viewModel::previous,
+                            onOpenQueue = {
+                                npPage = "queue"
+                                nowPlayingOpen = true
+                            },
+                            onQualityClick = { qualityDialogOpen = true },
+                        )
+                    }
+                    GlassPillBar(
+                        items = navItems,
+                        selectedIndex = activeTab,
+                        onSelect = {
+                            activeTab = it
+                            viewModel.closeOnlinePlaylist()
+                            viewModel.closeLocalPlaylist()
+                        },
                     )
                 }
-                GlassPillBar(
-                    items = navItems,
-                    selectedIndex = activeTab,
-                    onSelect = {
-                        activeTab = it
-                        viewModel.closeOnlinePlaylist()
-                        viewModel.closeLocalPlaylist()
-                    },
+            }
+
+            // Full-screen Now Playing overlay synced to desktop heroProgress!
+            if (heroProgress > 0.005f && state.currentTrack != null) {
+                val current = state.currentTrack!!
+                val isLiked = state.likedKeys.contains(MochyDatabase.trackKey(current))
+                NowPlayingScreen(
+                    track = current,
+                    state = state,
+                    positionMsFlow = positionMsFlow,
+                    activePage = npPage,
+                    heroProgress = heroProgress,
+                    heroFlyActive = heroProgress in 0.01f..0.99f && miniArtRect != null && npArtRect != null,
+                    isLiked = isLiked,
+                    onArtPositioned = { npArtRect = it },
+                    onPageChange = { npPage = it },
+                    onClose = { nowPlayingOpen = false },
+                    onPlayPause = viewModel::playPause,
+                    onSeek = viewModel::seekTo,
+                    onNext = viewModel::next,
+                    onPrevious = viewModel::previous,
+                    onToggleShuffle = viewModel::toggleShuffle,
+                    onCycleRepeat = viewModel::cycleRepeatMode,
+                    onToggleAutomix = { viewModel.updateSettings { it.copy(upNextAutoplay = !it.upNextAutoplay) } },
+                    onClearQueue = viewModel::clearQueue,
+                    onClearHistory = viewModel::clearHistory,
+                    onPlayHistory = { list, idx -> viewModel.playTracks(list, idx) },
+                    onToggleLike = { viewModel.toggleLike(current) },
+                    onOpenMenu = { contextSheetTrack = current },
+                    onOpenQualityDialog = { qualityDialogOpen = true },
+                    onAdjustLyricOffset = viewModel::adjustLyricOffset,
+                    onResetLyricOffset = viewModel::resetLyricOffset,
+                    onRefetchLyrics = viewModel::refetchLyrics,
+                    onPlayQueueIndex = { idx -> viewModel.playTracks(state.queue, idx) },
+                    onRemoveQueueIndex = viewModel::removeFromQueue,
+                    onPlayAutomixIndex = viewModel::playAutomixIndex,
+                    onMoreTrack = { contextSheetTrack = it },
                 )
             }
 
-            // Full-screen Now Playing overlay (exact half-window featheredCoverWrap + morphedCompact!)
-            AnimatedVisibility(
-                visible = nowPlayingOpen && state.currentTrack != null,
-                enter = fadeIn(tween(260)) + slideInVertically(tween(340, easing = HeroEase)) { it / 2 },
-                exit = fadeOut(tween(220)) + slideOutVertically(tween(280, easing = HeroEase)) { it / 2 },
-            ) {
-                state.currentTrack?.let { current ->
-                    val isLiked = state.likedKeys.contains(MochyDatabase.trackKey(current))
-                    NowPlayingScreen(
-                        track = current,
-                        state = state,
-                        activePage = npPage,
-                        isLiked = isLiked,
-                        onPageChange = { npPage = it },
-                        onClose = { nowPlayingOpen = false },
-                        onPlayPause = viewModel::playPause,
-                        onSeek = viewModel::seekTo,
-                        onNext = viewModel::next,
-                        onPrevious = viewModel::previous,
-                        onToggleShuffle = viewModel::toggleShuffle,
-                        onCycleRepeat = viewModel::cycleRepeatMode,
-                        onToggleLike = { viewModel.toggleLike(current) },
-                        onOpenMenu = { contextSheetTrack = current },
-                        onOpenQualityDialog = { qualityDialogOpen = true },
-                        onAdjustLyricOffset = viewModel::adjustLyricOffset,
-                        onResetLyricOffset = viewModel::resetLyricOffset,
-                        onRefetchLyrics = viewModel::refetchLyrics,
-                        onPlayQueueIndex = { idx -> viewModel.playTracks(state.queue, idx) },
-                        onRemoveQueueIndex = viewModel::removeFromQueue,
-                    )
-                }
+            // Shared-element Flying Hero Cover Overlay (port of Main.qml:636-655)
+            val src = miniArtRect
+            val dst = npArtRect
+            if (heroProgress in 0.01f..0.99f && src != null && dst != null && state.artwork != null) {
+                val density = LocalDensity.current
+                val x = lerpFloat(src.left, dst.left, heroProgress)
+                val y = lerpFloat(src.top, dst.top, heroProgress)
+                val w = lerpFloat(src.width, dst.width, heroProgress).coerceAtLeast(1f)
+                val h = lerpFloat(src.height, dst.height, heroProgress).coerceAtLeast(1f)
+                val dstRadDp = if (npPage == "artwork") 0f else 10f
+                val radDp = lerpFloat(12f, dstRadDp, heroProgress)
+                Image(
+                    bitmap = state.artwork.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                        .size(with(density) { w.toDp() }, with(density) { h.toDp() })
+                        .clip(RoundedCornerShape(radDp.dp)),
+                )
             }
 
-            // Two-tone Apple Music–style Audio Quality modal
             AudioQualityDialog(
                 visible = qualityDialogOpen,
                 track = state.currentTrack,
                 onOpenSettings = {
                     nowPlayingOpen = false
-                    activeTab = 4
+                    activeTab = 3
                 },
                 onDismiss = { qualityDialogOpen = false },
             )
 
-            // Track context sheet (•••)
             contextSheetTrack?.let { target ->
                 TrackContextSheet(
                     track = target,
+                    artwork = if (target.id == state.currentTrack?.id) state.artwork else null,
                     isLiked = state.likedKeys.contains(MochyDatabase.trackKey(target)),
                     playlists = state.savedPlaylists,
                     onDismiss = { contextSheetTrack = null },
                     onToggleLike = { viewModel.toggleLike(target) },
                     onPlayNext = { viewModel.addNextInQueue(target) },
                     onAddToQueue = { viewModel.addToEndOfQueue(target) },
+                    onStartAutomix = { viewModel.startAutomixFrom(target) },
                     onAddToPlaylist = { pid -> viewModel.addTrackToLocalPlaylist(pid, target) },
                     onCreatePlaylist = { showCreatePlaylist = true },
                     onRefetchLyrics = viewModel::refetchLyrics,
@@ -561,18 +596,10 @@ private fun HomeScreen(
         contentPadding = PaddingValues(bottom = bottomPad),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // Recently Added (local lossless files)
         if (state.tracks.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Recently Added",
-                        color = Color.White,
-                        fontFamily = InterFontFamily,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 18.dp),
-                    )
+                    Text("Recently Added", color = Color.White, fontFamily = InterFontFamily, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 18.dp))
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 18.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -585,7 +612,6 @@ private fun HomeScreen(
             }
         }
 
-        // Discover header matching desktop HomeView.qml
         if (state.settings.onlineDiscoveryEnabled) {
             item {
                 Row(
@@ -596,7 +622,7 @@ private fun HomeScreen(
                         Text("Discover", color = Color.White, fontFamily = InterFontFamily, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         Text(
                             if (state.ytSignedIn) "YouTube Music • ${state.ytAccountName.ifEmpty { "Signed in" }}" else "YouTube Music • Anonymous",
-                            color = Color.White.copy(alpha = 0.68f),
+                            color = Color.White.copy(alpha = 0.70f),
                             fontFamily = InterFontFamily,
                             fontSize = 12.sp,
                         )
@@ -605,13 +631,12 @@ private fun HomeScreen(
                         ActionPill("Sign in", primary = true, onClick = onSignIn)
                     } else {
                         IconButton(onClick = onRefresh) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Color.White)
+                            Icon(painterResource(R.drawable.ic_refresh), contentDescription = "Refresh", tint = Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
             }
 
-            // Mood filter chips (exact desktop HomeView strip — NO separate Radio tab)
             item {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 18.dp),
@@ -622,34 +647,21 @@ private fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(if (active) Color.White else Color.White.copy(alpha = 0.11f))
+                                .background(if (active) Color.White else Color.White.copy(alpha = 0.14f))
+                                .border(1.dp, Color.White.copy(alpha = if (active) 0.9f else 0.22f), RoundedCornerShape(50))
                                 .clickable { onMoodToggle(mood) }
                                 .padding(horizontal = 14.dp, vertical = 7.dp),
                         ) {
-                            Text(
-                                mood,
-                                color = if (active) Color(0xFF0C0D12) else Color.White,
-                                fontFamily = InterFontFamily,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            Text(mood, color = if (active) Color(0xFF0C0D12) else Color.White, fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
             }
 
-            // Your Playlists (signed-in)
             if (state.ytSignedIn && dedupedPlaylists.isNotEmpty()) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "Your Playlists",
-                            color = Color.White,
-                            fontFamily = InterFontFamily,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 18.dp),
-                        )
+                        Text("Your Playlists", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 18.dp))
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -663,27 +675,13 @@ private fun HomeScreen(
             }
 
             if (state.ytHomeLoading && state.ytHomeShelves.isEmpty()) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Color.White)
-                    }
-                }
+                item { Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White) } }
             }
 
-            // Skip Radio-titled shelves per user instruction ("put aside radio for now")
-            val visibleShelves = state.ytHomeShelves.filterNot {
-                it.title.contains("radio", ignoreCase = true)
-            }
+            val visibleShelves = state.ytHomeShelves.filterNot { it.title.contains("radio", ignoreCase = true) }
             items(visibleShelves) { shelf ->
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        shelf.title,
-                        color = Color.White,
-                        fontFamily = InterFontFamily,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 18.dp),
-                    )
+                    Text(shelf.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 18.dp))
                     if (shelf.playlists.isNotEmpty()) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 18.dp),
@@ -710,14 +708,7 @@ private fun HomeScreen(
         if (state.history.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Recently Played",
-                        color = Color.White,
-                        fontFamily = InterFontFamily,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 18.dp),
-                    )
+                    Text("Recently Played", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 18.dp))
                     state.history.take(8).forEachIndexed { idx, track ->
                         Box(Modifier.padding(horizontal = 16.dp)) {
                             TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
@@ -747,24 +738,22 @@ private fun SearchScreen(
         OutlinedTextField(
             value = state.searchQuery,
             onValueChange = onQueryChange,
-            placeholder = {
-                Text("Search for tracks, albums, artists...", color = Color.White.copy(alpha = 0.58f), fontFamily = InterFontFamily)
-            },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.78f)) },
+            placeholder = { Text("Search for tracks, albums, artists...", color = Color.White.copy(alpha = 0.60f), fontFamily = InterFontFamily) },
+            leadingIcon = { Icon(painterResource(R.drawable.ic_search), contentDescription = null, tint = Color.White.copy(alpha = 0.80f), modifier = Modifier.size(18.dp)) },
             trailingIcon = {
                 if (state.searchQuery.isNotEmpty()) {
                     IconButton(onClick = { onQueryChange("") }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = Color.White.copy(alpha = 0.78f))
+                        Icon(painterResource(R.drawable.ic_close), contentDescription = "Clear", tint = Color.White.copy(alpha = 0.80f), modifier = Modifier.size(18.dp))
                     }
                 }
             },
             singleLine = true,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = Color.White.copy(alpha = 0.36f),
-                unfocusedBorderColor = Color.White.copy(alpha = 0.16f),
-                focusedContainerColor = Color(0xCC141620),
-                unfocusedContainerColor = Color(0xAA141620),
+                focusedBorderColor = Color.White.copy(alpha = 0.42f),
+                unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                focusedContainerColor = Color(0x66121624),
+                unfocusedContainerColor = Color(0x4D121624),
                 focusedTextColor = Color.White,
                 unfocusedTextColor = Color.White,
             ),
@@ -782,55 +771,37 @@ private fun SearchScreen(
                     item {
                         Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("Recent Searches", color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            Text(
-                                "Clear",
-                                color = Color.White.copy(alpha = 0.65f),
-                                fontFamily = InterFontFamily,
-                                fontSize = 12.sp,
-                                modifier = Modifier.clickable(onClick = onClearRecents).padding(6.dp),
-                            )
+                            Text("Clear", color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onClearRecents).padding(6.dp))
                         }
                     }
                     items(state.recentSearches, key = { it.query }) { entry ->
-                        val bmp by produceState<Bitmap?>(initialValue = null, entry.artUrl) {
-                            value = if (entry.artUrl.isNotEmpty()) ArtworkLoader.load(entry.artUrl) else null
+                        val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(entry.artUrl), entry.artUrl) {
+                            if (value == null && entry.artUrl.isNotEmpty()) value = ArtworkLoader.load(entry.artUrl)
                         }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0x88141620))
-                                .clickable { onTapRecent(entry.query) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        LiquidGlassSurface(
+                            modifier = Modifier.fillMaxWidth().clickable { onTapRecent(entry.query) },
+                            cornerRadius = 15.dp,
+                            tintAlpha = 0.48f,
+                            borderAlpha = 0.22f,
+                            elevation = 4.dp,
                         ) {
-                            if (bmp != null) {
-                                Image(bmp!!.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(38.dp).clip(RoundedCornerShape(8.dp)))
-                            } else {
-                                Box(Modifier.size(38.dp).clip(RoundedCornerShape(8.dp)).background(Color.White.copy(alpha = 0.10f)), contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Rounded.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(18.dp))
+                            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                ArtworkBox(bitmap = bmp, size = 38.dp, corner = 9.dp)
+                                Spacer(Modifier.width(12.dp))
+                                Text(entry.query, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                IconButton(onClick = { onRemoveRecent(entry.query) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(painterResource(R.drawable.ic_close), contentDescription = "Remove", tint = Color.White.copy(alpha = 0.62f), modifier = Modifier.size(15.dp))
                                 }
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Text(entry.query, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            IconButton(onClick = { onRemoveRecent(entry.query) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = Color.White.copy(alpha = 0.56f), modifier = Modifier.size(16.dp))
                             }
                         }
                     }
                 } else {
-                    item {
-                        Box(Modifier.fillMaxWidth().padding(40.dp), contentAlignment = Alignment.Center) {
-                            Text("Type a song, artist, or album to search.", color = Color.White.copy(alpha = 0.62f), fontFamily = InterFontFamily, fontSize = 14.sp)
-                        }
-                    }
+                    item { EmptyNote("Type a song, artist, or album to search.") }
                 }
             }
         } else {
             if (state.ytSearchLoading) {
-                Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                }
+                Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.dp) }
             }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -838,19 +809,15 @@ private fun SearchScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (state.ytSearchResults.isNotEmpty()) {
-                    item {
-                        Text("YouTube Music", color = Color.White.copy(alpha = 0.75f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                    itemsIndexed(state.ytSearchResults, key = { i, t -> "yt_${t.ytVideoId}_$i" }) { idx, track ->
+                    item { Text("YouTube Music", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    itemsIndexed(state.ytSearchResults, key = { i, t -> "yt_${t.ytVideoId}_$i" }) { _, track ->
                         TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
-                            onPlayTrack(state.ytSearchResults, idx)
+                            onPlayTrack(listOf(track), 0)
                         }
                     }
                 }
                 if (filteredLocal.isNotEmpty()) {
-                    item {
-                        Text("Local Library", color = Color.White.copy(alpha = 0.75f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
-                    }
+                    item { Text("Local Library", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp)) }
                     itemsIndexed(filteredLocal, key = { i, t -> "sl_${t.id}_$i" }) { idx, track ->
                         TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
                             onPlayTrack(filteredLocal, idx)
@@ -862,6 +829,12 @@ private fun SearchScreen(
     }
 }
 
+/**
+ * Redesigned Liquid Glass Library tab:
+ * - Fitted stat grid (zero mid-word clipping like "Play...")
+ * - Real embedded album artwork for Albums view
+ * - Frosted Liquid Glass cards & filter capsules
+ */
 @Composable
 private fun LibraryScreen(
     state: MochyUiState,
@@ -881,6 +854,7 @@ private fun LibraryScreen(
     val albumGroups = remember(state.tracks) { state.tracks.groupBy { it.album } }
     val artistGroups = remember(state.tracks) { state.tracks.groupBy { it.artist } }
     val totalPlaylists = state.savedPlaylists.size + state.ytPlaylists.size
+    val ctx = LocalContext.current
 
     if (!hasAudioPermission && selectedFilter != "Liked" && selectedFilter != "Playlists") {
         PermissionCard(onRequestPermission = onRequestPermission, onPickFile = onPickFile)
@@ -890,9 +864,8 @@ private fun LibraryScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Desktop Library filter chips
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(chips) { chip ->
@@ -900,7 +873,8 @@ private fun LibraryScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(if (active) Color.White else Color.White.copy(alpha = 0.12f))
+                            .background(if (active) Color.White else Color.White.copy(alpha = 0.14f))
+                            .border(1.dp, Color.White.copy(alpha = if (active) 0.9f else 0.24f), RoundedCornerShape(50))
                             .clickable { onSelectFilter(chip) }
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                     ) {
@@ -910,27 +884,27 @@ private fun LibraryScreen(
             }
         }
 
-        // Desktop 5 stat cards!
+        // Clean Liquid Glass 4-stat strip sized evenly edge-to-edge so zero labels truncate.
         item {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val stats = listOf(
-                    "Songs" to state.tracks.size,
-                    "Albums" to albumGroups.size,
-                    "Artists" to artistGroups.size,
-                    "Playlists" to totalPlaylists,
-                    "Liked" to state.likedTracks.size,
-                )
-                items(stats) { (label, count) ->
-                    Column(
-                        modifier = Modifier
-                            .width(92.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xB8141622))
-                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
-                            .padding(10.dp),
+            val stats = listOf(
+                "Songs" to state.tracks.size,
+                "Albums" to albumGroups.size,
+                "Artists" to artistGroups.size,
+                "Playlists" to totalPlaylists,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                stats.forEach { (label, count) ->
+                    LiquidGlassSurface(
+                        modifier = Modifier.weight(1f).clickable { onSelectFilter(label) },
+                        cornerRadius = 16.dp,
+                        tintAlpha = 0.52f,
+                        borderAlpha = 0.28f,
+                        elevation = 6.dp,
                     ) {
-                        Text("$count", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
-                        Text(label, color = Color.White.copy(alpha = 0.65f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
+                            Text("$count", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(label, color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -949,79 +923,87 @@ private fun LibraryScreen(
                 }
             }
             "Playlists" -> {
-                item {
-                    ActionPill("+ New Playlist", primary = true, onClick = onCreatePlaylist)
-                }
+                item { ActionPill("New Playlist", primary = true, iconRes = R.drawable.ic_plus, onClick = onCreatePlaylist) }
                 items(state.savedPlaylists, key = { "lpl_${it.id}" }) { pl ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xAA141620))
-                            .clickable { onOpenLocalPlaylist(pl) }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    LiquidGlassSurface(
+                        modifier = Modifier.fillMaxWidth().clickable { onOpenLocalPlaylist(pl) },
+                        cornerRadius = 16.dp,
+                        tintAlpha = 0.52f,
+                        borderAlpha = 0.24f,
+                        elevation = 6.dp,
                     ) {
-                        Icon(Icons.Rounded.LibraryMusic, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text(pl.name, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text("${pl.trackCount} tracks • Local", color = Color.White.copy(alpha = 0.64f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(painterResource(R.drawable.ic_library), contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text(pl.name, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text("${pl.trackCount} tracks • Local", color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                            }
                         }
                     }
                 }
                 items(state.ytPlaylists, key = { "ypl_${it.playlistId}" }) { pl ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xAA141620))
-                            .clickable { onOpenOnlinePlaylist(pl) }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(pl.artUrl), pl.artUrl) {
+                        if (value == null && pl.artUrl.isNotEmpty()) value = ArtworkLoader.load(pl.artUrl)
+                    }
+                    LiquidGlassSurface(
+                        modifier = Modifier.fillMaxWidth().clickable { onOpenOnlinePlaylist(pl) },
+                        cornerRadius = 16.dp,
+                        tintAlpha = 0.52f,
+                        borderAlpha = 0.24f,
+                        elevation = 6.dp,
                     ) {
-                        Icon(Icons.Rounded.Favorite, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text(pl.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text("${pl.subtitle.ifEmpty { "YouTube Music" }} • Online", color = Color.White.copy(alpha = 0.64f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                        Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ArtworkBox(bitmap = bmp, size = 44.dp, corner = 10.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text(pl.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text("${pl.subtitle.ifEmpty { "YouTube Music" }} • Online", color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                            }
                         }
                     }
                 }
             }
             "Albums" -> {
                 items(albumGroups.entries.toList(), key = { it.key }) { (album, list) ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xAA141620))
-                            .clickable { onPlayTracks(list, 0) }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    val first = list.firstOrNull()
+                    val bmp by produceState<Bitmap?>(
+                        initialValue = first?.let { MediaScanner.getCachedArtwork(it) },
+                        first?.uriString,
                     ) {
-                        Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text(album, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text("${list.firstOrNull()?.artist.orEmpty()} • ${list.size} tracks", color = Color.White.copy(alpha = 0.64f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                        if (value == null && first != null) value = MediaScanner.loadArtwork(ctx, first, maxDimPx = 192)
+                    }
+                    LiquidGlassSurface(
+                        modifier = Modifier.fillMaxWidth().clickable { onPlayTracks(list, 0) },
+                        cornerRadius = 16.dp,
+                        tintAlpha = 0.52f,
+                        borderAlpha = 0.24f,
+                        elevation = 6.dp,
+                    ) {
+                        Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ArtworkBox(bitmap = bmp, size = 50.dp, corner = 11.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(album, color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${first?.artist.orEmpty()} • ${list.size} tracks", color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
             }
             "Artists" -> {
                 items(artistGroups.entries.toList(), key = { it.key }) { (artist, list) ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xAA141620))
-                            .clickable { onPlayTracks(list, 0) }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    LiquidGlassSurface(
+                        modifier = Modifier.fillMaxWidth().clickable { onPlayTracks(list, 0) },
+                        cornerRadius = 16.dp,
+                        tintAlpha = 0.52f,
+                        borderAlpha = 0.24f,
+                        elevation = 6.dp,
                     ) {
-                        Text(artist, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        Text("${list.size} tracks", color = Color.White.copy(alpha = 0.64f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(artist, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text("${list.size} tracks", color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                        }
                     }
                 }
             }
@@ -1041,73 +1023,9 @@ private fun LibraryScreen(
 }
 
 @Composable
-private fun QueueScreen(
-    state: MochyUiState,
-    bottomPad: Dp,
-    onPlayAt: (Int) -> Unit,
-    onPlayHistory: (List<Track>, Int) -> Unit,
-    onRemove: (Int) -> Unit,
-    onClearQueue: () -> Unit,
-    onClearHistory: () -> Unit,
-    onToggleShuffle: () -> Unit,
-    onCycleRepeat: () -> Unit,
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                ActionPill(if (state.shuffleEnabled) "Shuffle: On" else "Shuffle", primary = state.shuffleEnabled, onClick = onToggleShuffle)
-                ActionPill(
-                    when (state.repeatMode) {
-                        RepeatModeState.OFF -> "Repeat"
-                        RepeatModeState.ALL -> "Repeat All"
-                        RepeatModeState.ONE -> "Repeat 1"
-                    },
-                    primary = state.repeatMode != RepeatModeState.OFF,
-                    onClick = onCycleRepeat,
-                )
-                Spacer(Modifier.weight(1f))
-                if (state.queue.isNotEmpty()) ActionPill("Clear", onClick = onClearQueue)
-            }
-        }
-        if (state.queue.isEmpty()) {
-            item { EmptyNote("Queue is empty. Tap any song to start playing.") }
-        } else {
-            item { Text("Up Next", color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-            itemsIndexed(state.queue, key = { idx, t -> "q_${t.id}_$idx" }) { idx, track ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        TrackRow(track, isCurrent = idx == state.queueIndex || state.currentTrack?.id == track.id, onMore = {}) {
-                            onPlayAt(idx)
-                        }
-                    }
-                    IconButton(onClick = { onRemove(idx) }) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = Color.White.copy(alpha = 0.54f), modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-        }
-        if (state.history.isNotEmpty()) {
-            item {
-                Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("History", color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    Text("Clear", color = Color.White.copy(alpha = 0.60f), fontFamily = InterFontFamily, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onClearHistory).padding(6.dp))
-                }
-            }
-            itemsIndexed(state.history.take(15), key = { idx, t -> "h_${t.id}_$idx" }) { idx, track ->
-                TrackRow(track, isCurrent = false, onMore = {}) { onPlayHistory(state.history, idx) }
-            }
-        }
-    }
-}
-
-@Composable
 private fun EmptyNote(text: String) {
     Box(Modifier.fillMaxWidth().padding(vertical = 36.dp, horizontal = 18.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 14.sp)
+        Text(text, color = Color.White.copy(alpha = 0.70f), fontFamily = InterFontFamily, fontSize = 14.sp)
     }
 }
 
@@ -1123,7 +1041,7 @@ private fun LocalTrackCard(track: Track, onClick: () -> Unit) {
     ) {
         ArtworkBox(bitmap = bmp, size = 136.dp, corner = 14.dp)
         Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(track.artist, color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(track.artist, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1141,18 +1059,18 @@ private fun OnlinePlaylistCard(playlist: OnlinePlaylist, onClick: () -> Unit) {
                 .size(142.dp)
                 .shadow(10.dp, RoundedCornerShape(14.dp))
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF1F2230))
-                .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(14.dp)),
+                .background(Color(0x661C2030))
+                .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp)),
             contentAlignment = Alignment.Center,
         ) {
             if (bmp != null) {
                 Image(bmp!!.asImageBitmap(), contentDescription = playlist.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
-                Icon(Icons.Rounded.Favorite, contentDescription = null, tint = Color.White, modifier = Modifier.size(38.dp))
+                Icon(painterResource(R.drawable.ic_heart_filled), contentDescription = null, tint = Color.White, modifier = Modifier.size(36.dp))
             }
         }
         Text(playlist.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(playlist.subtitle, color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(playlist.subtitle, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1167,7 +1085,7 @@ private fun OnlineTrackCard(track: Track, onClick: () -> Unit) {
     ) {
         ArtworkBox(bitmap = bmp, size = 142.dp, corner = 14.dp)
         Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(track.artist, color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(track.artist, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1184,13 +1102,13 @@ private fun PlaylistDetailView(
     onMore: (Track) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                Icon(painterResource(R.drawable.ic_back), contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, color = Color.White, fontFamily = InterFontFamily, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(subtitle, color = Color.White.copy(alpha = 0.70f), fontFamily = InterFontFamily, fontSize = 12.sp)
+                Text(subtitle, color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp)
             }
         }
         if (loading) {
@@ -1213,7 +1131,6 @@ private fun PlaylistDetailView(
 
 @Composable
 private fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onClick: () -> Unit) {
-    val bg = if (isCurrent) Color.White.copy(alpha = 0.17f) else Color(0x9E12141E)
     val ctx = LocalContext.current
     val art by produceState<Bitmap?>(
         initialValue = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl) else MediaScanner.getCachedArtwork(track),
@@ -1226,125 +1143,164 @@ private fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onCli
             else null
         }
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(bg)
-            .border(1.dp, if (isCurrent) Color.White.copy(alpha = 0.34f) else Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        cornerRadius = 15.dp,
+        tintAlpha = if (isCurrent) 0.72f else 0.48f,
+        tintColor = if (isCurrent) Color(0xFF23293E) else Color(0xFF141826),
+        borderAlpha = if (isCurrent) 0.48f else 0.22f,
+        elevation = if (isCurrent) 8.dp else 4.dp,
     ) {
-        ArtworkBox(bitmap = art, size = 46.dp, corner = 10.dp)
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                "${track.artist} • ${if (track.isOnline) "YT Music" else FormatBadge.codecLabel(track.mimeType, track.filePath)}",
-                color = Color.White.copy(alpha = 0.68f),
-                fontFamily = InterFontFamily,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ArtworkBox(bitmap = art, size = 46.dp, corner = 10.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "${track.artist} • ${if (track.isOnline) "YT Music" else FormatBadge.codecLabel(track.mimeType, track.filePath)}",
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontFamily = InterFontFamily,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (track.durationMs > 0L) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    FormatBadge.formatDuration(track.durationMs),
+                    color = Color.White.copy(alpha = 0.60f),
+                    fontFamily = InterFontFamily,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            Spacer(Modifier.width(2.dp))
+            IconButton(onClick = onMore, modifier = Modifier.size(34.dp)) {
+                Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(18.dp))
+            }
         }
-        if (track.durationMs > 0L) {
-            Text(FormatBadge.formatDuration(track.durationMs), color = Color.White.copy(alpha = 0.56f), fontFamily = InterFontFamily, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(positionMsFlow: StateFlow<Long>, durationMs: Long, modifier: Modifier = Modifier) {
+    val positionMs by positionMsFlow.collectAsState()
+    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 28.dp, vertical = 2.dp)
+            .height(2.dp)
+            .clip(RoundedCornerShape(1.dp))
+            .background(Color.White.copy(alpha = 0.16f)),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(Color.White.copy(alpha = 0.88f)))
+    }
+}
+
+@Composable
+private fun TimeLabelsRow(
+    track: Track,
+    isResolvingStream: Boolean,
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long,
+    onQualityClick: () -> Unit,
+) {
+    val positionMs by positionMsFlow.collectAsState()
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(FormatBadge.formatDuration(positionMs), color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            if (isResolvingStream) {
+                Text("Resolving…", color = Color.White.copy(alpha = 0.76f), fontFamily = InterFontFamily, fontSize = 11.sp)
+            } else {
+                AudioQualityBadge(track = track, onClick = onQualityClick)
+            }
         }
-        IconButton(onClick = onMore, modifier = Modifier.size(32.dp)) {
-            Icon(Icons.Rounded.MoreHoriz, contentDescription = "Options", tint = Color.White.copy(alpha = 0.68f), modifier = Modifier.size(18.dp))
-        }
+        Text(FormatBadge.formatRemaining(positionMs, durationMs), color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium)
     }
 }
 
 @Composable
 private fun MiniPlayerBar(
     state: MochyUiState,
+    positionMsFlow: StateFlow<Long>,
+    hideThumbForHero: Boolean,
+    onArtPositioned: (Rect) -> Unit,
     onOpen: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
-    onToggleShuffle: () -> Unit,
-    onCycleRepeat: () -> Unit,
+    onOpenQueue: () -> Unit,
     onQualityClick: () -> Unit,
 ) {
     val track = state.currentTrack ?: return
-    val progress = if (state.durationMs > 0L) (state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f) else 0f
-
     LiquidGlassSurface(
         modifier = Modifier
             .fillMaxWidth()
             .height(64.dp)
             .clickable(onClick = onOpen),
         cornerRadius = 32.dp,
-        tintAlpha = 0.99f,
-        tintColor = Color(0xFF0E1017),
-        borderAlpha = 0.26f,
+        tintAlpha = 0.80f,
+        tintColor = Color(0xFF10131D),
+        borderAlpha = 0.36f,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Ultra-slim 2 px bottom playback progress bar matching desktop Main.qml:343
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 2.dp)
-                    .height(2.dp)
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(Color.White.copy(alpha = 0.14f)),
+            MiniPlayerProgressBar(
+                positionMsFlow = positionMsFlow,
+                durationMs = state.durationMs,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+            Row(
+                modifier = Modifier.fillMaxSize().padding(start = 10.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(progress)
-                        .fillMaxHeight()
-                        .background(Color.White.copy(alpha = 0.80f)),
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 10.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ArtworkBox(bitmap = state.artwork, size = 44.dp, corner = 12.dp)
+                        .onGloballyPositioned { onArtPositioned(it.boundsInRoot()) }
+                        .alpha(if (hideThumbForHero) 0f else 1f),
+                ) {
+                    ArtworkBox(bitmap = state.artwork, size = 44.dp, corner = 12.dp)
+                }
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(track.artist, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Text(track.artist, color = Color.White.copy(alpha = 0.70f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                         AudioQualityBadge(track = track, compact = true, onClick = onQualityClick)
                     }
                 }
-                IconButton(onClick = onPrevious, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(22.dp))
+                IconButton(onClick = onPrevious, modifier = Modifier.size(32.dp)) {
+                    Icon(painterResource(R.drawable.ic_prev), contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = onPlayPause, modifier = Modifier.size(38.dp)) {
-                    Icon(if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, contentDescription = "Play/Pause", tint = Color.White, modifier = Modifier.size(26.dp))
+                IconButton(onClick = onPlayPause, modifier = Modifier.size(36.dp)) {
+                    Icon(painterResource(if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play), contentDescription = "Play/Pause", tint = Color.White, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onNext, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(22.dp))
+                IconButton(onClick = onNext, modifier = Modifier.size(32.dp)) {
+                    Icon(painterResource(R.drawable.ic_next), contentDescription = "Next", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onOpenQueue, modifier = Modifier.size(32.dp)) {
+                    Icon(painterResource(R.drawable.ic_queue), contentDescription = "Queue", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(17.dp))
                 }
             }
         }
     }
 }
 
-/**
- * Exact Desktop Half-Window (`width < 1000 px`) Now Playing view:
- * - Zero top grabber bar! Swipe-down anywhere dismisses smoothly back to mini-player.
- * - Full-bleed top-feathered cover art melting seamlessly into the shared OKLab Voronoi mosaic backdrop.
- * - Smooth `morphProgress` transition into compact top header when viewing Lyrics or Queue.
- * - Borderless `♡` and `•••` at rest.
- * - Auto-hiding transport controls in Lyrics view (tap anywhere to reveal/hide).
- * - Locked 100% gain (no volume slider).
- */
 @Composable
 private fun NowPlayingScreen(
     track: Track,
     state: MochyUiState,
+    positionMsFlow: StateFlow<Long>,
     activePage: String,
+    heroProgress: Float,
+    heroFlyActive: Boolean,
     isLiked: Boolean,
+    onArtPositioned: (Rect) -> Unit,
     onPageChange: (String) -> Unit,
     onClose: () -> Unit,
     onPlayPause: () -> Unit,
@@ -1353,6 +1309,10 @@ private fun NowPlayingScreen(
     onPrevious: () -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
+    onToggleAutomix: () -> Unit,
+    onClearQueue: () -> Unit,
+    onClearHistory: () -> Unit,
+    onPlayHistory: (List<Track>, Int) -> Unit,
     onToggleLike: () -> Unit,
     onOpenMenu: () -> Unit,
     onOpenQualityDialog: () -> Unit,
@@ -1361,6 +1321,8 @@ private fun NowPlayingScreen(
     onRefetchLyrics: () -> Unit,
     onPlayQueueIndex: (Int) -> Unit,
     onRemoveQueueIndex: (Int) -> Unit,
+    onPlayAutomixIndex: (Int) -> Unit,
+    onMoreTrack: (Track) -> Unit,
 ) {
     val morphedCompact = activePage == "lyrics" || activePage == "queue"
     val morphProgress by animateFloatAsState(
@@ -1369,12 +1331,12 @@ private fun NowPlayingScreen(
         label = "npMorph",
     )
     val artScale by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.0f else 0.95f,
+        targetValue = if (state.isPlaying) 1.0f else 0.94f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
         label = "artScale",
     )
+    val stageFade = ((heroProgress - 0.62f) / 0.38f).coerceIn(0f, 1f)
 
-    // Auto-hide transport controls while reading Lyrics (Apple Music Android ergonomics).
     var controlsVisible by remember(activePage, state.settings.autoHideLyricsControls) { mutableStateOf(true) }
     LaunchedEffect(activePage, state.isPlaying, controlsVisible, state.settings.autoHideLyricsControls) {
         if (activePage == "lyrics" && state.isPlaying && controlsVisible && state.settings.autoHideLyricsControls) {
@@ -1383,7 +1345,6 @@ private fun NowPlayingScreen(
         }
     }
 
-    // Swipe-down to minimize gesture.
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val animatedDragY by animateFloatAsState(dragOffsetY, spring(stiffness = Spring.StiffnessMedium), label = "dragY")
 
@@ -1394,25 +1355,24 @@ private fun NowPlayingScreen(
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragEnd = {
-                        if (dragOffsetY > 180f) onClose()
+                        if (dragOffsetY > 170f) onClose()
                         dragOffsetY = 0f
                     },
                     onDragCancel = { dragOffsetY = 0f },
                     onVerticalDrag = { _, dragAmount ->
-                        if (dragAmount > 0f || dragOffsetY > 0f) {
-                            dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
-                        }
+                        if (dragAmount > 0f || dragOffsetY > 0f) dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
                     },
                 )
             },
     ) {
-        // Full-bleed top-feathered cover art (NowPlayingView.qml:566-635) melting smoothly into mosaic backdrop!
+        // Full-bleed feathered cover (matches desktop compactHero frosted mask; hidden mid-hero flight so only flying cover shows!)
         if (morphProgress < 0.995f) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(0.56f)
-                    .alpha(1f - morphProgress)
+                    .onGloballyPositioned { if (activePage == "artwork") onArtPositioned(it.boundsInRoot()) }
+                    .alpha(if (heroFlyActive && activePage == "artwork") 0f else ((heroProgress - 0.35f) / 0.65f).coerceIn(0f, 1f) * (1f - morphProgress))
                     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                     .drawWithContent {
                         drawContent()
@@ -1436,67 +1396,65 @@ private fun NowPlayingScreen(
                         modifier = Modifier.fillMaxSize().scale(artScale),
                     )
                 } else {
-                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White.copy(alpha = 0.25f), modifier = Modifier.size(92.dp))
+                    Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.25f), modifier = Modifier.size(86.dp))
                 }
             }
         }
 
-        // Foreground content over the shared live MeshBackdrop
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer { alpha = stageFade }
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            // Compact morphed header (visible on Lyrics / Queue — zero top grabber bar!)
             AnimatedVisibility(
                 visible = morphedCompact,
                 enter = fadeIn(tween(240)) + expandVertically(tween(300, easing = HeroEase)),
                 exit = fadeOut(tween(180)) + shrinkVertically(tween(240, easing = HeroEase)),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(modifier = Modifier.clickable { onPageChange("artwork") }) {
+                    Box(
+                        modifier = Modifier
+                            .onGloballyPositioned { if (morphedCompact) onArtPositioned(it.boundsInRoot()) }
+                            .alpha(if (heroFlyActive && morphedCompact) 0f else 1f)
+                            .clickable { onPageChange("artwork") },
+                    ) {
                         ArtworkBox(bitmap = state.artwork, size = 48.dp, corner = 10.dp)
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f).clickable { onPageChange("artwork") }) {
                         Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            track.artist,
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontFamily = InterFontFamily,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Text(track.artist, color = Color.White.copy(alpha = 0.74f), fontFamily = InterFontFamily, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    IconButton(onClick = { onPageChange(if (activePage == "queue") "lyrics" else "queue") }) {
+                        Icon(
+                            painterResource(R.drawable.ic_queue),
+                            contentDescription = "Queue & Automix",
+                            tint = if (activePage == "queue") Color.White else Color.White.copy(alpha = 0.80f),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                     IconButton(onClick = onToggleLike) {
-                        Icon(if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, contentDescription = "Like", tint = Color.White)
+                        Icon(painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart), contentDescription = "Like", tint = Color.White, modifier = Modifier.size(21.dp))
                     }
                     IconButton(onClick = onOpenMenu) {
-                        Icon(Icons.Rounded.MoreHoriz, contentDescription = "Options", tint = Color.White)
+                        Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White, modifier = Modifier.size(21.dp))
                     }
                 }
             }
 
-            // Middle dynamic slot: Artwork spacer OR full-height Lyrics OR Queue
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            ) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (activePage) {
                     "lyrics" -> {
                         WordSweepLyricsPanel(
                             lyrics = state.lyrics,
                             loading = state.lyricsLoading,
                             message = state.lyricsMessage,
-                            positionMs = state.positionMs,
+                            positionMsFlow = positionMsFlow,
                             offsetMs = state.lyricOffsetMs,
                             isPlaying = state.isPlaying,
                             highQuality = state.settings.glassQuality != "Reduced",
@@ -1509,45 +1467,101 @@ private fun NowPlayingScreen(
                         )
                     }
                     "queue" -> {
+                        // Separate Up Next (user queue) + Infinite Automix (∞) + History!
+                        val upNextItems = state.queue.drop((state.queueIndex + 1).coerceAtLeast(0))
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             item {
-                                Text("Playing Next", color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    ActionPill("Shuffle", primary = state.shuffleEnabled, iconRes = R.drawable.ic_shuffle, onClick = onToggleShuffle)
+                                    ActionPill(
+                                        when (state.repeatMode) {
+                                            RepeatModeState.OFF -> "Repeat"
+                                            RepeatModeState.ALL -> "Repeat All"
+                                            RepeatModeState.ONE -> "Repeat 1"
+                                        },
+                                        primary = state.repeatMode != RepeatModeState.OFF,
+                                        iconRes = if (state.repeatMode == RepeatModeState.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat,
+                                        onClick = onCycleRepeat,
+                                    )
+                                    ActionPill("Automix", primary = state.settings.upNextAutoplay, iconRes = R.drawable.ic_automix_infinity, onClick = onToggleAutomix)
+                                    Spacer(Modifier.weight(1f))
+                                    if (upNextItems.isNotEmpty()) {
+                                        ActionPill("Clear", iconRes = R.drawable.ic_trash, onClick = onClearQueue)
+                                    }
+                                }
                             }
-                            itemsIndexed(state.queue, key = { i, t -> "npq_${t.id}_$i" }) { idx, item ->
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(Modifier.weight(1f)) {
-                                        TrackRow(item, isCurrent = idx == state.queueIndex || item.id == track.id, onMore = onOpenMenu) {
-                                            onPlayQueueIndex(idx)
+
+                            item {
+                                Text("Up Next (${upNextItems.size})", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+                            }
+                            if (upNextItems.isEmpty()) {
+                                item {
+                                    Text("No songs queued. Use ••• → Play Next or Add Queue to stack tracks ahead of Automix.", color = Color.White.copy(alpha = 0.56f), fontFamily = InterFontFamily, fontSize = 12.sp)
+                                }
+                            } else {
+                                itemsIndexed(upNextItems, key = { i, t -> "upn_${t.id}_$i" }) { offset, item ->
+                                    val realIdx = state.queueIndex + 1 + offset
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.weight(1f)) {
+                                            TrackRow(item, isCurrent = false, onMore = { onMoreTrack(item) }) { onPlayQueueIndex(realIdx) }
+                                        }
+                                        IconButton(onClick = { onRemoveQueueIndex(realIdx) }) {
+                                            Icon(painterResource(R.drawable.ic_close), contentDescription = "Remove", tint = Color.White.copy(alpha = 0.55f), modifier = Modifier.size(16.dp))
                                         }
                                     }
-                                    IconButton(onClick = { onRemoveQueueIndex(idx) }) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = Color.White.copy(alpha = 0.50f), modifier = Modifier.size(16.dp))
+                                }
+                            }
+
+                            item {
+                                Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(painterResource(R.drawable.ic_automix_infinity), contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Column {
+                                        Text(
+                                            if (state.settings.upNextAutoplay) "Automix • Playing similar music endlessly" else "Automix • Paused",
+                                            color = Color.White,
+                                            fontFamily = InterFontFamily,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
                                     }
+                                }
+                            }
+                            if (state.automixLoading && state.automixTracks.isEmpty()) {
+                                item { Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp) } }
+                            } else {
+                                itemsIndexed(state.automixTracks, key = { i, t -> "am_${t.ytVideoId}_$i" }) { idx, item ->
+                                    TrackRow(item, isCurrent = false, onMore = { onMoreTrack(item) }) { onPlayAutomixIndex(idx) }
+                                }
+                            }
+
+                            if (state.history.isNotEmpty()) {
+                                item {
+                                    Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("History", color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                        Text("Clear", color = Color.White.copy(alpha = 0.62f), fontFamily = InterFontFamily, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onClearHistory).padding(6.dp))
+                                    }
+                                }
+                                itemsIndexed(state.history.take(10), key = { i, t -> "qh_${t.id}_$i" }) { idx, item ->
+                                    TrackRow(item, isCurrent = false, onMore = { onMoreTrack(item) }) { onPlayHistory(state.history, idx) }
                                 }
                             }
                         }
                     }
-                    else -> {
-                        Spacer(Modifier.fillMaxSize())
-                    }
+                    else -> Spacer(Modifier.fillMaxSize())
                 }
             }
 
-            // Bottom transport chrome (auto-hides smoothly in Lyrics view when playing!)
             AnimatedVisibility(
                 visible = activePage != "lyrics" || controlsVisible || !state.settings.autoHideLyricsControls,
                 enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = HeroEase)),
                 exit = fadeOut(tween(200)) + shrinkVertically(tween(240, easing = HeroEase)),
             ) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp)
-                        .padding(bottom = 12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (activePage == "artwork") {
@@ -1557,52 +1571,40 @@ private fun NowPlayingScreen(
                                 val sub = listOf(track.artist, track.album.takeIf { it.isNotEmpty() && it != "Unknown Album" }.orEmpty())
                                     .filter { it.isNotEmpty() }
                                     .joinToString(" • ")
-                                Text(sub, color = Color.White.copy(alpha = 0.76f), fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(sub, color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            // Borderless ♡ and ••• at rest (matches desktop NowPlayingView!)
                             IconButton(onClick = onToggleLike) {
-                                Icon(if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, contentDescription = "Like", tint = Color.White, modifier = Modifier.size(24.dp))
+                                Icon(painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart), contentDescription = "Like", tint = Color.White, modifier = Modifier.size(22.dp))
                             }
                             IconButton(onClick = onOpenMenu) {
-                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "Options", tint = Color.White, modifier = Modifier.size(24.dp))
+                                Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White, modifier = Modifier.size(22.dp))
                             }
                         }
                         Spacer(Modifier.height(10.dp))
                     }
 
-                    // Slim Apple Music tracking bar + timestamps + centered clickable Lossless badge
-                    AppleScrubber(positionMs = state.positionMs, durationMs = state.durationMs, onSeek = onSeek)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(FormatBadge.formatDuration(state.positionMs), color = Color.White.copy(alpha = 0.70f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                            if (state.isResolvingStream) {
-                                Text("Resolving…", color = Color.White.copy(alpha = 0.74f), fontFamily = InterFontFamily, fontSize = 11.sp)
-                            } else {
-                                AudioQualityBadge(track = track, onClick = onOpenQualityDialog)
-                            }
-                        }
-                        Text(FormatBadge.formatRemaining(state.positionMs, state.durationMs), color = Color.White.copy(alpha = 0.70f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    }
+                    AppleScrubber(positionMsFlow = positionMsFlow, durationMs = state.durationMs, onSeek = onSeek)
+                    TimeLabelsRow(track = track, isResolvingStream = state.isResolvingStream, positionMsFlow = positionMsFlow, durationMs = state.durationMs, onQualityClick = onOpenQualityDialog)
 
                     Spacer(Modifier.height(14.dp))
 
-                    // Borderless transport controls (locked 100% gain, NO volume bar!)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(onClick = onToggleShuffle) {
-                            Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle", tint = if (state.shuffleEnabled) Color.White else Color.White.copy(alpha = 0.45f), modifier = Modifier.size(22.dp))
+                            Icon(painterResource(R.drawable.ic_shuffle), contentDescription = "Shuffle", tint = if (state.shuffleEnabled) Color.White else Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(38.dp))
+                            Icon(painterResource(R.drawable.ic_prev), contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(30.dp))
                         }
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
+                                .size(66.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.14f))
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
                                 .clickable(onClick = onPlayPause),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -1610,29 +1612,28 @@ private fun NowPlayingScreen(
                                 CircularProgressIndicator(color = Color.White, modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
                             } else {
                                 Icon(
-                                    if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    painterResource(if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
                                     contentDescription = "Play/Pause",
                                     tint = Color.White,
-                                    modifier = Modifier.size(40.dp),
+                                    modifier = Modifier.size(30.dp),
                                 )
                             }
                         }
                         IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                            Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(38.dp))
+                            Icon(painterResource(R.drawable.ic_next), contentDescription = "Next", tint = Color.White, modifier = Modifier.size(30.dp))
                         }
                         IconButton(onClick = onCycleRepeat) {
                             Icon(
-                                if (state.repeatMode == RepeatModeState.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                                painterResource(if (state.repeatMode == RepeatModeState.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
                                 contentDescription = "Repeat",
                                 tint = if (state.repeatMode != RepeatModeState.OFF) Color.White else Color.White.copy(alpha = 0.45f),
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Bottom sub-page switchers: Lyrics & Queue (remembers active state on reopen!)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1640,18 +1641,18 @@ private fun NowPlayingScreen(
                     ) {
                         IconButton(onClick = { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") }) {
                             Icon(
-                                Icons.Rounded.Lyrics,
+                                painterResource(R.drawable.ic_lyrics),
                                 contentDescription = "Lyrics",
                                 tint = if (activePage == "lyrics") Color.White else Color.White.copy(alpha = 0.56f),
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(21.dp),
                             )
                         }
                         IconButton(onClick = { onPageChange(if (activePage == "queue") "artwork" else "queue") }) {
                             Icon(
-                                Icons.AutoMirrored.Rounded.QueueMusic,
-                                contentDescription = "Queue",
+                                painterResource(R.drawable.ic_queue),
+                                contentDescription = "Queue & Automix",
                                 tint = if (activePage == "queue") Color.White else Color.White.copy(alpha = 0.56f),
-                                modifier = Modifier.size(22.dp),
+                                modifier = Modifier.size(21.dp),
                             )
                         }
                     }
@@ -1663,10 +1664,7 @@ private fun NowPlayingScreen(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun YouTubeLoginOverlay(
-    onCookiesReady: (String) -> Unit,
-    onClose: () -> Unit,
-) {
+private fun YouTubeLoginOverlay(onCookiesReady: (String) -> Unit, onClose: () -> Unit) {
     var captured by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
@@ -1677,7 +1675,7 @@ private fun YouTubeLoginOverlay(
     ) {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Sign in to YouTube Music", color = Color.White, fontFamily = InterFontFamily, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(start = 8.dp))
-            IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White) }
+            IconButton(onClick = onClose) { Icon(painterResource(R.drawable.ic_close), contentDescription = "Close", tint = Color.White, modifier = Modifier.size(20.dp)) }
         }
         AndroidView(
             modifier = Modifier.fillMaxSize(),
@@ -1719,14 +1717,10 @@ private fun YouTubeLoginOverlay(
 
 @Composable
 private fun PermissionCard(onRequestPermission: () -> Unit, onPickFile: () -> Unit) {
-    LiquidGlassSurface(
-        modifier = Modifier.fillMaxWidth().padding(20.dp),
-        cornerRadius = 22.dp,
-        tintAlpha = 0.85f,
-    ) {
+    LiquidGlassSurface(modifier = Modifier.fillMaxWidth().padding(20.dp), cornerRadius = 22.dp, tintAlpha = 0.65f) {
         Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Allow Audio Access", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("Grant access to your music files so Mochy can scan FLAC, ALAC, MP3, M4A, Opus, and WAV tracks.", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 14.sp)
+            Text("Grant access to your music files so Mochy can scan FLAC, ALAC, MP3, M4A, Opus, and WAV tracks.", color = Color.White.copy(alpha = 0.80f), fontFamily = InterFontFamily, fontSize = 14.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = onRequestPermission, colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF0C0D12)), shape = RoundedCornerShape(50)) {
                     Text("Grant Access", fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold)
@@ -1745,14 +1739,14 @@ private fun ArtworkBox(bitmap: Bitmap?, size: Dp, corner: Dp) {
         modifier = Modifier
             .size(size)
             .clip(RoundedCornerShape(corner))
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(corner)),
+            .background(Color(0x55181C2C))
+            .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(corner)),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
             Image(bitmap = bitmap.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         } else {
-            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(size * 0.42f))
+            Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(size * 0.44f))
         }
     }
 }

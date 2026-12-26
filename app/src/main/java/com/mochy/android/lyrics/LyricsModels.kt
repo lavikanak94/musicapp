@@ -37,7 +37,7 @@ data class ParsedLyrics(
     val source: String = "Unknown",
     val songWriters: List<String> = emptyList(),
 ) {
-    /** Strictly favors true Apple/TTML word sync > enhanced LRC > line-synced LRC > plain. */
+    /** Base quality tier matching desktop LyricsParser (1000 word TTML > 800 word LRC > 400 synced > 100 plain). */
     val qualityScore: Int
         get() = when {
             isWordSynced && isOfficialTtml -> 1000

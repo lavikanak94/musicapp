@@ -84,21 +84,24 @@ object LyricsRepository {
 
         val candidates = coroutineScope {
             listOf(
+                async { fetchBetterLyrics(title, artist, album, durSec) },
+                async { fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec) },
+                async { fetchUnison("https://unison.boidu.dev/lyrics", title, artist, album, durSec) },
                 async { fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec) },
                 async { fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec) },
-                async { fetchUnison(title, artist, album, durSec) },
+                async { fetchBiniLyrics(title, artist, album, durSec) },
                 async { fetchSimpMusic(track.ytVideoId, title, artist, durSec) },
                 async { fetchLrclib(title, artist, album, durSec) },
             ).awaitAll().filterNotNull()
         }
 
-        val best = candidates.maxByOrNull { it.parsed.qualityScore }
+        val best = candidates.maxByOrNull { rankScore(it.parsed) }
         if (best != null) {
             memoryCache[key] = best.parsed
             db?.saveLyricsCache(key, true, best.rawFormat, best.parsed.source, best.rawPayload)
             Log.i(
                 TAG,
-                "Lyrics winner=\"${best.parsed.source}\" wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} candidates=${candidates.size}",
+                "Lyrics winner=\"${best.parsed.source}\" rank=${rankScore(best.parsed)} wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} candidates=${candidates.size}",
             )
             best.parsed
         } else {
@@ -106,6 +109,16 @@ object LyricsRepository {
             Log.i(TAG, "Lyrics not found for \"$title\" (saved 7-day miss cache)")
             null
         }
+    }
+
+    fun rankScore(parsed: ParsedLyrics): Int {
+        var score = parsed.qualityScore
+        if (parsed.lines.any { it.isDuetRight }) score += 250
+        if (parsed.lines.any { it.backgroundWords.isNotEmpty() || it.backgroundText.isNotEmpty() }) score += 250
+        if (parsed.source.contains("BetterLyrics", ignoreCase = true) || parsed.source.contains("Unison", ignoreCase = true)) {
+            score += 120
+        }
+        return score
     }
 
     private fun fetchLyricsPlus(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
@@ -120,7 +133,35 @@ object LyricsRepository {
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "lyricsplus", body) else null
     }
 
-    private fun fetchUnison(title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private fun fetchBetterLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
+        if (artist.isEmpty()) return null
+        val q = buildString {
+            append("s=").append(enc(title))
+            append("&a=").append(enc(artist))
+            if (album.isNotEmpty()) append("&al=").append(enc(album))
+            if (durSec > 0L) append("&d=").append(durSec)
+        }
+        val body = httpGet("https://api.betterlyrics.org/getLyrics?$q")
+            ?: httpGet("https://api.betterlyrics.org/ttml/getLyrics?$q")
+            ?: return null
+        val trimmed = body.trim()
+        val raw = if (trimmed.startsWith("{")) {
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+            val data = obj.optJSONObject("data")
+            (data?.optString("ttml").orEmpty()
+                .ifEmpty { data?.optString("lyrics").orEmpty() }
+                .ifEmpty { obj.optString("ttml") }
+                .ifEmpty { obj.optString("lyrics") })
+                .trim()
+        } else {
+            trimmed
+        }
+        if (raw.isEmpty() || !raw.contains("<tt", ignoreCase = true)) return null
+        val parsed = LrcParser.parseTtml(raw, source = "BetterLyrics • Apple")
+        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", raw) else null
+    }
+
+    private fun fetchUnison(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
         if (artist.isEmpty()) return null
         val q = buildString {
             append("song=").append(enc(title))
@@ -128,12 +169,34 @@ object LyricsRepository {
             if (album.isNotEmpty()) append("&album=").append(enc(album))
             if (durSec > 0L) append("&duration=").append(durSec)
         }
-        val body = httpGet("https://unison.boidu.dev/lyrics?$q") ?: return null
+        val body = httpGet("$base?$q") ?: return null
         val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        val ttml = obj.optString("ttml").ifEmpty { obj.optString("lyrics") }.trim()
+        val data = obj.optJSONObject("data")
+        val ttml = (data?.optString("ttml").orEmpty()
+            .ifEmpty { data?.optString("lyrics").orEmpty() }
+            .ifEmpty { obj.optString("ttml") }
+            .ifEmpty { obj.optString("lyrics") })
+            .trim()
         if (ttml.isEmpty()) return null
-        val parsed = LrcParser.parse(ttml, source = "BetterLyrics")
+        val parsed = LrcParser.parse(ttml, source = "Unison • Apple")
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", ttml) else null
+    }
+
+    private fun fetchBiniLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
+        if (artist.isEmpty()) return null
+        val q = buildString {
+            append("track=").append(enc(title))
+            append("&artist=").append(enc(artist))
+            if (album.isNotEmpty()) append("&album=").append(enc(album))
+            if (durSec > 0L) append("&duration=").append(durSec)
+        }
+        val body = httpGet("https://lyrics-api.binimum.org/?$q") ?: return null
+        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val ttmlUrl = obj.optString("ttmlUrl").ifEmpty { obj.optString("url") }.trim()
+        val xml = if (ttmlUrl.startsWith("http")) httpGet(ttmlUrl)?.trim().orEmpty() else obj.optString("ttml").trim()
+        if (xml.isEmpty() || !xml.contains("<tt", ignoreCase = true)) return null
+        val parsed = LrcParser.parseTtml(xml, source = "BiniLyrics • Apple")
+        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", xml) else null
     }
 
     private fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): Candidate? {
@@ -228,7 +291,7 @@ object LyricsRepository {
     }
 
     fun cacheKey(track: Track): String =
-        "${track.artist.lowercase()}|${track.title.lowercase()}|${track.durationMs / 1000L}"
+        "v2|${track.artist.lowercase()}|${track.title.lowercase()}|${track.durationMs / 1000L}"
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 }

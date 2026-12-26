@@ -44,6 +44,11 @@ data class AccountProfile(
     val isSelected: Boolean = false,
 )
 
+data class AutomixPage(
+    val tracks: List<Track> = emptyList(),
+    val continuation: String = "",
+)
+
 object YouTubeMusicClient {
     private const val ORIGIN = "https://music.youtube.com"
     private const val WEB_REMIX_UA =
@@ -207,6 +212,90 @@ object YouTubeMusicClient {
             }
             all
         }
+
+    /**
+     * Exact port of desktop InnerTubeClient::fetchNextRadio() for Infinite Automix (RDAMVM).
+     */
+    suspend fun fetchAutomixTracks(
+        videoId: String,
+        authHeaders: Map<String, String>,
+        continuation: String = "",
+    ): AutomixPage = withContext(Dispatchers.IO) {
+        if (videoId.isBlank() && continuation.isBlank()) return@withContext AutomixPage()
+        val extra = if (continuation.isEmpty()) {
+            mapOf(
+                "videoId" to videoId,
+                "playlistId" to "RDAMVM$videoId",
+                "isAudioOnly" to "true",
+            )
+        } else {
+            mapOf("continuation" to continuation)
+        }
+        val url = if (continuation.isEmpty()) {
+            "$ORIGIN/youtubei/v1/next?prettyPrint=false"
+        } else {
+            "$ORIGIN/youtubei/v1/next?prettyPrint=false&ctoken=$continuation&continuation=$continuation"
+        }
+        val body = postJson(url, webRemixPayload(extra), authHeaders) ?: return@withContext AutomixPage()
+        parseAutomixResponse(videoId, body)
+    }
+
+    fun parseAutomixResponse(seedVideoId: String, json: String): AutomixPage {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return AutomixPage()
+        var panel = root.optJSONObject("contents")
+            ?.optJSONObject("singleColumnMusicWatchNextResultsRenderer")
+            ?.optJSONObject("tabbedRenderer")
+            ?.optJSONObject("watchNextTabbedResultsRenderer")
+            ?.optJSONArray("tabs")
+            ?.optJSONObject(0)
+            ?.optJSONObject("tabRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicQueueRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("playlistPanelRenderer")
+        if (panel == null) {
+            panel = root.optJSONObject("continuationContents")?.optJSONObject("playlistPanelContinuation")
+        }
+        if (panel == null) return AutomixPage()
+        val cont = extractContinuationToken(panel.toString())
+        val arr = panel.optJSONArray("contents") ?: return AutomixPage(continuation = cont)
+        val out = mutableListOf<Track>()
+        val seen = mutableSetOf<String>()
+        if (seedVideoId.isNotEmpty()) seen += seedVideoId
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val pr = item.optJSONObject("playlistPanelVideoRenderer")
+                ?: item.optJSONObject("playlistPanelVideoWrapperRenderer")
+                    ?.optJSONObject("primaryRenderer")
+                    ?.optJSONObject("playlistPanelVideoRenderer")
+                ?: continue
+            val vid = pr.optString("videoId").trim()
+            if (vid.isEmpty() || !seen.add(vid)) continue
+            val title = joinRuns(pr.optJSONObject("title"))
+            if (title.isEmpty()) continue
+            val durMs = parseDurationMs(joinRuns(pr.optJSONObject("lengthText")))
+            val byline = joinRuns(pr.optJSONObject("longBylineText")).ifEmpty { joinRuns(pr.optJSONObject("shortBylineText")) }
+            val parts = byline.split(" • ").map { it.trim() }.filter {
+                it.isNotEmpty() && !isPlayCountToken(it) && !Regex("""^(19|20)\d{2}$""").matches(it)
+            }
+            val artist = parts.firstOrNull().orEmpty().ifEmpty { "YouTube Music" }
+            val album = parts.getOrNull(1).orEmpty()
+            out += Track(
+                id = vid.hashCode().toLong(),
+                uriString = "",
+                title = title,
+                artist = artist,
+                album = album,
+                durationMs = durMs,
+                mimeType = "audio/webm",
+                sizeBytes = 0L,
+                ytVideoId = vid,
+                artUrl = extractThumb(pr.optJSONObject("thumbnail")),
+                isOnline = true,
+            )
+        }
+        return AutomixPage(tracks = out, continuation = cont)
+    }
 
     /**
      * Anonymous direct player fallback — only returns streams that PASS the past-1MB Range probe
@@ -668,6 +757,7 @@ object YouTubeMusicClient {
             ?.optJSONObject("thumbnail")
             ?.optJSONArray("thumbnails")
             ?: obj.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            ?: obj.optJSONArray("thumbnails")
             ?: return ""
         var best = ""
         var bestW = -1
