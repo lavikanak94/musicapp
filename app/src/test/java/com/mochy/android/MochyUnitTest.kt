@@ -3,11 +3,14 @@ package com.mochy.android
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LrcParser
+import com.mochy.android.lyrics.LyricWord
+import com.mochy.android.lyrics.groupLexicalWords
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.PreviousAction
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
+import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -47,6 +50,95 @@ class MochyUnitTest {
     }
 
     @Test
+    fun parsesLyricsPlusAppleWordJsonAndSongwriters() {
+        val json = """
+            {
+              "type": "Word",
+              "metadata": {"source": "Apple", "songWriters": ["Kevin Parker"]},
+              "lyrics": [
+                {
+                  "time": 380, "duration": 1600, "text": "'Cause I was unsure",
+                  "element": {"singer": "v1"},
+                  "syllabus": [
+                    {"time": 380, "duration": 250, "text": "'Cause "},
+                    {"time": 630, "duration": 240, "text": "I "},
+                    {"time": 870, "duration": 260, "text": "un"},
+                    {"time": 1130, "duration": 850, "text": "sure"}
+                  ]
+                },
+                {
+                  "time": 2100, "duration": 900, "text": "Oh yeah",
+                  "element": {"singer": "v2", "isBackground": false},
+                  "syllabus": [{"time": 2100, "duration": 400, "text": "Oh "}, {"time": 2500, "duration": 500, "text": "yeah"}]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = LrcParser.parseLyricsPlusJson(json)
+        assertTrue(parsed.isWordSynced)
+        assertTrue(parsed.isOfficialTtml)
+        assertEquals(1000, parsed.qualityScore)
+        assertEquals(listOf("Kevin Parker"), parsed.songWriters)
+        assertEquals(2, parsed.lines.size)
+        assertFalse(parsed.lines[0].isDuetRight)
+        assertTrue(parsed.lines[1].isDuetRight)
+        // "un" + "sure" grouped into ONE non-breaking lexical word!
+        assertEquals(3, parsed.lines[0].wordGroups.size)
+        assertEquals(2, parsed.lines[0].wordGroups[2].syllables.size)
+    }
+
+    @Test
+    fun parsesTtmlWithDuetAndBackgroundVocals() {
+        val ttml = """
+            <tt><body><div>
+              <p begin="00:01.000" end="00:03.500" ttm:agent="v1">
+                <span begin="00:01.000" end="00:01.500">You </span>
+                <span begin="00:01.500" end="00:02.500">shine</span>
+                <span begin="00:02.500" end="00:03.500" ttm:role="x-bg">bright</span>
+              </p>
+              <p begin="00:04.000" end="00:06.000" ttm:agent="v2">
+                <span begin="00:04.000" end="00:05.000">Yeah</span>
+              </p>
+            </div></body></tt>
+        """.trimIndent()
+        val parsed = LrcParser.parseTtml(ttml)
+        assertTrue(parsed.isWordSynced)
+        assertEquals(2, parsed.lines.size)
+        assertEquals("bright", parsed.lines[0].backgroundText)
+        assertFalse(parsed.lines[0].isDuetRight)
+        assertTrue(parsed.lines[1].isDuetRight)
+    }
+
+    @Test
+    fun groupsConsecutiveSyllablesWithoutBreakingWords() {
+        val groups = groupLexicalWords(
+            listOf(
+                LyricWord("eu", 0, 100),
+                LyricWord("tha", 100, 200),
+                LyricWord("nized ", 200, 400),
+                LyricWord("yeah", 400, 700),
+            ),
+        )
+        assertEquals(2, groups.size)
+        assertEquals(3, groups[0].syllables.size)
+        assertEquals(1, groups[1].syllables.size)
+    }
+
+    @Test
+    fun extractsMosaicPaletteSafelyForChromaticAndMonochrome() {
+        val chromaPixels = IntArray(64) { if (it < 32) 0xFF7A2840.toInt() else 0xFF3E4B9E.toInt() }
+        val pal = ArtworkPaletteExtractor.extractFromArgb(chromaPixels)
+        assertTrue(pal.hasArtwork)
+        assertFalse(pal.isMonochrome)
+        assertTrue(pal.meshColors.size >= 2)
+
+        val whitePixels = IntArray(64) { 0xFFFFFFFF.toInt() }
+        val monoPal = ArtworkPaletteExtractor.extractFromArgb(whitePixels)
+        assertTrue(monoPal.isMonochrome)
+        assertTrue(monoPal.meshColors.size >= 2)
+    }
+
+    @Test
     fun fallsBackToPlainLyrics() {
         val parsed = LrcParser.parse("Line one\nLine two")
         assertFalse(parsed.isSynced)
@@ -59,19 +151,19 @@ class MochyUnitTest {
         val flac = Track(
             id = 1,
             uriString = "content://test/1",
-            title = "Gossip",
+            title = "Disciples",
             artist = "Tame Impala",
             album = "Currents",
-            durationMs = 55_400L,
+            durationMs = 108_480L,
             mimeType = "audio/flac",
-            sizeBytes = 10_000_000L,
+            sizeBytes = 20_000_000L,
             sampleRateHz = 44_100,
             bitsPerSample = 16,
-            filePath = "/sdcard/Music/06 - Gossip.flac",
+            filePath = "/sdcard/Music/09 - Disciples.flac",
         )
         assertEquals("FLAC • 16-bit / 44.1 kHz", FormatBadge.formatAudioBadge(flac))
-        assertEquals("0:55", FormatBadge.formatDuration(55_400L))
-        assertEquals("-0:45", FormatBadge.formatRemaining(10_000L, 55_400L))
+        assertEquals("1:48", FormatBadge.formatDuration(108_480L))
+        assertEquals("-1:38", FormatBadge.formatRemaining(10_000L, 108_480L))
 
         val mp3 = flac.copy(mimeType = "audio/mpeg", bitrateBps = 320_000, bitsPerSample = 0, sampleRateHz = 44_100, filePath = "song.mp3")
         assertEquals("MP3 • 320 kbps", FormatBadge.formatAudioBadge(mp3))

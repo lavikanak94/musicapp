@@ -1,0 +1,180 @@
+package com.mochy.android.lyrics
+
+import android.util.Log
+import com.mochy.android.data.Track
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import kotlin.math.abs
+
+/**
+ * Parallel multi-provider lyrics racer matching /home/lavi/Musicapp/src/lyrics/LyricsService.cpp.
+ * Strictly picks the highest-quality candidate:
+ * Apple/TTML word-sync (1000) > word-sync LRC/JSON (800) > line-synced LRC (400) > plain (100).
+ */
+object LyricsRepository {
+    private const val TAG = "Mochy"
+    private const val USER_AGENT = "Mochy-Android/0.2.0 (+https://github.com/realidkroo/Mochy-Music)"
+    private const val TIMEOUT_MS = 7_500
+    private val cache = mutableMapOf<String, ParsedLyrics>()
+
+    fun clearCacheFor(track: Track) {
+        cache.remove(cacheKey(track))
+    }
+
+    suspend fun fetchBestLyrics(track: Track, bypassCache: Boolean = false): ParsedLyrics? =
+        withContext(Dispatchers.IO) {
+            val key = cacheKey(track)
+            if (!bypassCache) cache[key]?.let { return@withContext it }
+
+            val title = track.title.trim()
+            val artist = track.artist.takeIf { it != "Unknown Artist" }?.trim().orEmpty()
+            val album = track.album.takeIf { it != "Unknown Album" }?.trim().orEmpty()
+            val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
+            if (title.isEmpty()) return@withContext null
+
+            val candidates = coroutineScope {
+                listOf(
+                    async { fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec) },
+                    async { fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec) },
+                    async { fetchUnison(title, artist, album, durSec) },
+                    async { fetchSimpMusic(track.ytVideoId, title, artist, durSec) },
+                    async { fetchLrclib(title, artist, album, durSec) },
+                ).awaitAll().filterNotNull()
+            }
+
+            val best = candidates.maxByOrNull { it.qualityScore }
+            if (best != null) {
+                cache[key] = best
+                Log.i(
+                    TAG,
+                    "Lyrics winner=\"${best.source}\" wordSynced=${best.isWordSynced} synced=${best.isSynced} lines=${best.lines.size} candidates=${candidates.size}",
+                )
+            } else {
+                Log.i(TAG, "Lyrics not found for \"$title\" (candidates=0)")
+            }
+            best
+        }
+
+    private fun fetchLyricsPlus(base: String, title: String, artist: String, album: String, durSec: Long): ParsedLyrics? {
+        val q = buildString {
+            append("title=").append(enc(title))
+            if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
+            if (album.isNotEmpty()) append("&album=").append(enc(album))
+            if (durSec > 0L) append("&duration=").append(durSec)
+        }
+        val body = httpGet("$base?$q") ?: return null
+        val parsed = LrcParser.parseLyricsPlusJson(body, source = "LyricsPlus")
+        return parsed.takeIf { it.lines.isNotEmpty() }
+    }
+
+    private fun fetchUnison(title: String, artist: String, album: String, durSec: Long): ParsedLyrics? {
+        if (artist.isEmpty()) return null
+        val q = buildString {
+            append("song=").append(enc(title))
+            append("&artist=").append(enc(artist))
+            if (album.isNotEmpty()) append("&album=").append(enc(album))
+            if (durSec > 0L) append("&duration=").append(durSec)
+        }
+        val body = httpGet("https://unison.boidu.dev/lyrics?$q") ?: return null
+        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val ttml = obj.optString("ttml").ifEmpty { obj.optString("lyrics") }.trim()
+        if (ttml.isEmpty()) return null
+        val parsed = LrcParser.parse(ttml, source = "BetterLyrics")
+        return parsed.takeIf { it.lines.isNotEmpty() }
+    }
+
+    private fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): ParsedLyrics? {
+        val url = if (videoId.isNotEmpty()) {
+            "https://api-lyrics.simpmusic.org/v1/$videoId"
+        } else {
+            "https://api-lyrics.simpmusic.org/v1/search?q=${enc("$title $artist".trim())}"
+        }
+        val body = httpGet(url) ?: return null
+        val arr = runCatching { JSONObject(body).optJSONArray("data") }.getOrNull() ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val d = o.optInt("duration", 0)
+            if (durSec > 0L && d > 0 && abs(d - durSec) > 15L) continue
+            val rich = o.optString("richSyncLyrics").trim()
+            if (rich.isNotEmpty()) return LrcParser.parse(rich, source = "SimpMusic").takeIf { it.lines.isNotEmpty() }
+            val synced = o.optString("syncedLyrics").trim()
+            if (synced.isNotEmpty()) return LrcParser.parse(synced, source = "SimpMusic").takeIf { it.lines.isNotEmpty() }
+        }
+        return null
+    }
+
+    private fun fetchLrclib(title: String, artist: String, album: String, durSec: Long): ParsedLyrics? {
+        val q = buildString {
+            append("track_name=").append(enc(title))
+            if (artist.isNotEmpty()) append("&artist_name=").append(enc(artist))
+            if (album.isNotEmpty()) append("&album_name=").append(enc(album))
+            if (durSec > 0L) append("&duration=").append(durSec)
+        }
+        httpGet("https://lrclib.net/api/get?$q")?.let { body ->
+            val obj = runCatching { JSONObject(body) }.getOrNull()
+            if (obj != null) {
+                val s = obj.optString("syncedLyrics").trim()
+                if (s.isNotEmpty()) return LrcParser.parse(s, source = "LRCLIB")
+                val p = obj.optString("plainLyrics").trim()
+                if (p.isNotEmpty()) return LrcParser.parse(p, source = "LRCLIB")
+            }
+        }
+        val searchBody = httpGet("https://lrclib.net/api/search?track_name=${enc(title)}&artist_name=${enc(artist)}") ?: return null
+        val arr = runCatching { JSONArray(searchBody) }.getOrNull() ?: return null
+        var best: JSONObject? = null
+        var bestScore = Int.MIN_VALUE
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val synced = obj.optString("syncedLyrics").trim()
+            val plain = obj.optString("plainLyrics").trim()
+            if (synced.isEmpty() && plain.isEmpty()) continue
+            var score = if (synced.isNotEmpty()) 100 else 20
+            val dur = obj.optDouble("duration", -1.0)
+            if (durSec > 0L && dur > 0.0) {
+                val diff = abs(dur - durSec)
+                if (diff > 15.0) continue
+                score -= diff.toInt()
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = obj
+            }
+        }
+        return best?.let {
+            val s = it.optString("syncedLyrics").trim()
+            if (s.isNotEmpty()) LrcParser.parse(s, source = "LRCLIB")
+            else LrcParser.parse(it.optString("plainLyrics").trim(), source = "LRCLIB")
+        }
+    }
+
+    private fun httpGet(urlStr: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                setRequestProperty("User-Agent", USER_AGENT)
+            }
+            if (conn.responseCode !in 200..299) return null
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun cacheKey(track: Track): String =
+        "${track.artist.lowercase()}|${track.title.lowercase()}|${track.durationMs / 1000L}"
+
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+}

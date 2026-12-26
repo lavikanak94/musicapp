@@ -1,23 +1,6 @@
 package com.mochy.android.lyrics
 
-data class LyricWord(
-    val text: String,
-    val startMs: Long,
-    val endMs: Long,
-)
-
-data class LyricLine(
-    val startMs: Long,
-    val text: String,
-    val words: List<LyricWord> = emptyList(),
-)
-
-data class ParsedLyrics(
-    val lines: List<LyricLine>,
-    val isSynced: Boolean,
-    val isWordSynced: Boolean,
-    val source: String,
-)
+import org.json.JSONObject
 
 object LrcParser {
     private val lineTimeRegex = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
@@ -29,7 +12,178 @@ object LrcParser {
         if (text.isEmpty()) {
             return ParsedLyrics(emptyList(), isSynced = false, isWordSynced = false, source = source)
         }
+        if (text.startsWith("{")) {
+            val lp = parseLyricsPlusJson(text, source)
+            if (lp.lines.isNotEmpty()) return lp
+        }
+        if (text.contains("<tt", ignoreCase = true) && text.contains("<p", ignoreCase = true)) {
+            val ttml = parseTtml(text, source)
+            if (ttml.lines.isNotEmpty()) return ttml
+        }
+        return parseLrc(text, source)
+    }
 
+    fun parseLyricsPlusJson(json: String, source: String = "LyricsPlus"): ParsedLyrics {
+        val root = runCatching { JSONObject(json) }.getOrNull()
+            ?: return ParsedLyrics(emptyList(), isSynced = false, isWordSynced = false, source = source)
+        val type = root.optString("type").lowercase()
+        val isWordType = type == "word" || type == "syllable"
+        val meta = root.optJSONObject("metadata")
+        val writers = mutableListOf<String>()
+        val wArr = meta?.optJSONArray("songWriters")
+        if (wArr != null) {
+            for (i in 0 until wArr.length()) {
+                wArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let { writers += it }
+            }
+        }
+        val metaSource = meta?.optString("source").orEmpty()
+        val officialApple = metaSource.contains("apple", ignoreCase = true)
+
+        val arr = root.optJSONArray("lyrics")
+            ?: return ParsedLyrics(emptyList(), isSynced = false, isWordSynced = false, source = source)
+
+        // Lock first appearing singer to left, second singer to right (consistent duet alignment).
+        var primarySinger = ""
+        val lines = mutableListOf<LyricLine>()
+        var anyWords = false
+
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val lineStart = obj.optLong("time", 0L)
+            val lineDur = obj.optLong("duration", 0L)
+            val lineEnd = if (lineDur > 0L) lineStart + lineDur else 0L
+            val fullText = obj.optString("text").trim()
+            if (fullText.isEmpty()) continue
+
+            val el = obj.optJSONObject("element")
+            val singer = el?.optString("singer").orEmpty().ifEmpty { el?.optString("agent").orEmpty() }
+            if (singer.isNotEmpty() && primarySinger.isEmpty()) primarySinger = singer
+            val isRight = singer.isNotEmpty() && singer != primarySinger && singer != "v1"
+            val isBgLine = el?.optBoolean("isBackground", false) == true
+
+            val words = mutableListOf<LyricWord>()
+            val bgWords = mutableListOf<LyricWord>()
+            val sylArr = obj.optJSONArray("syllabus")
+            if (sylArr != null && sylArr.length() > 0) {
+                for (j in 0 until sylArr.length()) {
+                    val s = sylArr.optJSONObject(j) ?: continue
+                    val wt = s.optString("text")
+                    if (wt.isEmpty()) continue
+                    val ws = s.optLong("time", lineStart)
+                    val wd = s.optLong("duration", 320L).coerceAtLeast(1L)
+                    val bg = s.optBoolean("isBackground", false)
+                    val lw = LyricWord(wt, ws, ws + wd, bg)
+                    if (bg) bgWords += lw else words += lw
+                }
+            }
+            if (words.isNotEmpty() || bgWords.isNotEmpty()) anyWords = true
+
+            // Keep background vocal tucked cleanly under the preceding main line when marked as a bg line.
+            if (isBgLine && lines.isNotEmpty()) {
+                val prev = lines.removeAt(lines.lastIndex)
+                val mergedBgText = listOf(prev.backgroundText, fullText).filter { it.isNotEmpty() }.joinToString(" ")
+                val mergedBgWords = prev.backgroundWords + bgWords + words
+                lines += prev.copy(
+                    endMs = maxOf(prev.endMs, lineEnd),
+                    backgroundText = mergedBgText,
+                    backgroundWords = mergedBgWords,
+                )
+            } else {
+                val bgText = bgWords.joinToString("") { it.text }.trim()
+                lines += LyricLine(
+                    startMs = lineStart,
+                    endMs = lineEnd,
+                    text = fullText,
+                    words = words,
+                    isDuetRight = isRight,
+                    backgroundText = bgText,
+                    backgroundWords = bgWords,
+                )
+            }
+        }
+
+        val sorted = lines.sortedBy { it.startMs }
+        return ParsedLyrics(
+            lines = sorted,
+            isSynced = sorted.isNotEmpty(),
+            isWordSynced = anyWords && (isWordType || sorted.any { it.words.size > 1 }),
+            isOfficialTtml = officialApple && anyWords,
+            source = if (officialApple) "LyricsPlus • Apple" else source,
+            songWriters = writers,
+        )
+    }
+
+    fun parseTtml(xml: String, source: String = "TTML"): ParsedLyrics {
+        val pRegex = Regex("""<p\b([^>]*)>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val spanRegex = Regex("""<span\b([^>]*)>(.*?)</span>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val attrRegex = Regex("""([\w:-]+)="([^"]*)"""")
+
+        var primaryAgent = ""
+        val lines = mutableListOf<LyricLine>()
+        var anyWords = false
+
+        for (pm in pRegex.findAll(xml)) {
+            val attrs = attrRegex.findAll(pm.groupValues[1]).associate { it.groupValues[1] to it.groupValues[2] }
+            val inner = pm.groupValues[2]
+            val pStart = parseTtmlTime(attrs["begin"].orEmpty()) ?: continue
+            val pEnd = parseTtmlTime(attrs["end"].orEmpty()) ?: (pStart + 3000L)
+            val agent = attrs["ttm:agent"].orEmpty().ifEmpty { attrs["agent"].orEmpty() }
+            if (agent.isNotEmpty() && primaryAgent.isEmpty()) primaryAgent = agent
+            val isRight = agent.isNotEmpty() && agent != primaryAgent && agent != "v1"
+
+            val mainWords = mutableListOf<LyricWord>()
+            val bgWords = mutableListOf<LyricWord>()
+            var lastIdx = 0
+            for (sm in spanRegex.findAll(inner)) {
+                val between = unescapeXml(inner.substring(lastIdx, sm.range.first))
+                if (between.isNotBlank() && mainWords.isNotEmpty() && !mainWords.last().text.endsWith(" ")) {
+                    val prev = mainWords.removeAt(mainWords.lastIndex)
+                    mainWords += prev.copy(text = prev.text + " ")
+                }
+                lastIdx = sm.range.last + 1
+
+                val sAttrs = attrRegex.findAll(sm.groupValues[1]).associate { it.groupValues[1] to it.groupValues[2] }
+                val role = sAttrs["ttm:role"].orEmpty()
+                val rawSpan = unescapeXml(sm.groupValues[2].replace(Regex("<[^>]+>"), ""))
+                if (rawSpan.isEmpty()) continue
+                val ws = parseTtmlTime(sAttrs["begin"].orEmpty()) ?: pStart
+                val we = parseTtmlTime(sAttrs["end"].orEmpty()) ?: (ws + 320L)
+                val isBg = role.equals("x-bg", ignoreCase = true)
+                val word = LyricWord(rawSpan, ws, maxOf(we, ws + 1L), isBg)
+                if (isBg) bgWords += word else mainWords += word
+            }
+
+            if (mainWords.isNotEmpty() || bgWords.isNotEmpty()) anyWords = true
+            val fullText = if (mainWords.isNotEmpty()) {
+                mainWords.joinToString("") { it.text }.trim()
+            } else {
+                unescapeXml(inner.replace(Regex("<[^>]+>"), "")).trim()
+            }
+            if (fullText.isEmpty() && bgWords.isEmpty()) continue
+            val bgText = bgWords.joinToString("") { it.text }.trim()
+
+            lines += LyricLine(
+                startMs = pStart,
+                endMs = pEnd,
+                text = fullText,
+                words = mainWords,
+                isDuetRight = isRight,
+                backgroundText = bgText,
+                backgroundWords = bgWords,
+            )
+        }
+
+        val sorted = lines.sortedBy { it.startMs }
+        return ParsedLyrics(
+            lines = sorted,
+            isSynced = sorted.isNotEmpty(),
+            isWordSynced = anyWords,
+            isOfficialTtml = anyWords,
+            source = source,
+        )
+    }
+
+    private fun parseLrc(text: String, source: String): ParsedLyrics {
         val syncedLines = mutableListOf<LyricLine>()
         val plainLines = mutableListOf<String>()
         var anyWordTiming = false
@@ -67,7 +221,7 @@ object LrcParser {
                         } else {
                             ws + 600L
                         }
-                        LyricWord(wm.groupValues[4], ws, we.coerceAtLeast(ws + 1L))
+                        LyricWord(wm.groupValues[4], ws, maxOf(we, ws + 1L))
                     }
                 } else {
                     emptyList()
@@ -77,13 +231,14 @@ object LrcParser {
         }
 
         if (syncedLines.isNotEmpty()) {
-            val sorted = syncedLines.sortedBy { it.startMs }
-            return ParsedLyrics(
-                lines = sorted,
-                isSynced = true,
-                isWordSynced = anyWordTiming,
-                source = source,
-            )
+            val sorted = syncedLines.sortedBy { it.startMs }.toMutableList()
+            for (i in sorted.indices) {
+                if (sorted[i].endMs <= 0L) {
+                    val nextStart = sorted.getOrNull(i + 1)?.startMs ?: (sorted[i].startMs + 4_500L)
+                    sorted[i] = sorted[i].copy(endMs = maxOf(sorted[i].startMs + 500L, nextStart))
+                }
+            }
+            return ParsedLyrics(sorted, isSynced = true, isWordSynced = anyWordTiming, source = source)
         }
 
         return ParsedLyrics(
@@ -98,14 +253,41 @@ object LrcParser {
         if (lyrics == null || !lyrics.isSynced || lyrics.lines.isEmpty()) return -1
         var active = -1
         for (i in lyrics.lines.indices) {
-            if (lyrics.lines[i].startMs <= positionMs) {
-                active = i
-            } else {
-                break
-            }
+            if (lyrics.lines[i].startMs <= positionMs) active = i else break
         }
         return active
     }
+
+    private fun parseTtmlTime(raw: String): Long? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        if (s.endsWith("s")) {
+            return (s.removeSuffix("s").toDoubleOrNull() ?: return null).times(1000.0).toLong()
+        }
+        val parts = s.split(':')
+        return when (parts.size) {
+            3 -> {
+                val h = parts[0].toLongOrNull() ?: return null
+                val m = parts[1].toLongOrNull() ?: return null
+                val sec = parts[2].toDoubleOrNull() ?: return null
+                h * 3_600_000L + m * 60_000L + (sec * 1000.0).toLong()
+            }
+            2 -> {
+                val m = parts[0].toLongOrNull() ?: return null
+                val sec = parts[1].toDoubleOrNull() ?: return null
+                m * 60_000L + (sec * 1000.0).toLong()
+            }
+            else -> (s.toDoubleOrNull() ?: return null).times(1000.0).toLong()
+        }
+    }
+
+    private fun unescapeXml(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
 
     private fun toMillis(minStr: String, secStr: String, fracStr: String): Long {
         val mins = minStr.toLongOrNull() ?: 0L

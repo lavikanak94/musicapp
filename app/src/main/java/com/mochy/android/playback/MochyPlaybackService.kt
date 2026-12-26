@@ -26,9 +26,9 @@ class MochyPlaybackService : MediaSessionService() {
             .build()
 
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip")
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
+            .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(15_000)
         val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 

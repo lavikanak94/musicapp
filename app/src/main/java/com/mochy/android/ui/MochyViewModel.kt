@@ -5,7 +5,6 @@ import android.content.ComponentName
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
-import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,13 +14,13 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import androidx.palette.graphics.Palette
 import com.google.common.util.concurrent.ListenableFuture
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.Track
-import com.mochy.android.lyrics.LrclibClient
+import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.online.ArtworkLoader
+import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.OnlineShelf
 import com.mochy.android.online.YouTubeAuthManager
@@ -30,6 +29,8 @@ import com.mochy.android.playback.MochyPlaybackService
 import com.mochy.android.playback.PreviousAction
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
+import com.mochy.android.ui.theme.ArtworkPaletteExtractor
+import com.mochy.android.ui.theme.MosaicPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -41,19 +42,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class PaletteStops(
-    val top: Color = Color(0xFF1F2233),
-    val mid: Color = Color(0xFF141621),
-    val bottom: Color = Color(0xFF0A0B10),
-    val accent: Color = Color(0xFFFA2D48),
-)
-
 data class MochyUiState(
     val tracks: List<Track> = emptyList(),
     val queue: List<Track> = emptyList(),
     val currentTrack: Track? = null,
     val artwork: Bitmap? = null,
-    val palette: PaletteStops = PaletteStops(),
+    val palette: MosaicPalette = MosaicPalette(),
     val isPlaying: Boolean = false,
     val isScanning: Boolean = false,
     val isEnded: Boolean = false,
@@ -64,6 +58,7 @@ data class MochyUiState(
     val lyrics: ParsedLyrics? = null,
     val lyricsLoading: Boolean = false,
     val lyricsMessage: String = "",
+    val lyricOffsetMs: Long = 0L,
     val searchQuery: String = "",
     val statusError: String = "",
     // Signed-in YouTube Music state
@@ -95,6 +90,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var streamJob: Job? = null
     private var pendingAutoPlayTrack: Track? = null
     private val trackById = mutableMapOf<String, Track>()
+    private val lyricOffsets = mutableMapOf<String, Long>()
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -162,6 +158,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    // 50 ms ticker gives silky 20 Hz word-sweep progression for live lyrics!
     private fun startProgressTicker() {
         progressJob?.cancel()
         progressJob = viewModelScope.launch {
@@ -177,12 +174,10 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
-                delay(200L)
+                delay(if (_state.value.isPlaying) 48L else 250L)
             }
         }
     }
-
-    // ---- Local Library ----
 
     fun scanLibrary() {
         if (_state.value.isScanning) return
@@ -215,8 +210,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- YouTube Music Auth & Discovery ----
-
     fun onWebViewCookiesCaptured(rawCookies: String): Boolean {
         if (!auth.saveCookieString(rawCookies)) return false
         Log.i(TAG, "YouTube session saved from WebView (cookies redacted)")
@@ -246,11 +239,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             if (verifyAccount && headers.isNotEmpty()) {
                 val info = YouTubeMusicClient.fetchAccountMenu(headers)
                 _state.update {
-                    it.copy(
-                        ytSignedIn = info.signedIn,
-                        ytAccountName = info.name,
-                        ytAuthBusy = false,
-                    )
+                    it.copy(ytSignedIn = info.signedIn, ytAccountName = info.name, ytAuthBusy = false)
                 }
                 Log.i(TAG, "YT account menu signedIn=${info.signedIn} hasName=${info.name.isNotEmpty()}")
                 if (info.signedIn) {
@@ -263,7 +252,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _state.update { it.copy(ytAuthBusy = false) }
             }
-
             val shelves = YouTubeMusicClient.fetchHomeShelves(auth.authHeaders())
             Log.i(TAG, "YT home shelves count=${shelves.size}")
             _state.update { it.copy(ytHomeShelves = shelves, ytHomeLoading = false) }
@@ -295,9 +283,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { cur ->
                 if (cur.openPlaylist?.playlistId == playlist.playlistId) {
                     cur.copy(openPlaylistTracks = tracks, openPlaylistLoading = false)
-                } else {
-                    cur
-                }
+                } else cur
             }
         }
     }
@@ -305,8 +291,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     fun closeOnlinePlaylist() {
         _state.update { it.copy(openPlaylist = null, openPlaylistTracks = emptyList(), openPlaylistLoading = false) }
     }
-
-    // ---- Playback ----
 
     fun playTracks(tracks: List<Track>, startIndex: Int) {
         if (tracks.isEmpty()) return
@@ -360,7 +344,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
         activateTrackMetadata(track)
         streamJob = viewModelScope.launch {
-            val stream = YouTubeMusicClient.resolveAudioStream(track.ytVideoId)
+            val stream = NewPipeStreamResolver.resolveAudioStream(track.ytVideoId)
+                ?: YouTubeMusicClient.resolveAudioStream(track.ytVideoId)
             if (stream == null) {
                 Log.w(TAG, "Failed to resolve audio stream vid=${track.ytVideoId}")
                 _state.update {
@@ -435,11 +420,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     fun previous() {
         val c = controller ?: return
         val action = QueueLogic.onPreviousPressed(c.currentPosition, c.hasPreviousMediaItem())
-        if (action == PreviousAction.RESTART_CURRENT) {
-            c.seekTo(0L)
-        } else {
-            c.seekToPreviousMediaItem()
-        }
+        if (action == PreviousAction.RESTART_CURRENT) c.seekTo(0L) else c.seekToPreviousMediaItem()
     }
 
     fun toggleShuffle() {
@@ -462,20 +443,41 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(searchQuery = query) }
     }
 
+    fun adjustLyricOffset(deltaMs: Long) {
+        val track = _state.value.currentTrack ?: return
+        val next = (_state.value.lyricOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)
+        lyricOffsets[track.id.toString()] = next
+        _state.update { it.copy(lyricOffsetMs = next) }
+    }
+
+    fun resetLyricOffset() {
+        val track = _state.value.currentTrack ?: return
+        lyricOffsets[track.id.toString()] = 0L
+        _state.update { it.copy(lyricOffsetMs = 0L) }
+    }
+
     fun refetchLyrics() {
         val track = _state.value.currentTrack ?: return
-        fetchLyricsFor(track)
+        LyricsRepository.clearCacheFor(track)
+        fetchLyricsFor(track, bypassCache = true)
     }
 
     private fun activateTrackMetadata(track: Track) {
+        val prevId = _state.value.currentTrack?.id
+        val sameTrack = prevId == track.id
+        val savedOffset = lyricOffsets[track.id.toString()] ?: 0L
         _state.update {
             it.copy(
                 currentTrack = track,
-                durationMs = track.durationMs,
+                durationMs = if (track.durationMs > 0L) track.durationMs else it.durationMs,
                 positionMs = controller?.currentPosition ?: 0L,
-                lyrics = null,
-                lyricsMessage = "",
+                lyrics = if (sameTrack) it.lyrics else null,
+                lyricsMessage = if (sameTrack) it.lyricsMessage else "",
+                lyricOffsetMs = savedOffset,
             )
+        }
+        if (sameTrack && (_state.value.lyrics != null || _state.value.lyricsLoading)) {
+            return
         }
 
         enrichJob?.cancel()
@@ -487,24 +489,23 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 MediaScanner.loadArtwork(getApplication(), enriched)
             }
-            val stops = extractPalette(art)
+            val palette = withContext(Dispatchers.Default) { ArtworkPaletteExtractor.extract(art) }
+            Log.i(TAG, "Palette extracted colors=${palette.meshColors.size} mono=${palette.isMonochrome}")
             _state.update { cur ->
                 if (cur.currentTrack?.id == enriched.id) {
-                    cur.copy(currentTrack = enriched, artwork = art, palette = stops)
-                } else {
-                    cur
-                }
+                    cur.copy(currentTrack = enriched, artwork = art, palette = palette)
+                } else cur
             }
         }
 
-        fetchLyricsFor(track)
+        fetchLyricsFor(track, bypassCache = false)
     }
 
-    private fun fetchLyricsFor(track: Track) {
+    private fun fetchLyricsFor(track: Track, bypassCache: Boolean) {
         lyricsJob?.cancel()
         lyricsJob = viewModelScope.launch {
             _state.update { it.copy(lyricsLoading = true, lyricsMessage = "") }
-            val result = LrclibClient.fetchLyrics(track)
+            val result = LyricsRepository.fetchBestLyrics(track, bypassCache = bypassCache)
             _state.update { cur ->
                 if (cur.currentTrack?.id != track.id) return@update cur
                 if (result != null) {
@@ -513,32 +514,12 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     cur.copy(
                         lyrics = null,
                         lyricsLoading = false,
-                        lyricsMessage = "No synced lyrics found on LRCLIB.",
+                        lyricsMessage = "No synced lyrics found across providers.",
                     )
                 }
             }
         }
     }
-
-    private suspend fun extractPalette(bitmap: Bitmap?): PaletteStops = withContext(Dispatchers.Default) {
-        if (bitmap == null) return@withContext PaletteStops()
-        val palette = Palette.from(bitmap).maximumColorCount(12).generate()
-        val vibrant = palette.vibrantSwatch?.rgb ?: palette.dominantSwatch?.rgb ?: 0xFF282D45.toInt()
-        val muted = palette.darkMutedSwatch?.rgb ?: palette.mutedSwatch?.rgb ?: 0xFF141621.toInt()
-        PaletteStops(
-            top = darken(Color(vibrant), 0.56f),
-            mid = darken(Color(muted), 0.42f),
-            bottom = Color(0xFF0A0B10),
-            accent = Color(vibrant),
-        )
-    }
-
-    private fun darken(color: Color, factor: Float): Color = Color(
-        red = (color.red * factor).coerceIn(0f, 1f),
-        green = (color.green * factor).coerceIn(0f, 1f),
-        blue = (color.blue * factor).coerceIn(0f, 1f),
-        alpha = 1f,
-    )
 
     override fun onCleared() {
         progressJob?.cancel()

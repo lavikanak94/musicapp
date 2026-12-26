@@ -100,6 +100,8 @@ class MainActivity : ComponentActivity() {
                 onSignOutYouTube = viewModel::signOutYouTube,
                 onOpenPlaylist = viewModel::openOnlinePlaylist,
                 onClosePlaylist = viewModel::closeOnlinePlaylist,
+                onAdjustLyricOffset = viewModel::adjustLyricOffset,
+                onResetLyricOffset = viewModel::resetLyricOffset,
                 onRefetchLyrics = viewModel::refetchLyrics,
             )
         }
