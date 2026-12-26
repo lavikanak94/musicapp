@@ -179,6 +179,7 @@ fun MeshBackdrop(
     isPlaying: Boolean,
     scrim: Float = 0.18f,
     sharpness: Float = 3.0f,
+    ambientMotion: String = "On",
     modifier: Modifier = Modifier,
 ) {
     val targetLabs = remember(palette) { buildPatchTargets(palette) }
@@ -190,29 +191,43 @@ fun MeshBackdrop(
     var driftTime by remember { mutableFloatStateOf(0f) }
     var beatPulse by remember { mutableFloatStateOf(0f) }
 
-    // 18 fps fixed step — silky, super battery-friendly, drifts gently even when paused.
-    LaunchedEffect(isPlaying) {
-        val stepMs = 55L
+    val motionActive = when (ambientMotion) {
+        "Static" -> false
+        "Paused" -> isPlaying
+        else -> true
+    }
+
+    // 20 fps fixed step — silky, super battery-friendly; still eases color transitions even in Static mode.
+    LaunchedEffect(motionActive, isPlaying, targetLabs) {
+        val stepMs = 50L
         val dt = stepMs / 1000f
-        val ease = 1f - exp(-dt / 0.55f)
+        val ease = 1f - exp(-dt / 0.35f)
         while (isActive) {
-            val speed = if (isPlaying) 0.85f else 0.34f
-            driftTime += dt * speed
-            beatPulse = if (isPlaying) (0.5f + 0.5f * sin(driftTime * 2.1f)) * 0.45f else 0f
+            if (motionActive) {
+                val speed = if (isPlaying) 0.90f else 0.36f
+                driftTime += dt * speed
+                beatPulse = if (isPlaying) (0.5f + 0.5f * sin(driftTime * 2.1f)) * 0.45f else 0f
+            } else {
+                beatPulse = 0f
+            }
+            var maxDelta = 0f
             for (i in 0 until 8) {
                 val cur = currentLabs[i]
                 val tgt = targetLabs[i]
-                currentLabs[i] = OkLab(
-                    cur.l + (tgt.l - cur.l) * ease,
-                    cur.a + (tgt.a - cur.a) * ease,
-                    cur.b + (tgt.b - cur.b) * ease,
-                )
+                val nl = cur.l + (tgt.l - cur.l) * ease
+                val na = cur.a + (tgt.a - cur.a) * ease
+                val nb = cur.b + (tgt.b - cur.b) * ease
+                maxDelta = maxOf(maxDelta, kotlin.math.abs(nl - cur.l), kotlin.math.abs(na - cur.a), kotlin.math.abs(nb - cur.b))
+                currentLabs[i] = OkLab(nl, na, nb)
             }
             deepCur = OkLab(
                 deepCur.l + (deepTarget.l - deepCur.l) * ease,
                 deepCur.a + (deepTarget.a - deepCur.a) * ease,
                 deepCur.b + (deepTarget.b - deepCur.b) * ease,
             )
+            if (!motionActive && maxDelta < 0.002f) {
+                break
+            }
             delay(stepMs)
         }
     }

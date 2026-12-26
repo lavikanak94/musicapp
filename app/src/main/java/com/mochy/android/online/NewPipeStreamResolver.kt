@@ -29,69 +29,77 @@ object NewPipeStreamResolver {
         initialized = true
     }
 
-    suspend fun resolveAudioStream(videoId: String): ResolvedStream? = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext null
+    /**
+     * Resolves an ordered list of verified audio-only stream candidates that pass a past-1MB Range probe
+     * (so ExoPlayer won't hit HTTP 403 mid-song and can retry the next candidate if one expires).
+     */
+    suspend fun resolveAudioStreams(videoId: String): List<ResolvedStream> = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) return@withContext emptyList()
+        val verified = mutableListOf<ResolvedStream>()
         try {
             ensureInit()
             val url = "https://www.youtube.com/watch?v=$videoId"
             val extractor = ServiceList.YouTube.getStreamExtractor(url)
             extractor.fetchPage()
+            val durMs = extractor.length.coerceAtLeast(0L) * 1000L
             val audioStreams: List<AudioStream> = extractor.audioStreams
                 .filter { it.content.isNotBlank() && it.isUrl }
             if (audioStreams.isEmpty()) {
                 Log.w(TAG, "[NewPipe] no audio streams for vid=$videoId")
-                return@withContext null
+                return@withContext emptyList()
             }
 
-            // Pick highest-bitrate audio-only stream (preferring Opus/WebM or M4A AAC).
+            // Rank Opus/WebM and high-bitrate M4A AAC first.
             val ordered = audioStreams.sortedByDescending { it.averageBitrate }
+            val probeHeaders = StreamHttpHeaders(
+                userAgent = STREAM_UA,
+                referer = "https://www.youtube.com/",
+                origin = "https://www.youtube.com",
+            )
             for (stream in ordered) {
                 val mime = stream.format?.mimeType.orEmpty().ifEmpty { "audio/webm" }
                 val candidateUrl = stream.content
-                // Quick Range check past 1 MB ensures YouTube won't 403 mid-song!
-                if (probeRangePastOneMb(candidateUrl)) {
+                val code = probeRangeCode(candidateUrl, probeHeaders)
+                if (code == 206 || code == 200 || code == 416) {
+                    StreamHeadersRegistry.register(candidateUrl, probeHeaders)
                     val bps = (stream.averageBitrate.coerceAtLeast(0)) * 1000
-                    val durMs = extractor.length.coerceAtLeast(0L) * 1000L
-                    Log.i(TAG, "[NewPipe] OK vid=$videoId mime=$mime kbps=${stream.averageBitrate} durMs=$durMs")
-                    return@withContext ResolvedStream(
+                    Log.i(TAG, "[NewPipe] VERIFIED vid=$videoId mime=$mime kbps=${stream.averageBitrate} probe=$code")
+                    verified += ResolvedStream(
                         url = candidateUrl,
                         mimeType = mime,
                         bitrateBps = bps,
                         userAgent = STREAM_UA,
                         durationMs = durMs,
                     )
+                    // Collect up to 3 verified backups (covers Opus + AAC fallback).
+                    if (verified.size >= 3) break
+                } else {
+                    Log.w(TAG, "[NewPipe] rejected vid=$videoId mime=$mime kbps=${stream.averageBitrate} probe=$code")
                 }
             }
-            Log.w(TAG, "[NewPipe] all ${ordered.size} streams failed past-1MB probe for vid=$videoId")
-            // Return best candidate anyway if range probe was merely flaky/short track
-            val top = ordered.first()
-            ResolvedStream(
-                url = top.content,
-                mimeType = top.format?.mimeType.orEmpty().ifEmpty { "audio/webm" },
-                bitrateBps = (top.averageBitrate.coerceAtLeast(0)) * 1000,
-                userAgent = STREAM_UA,
-                durationMs = extractor.length.coerceAtLeast(0L) * 1000L,
-            )
         } catch (t: Throwable) {
             Log.w(TAG, "[NewPipe] failed vid=$videoId err=${t.javaClass.simpleName}: ${t.message}")
-            null
         }
+        verified
     }
 
-    private fun probeRangePastOneMb(urlStr: String): Boolean {
+    suspend fun resolveAudioStream(videoId: String): ResolvedStream? = resolveAudioStreams(videoId).firstOrNull()
+
+    fun probeRangeCode(urlStr: String, headers: StreamHttpHeaders): Int {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 5_000
-                readTimeout = 5_000
-                setRequestProperty("User-Agent", STREAM_UA)
+                connectTimeout = 4_500
+                readTimeout = 4_500
+                setRequestProperty("User-Agent", headers.userAgent)
+                if (headers.origin.isNotEmpty()) setRequestProperty("Origin", headers.origin)
+                if (headers.referer.isNotEmpty()) setRequestProperty("Referer", headers.referer)
                 setRequestProperty("Range", "bytes=1048576-1052671")
             }
-            val code = conn.responseCode
-            code == 206 || code == 200 || code == 416 // 416 = track smaller than 1 MB (OK)
+            conn.responseCode
         } catch (_: Throwable) {
-            false
+            -1
         } finally {
             conn?.disconnect()
         }

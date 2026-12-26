@@ -1,0 +1,438 @@
+package com.mochy.android.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import com.mochy.android.lyrics.LrcParser
+import com.mochy.android.lyrics.ParsedLyrics
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class SavedPlaylist(
+    val id: Long,
+    val name: String,
+    val trackCount: Int,
+)
+
+data class RecentSearchEntry(
+    val query: String,
+    val title: String = "",
+    val artUrl: String = "",
+    val timestampMs: Long = 0L,
+)
+
+data class CachedLyricsEntry(
+    val found: Boolean,
+    val lyrics: ParsedLyrics?,
+    val offsetMs: Long,
+    val expiresAtMs: Long,
+)
+
+/**
+ * SQLite WAL persistence matching /home/lavi/Musicapp/src/db/Database.cpp:
+ * likes, playlists, playlist_tracks, play_history, queue_state, recent_searches, lyrics_cache (7-day miss cache + offset_ms).
+ */
+class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", null, 1) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE likes (
+                track_key TEXT PRIMARY KEY,
+                track_json TEXT NOT NULL,
+                liked_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE playlist_tracks (
+                playlist_id INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                track_key TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                PRIMARY KEY (playlist_id, position),
+                FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_key TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                played_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE queue_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                queue_json TEXT NOT NULL,
+                active_index INTEGER NOT NULL,
+                position_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE recent_searches (
+                query TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                art_url TEXT NOT NULL DEFAULT '',
+                searched_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE lyrics_cache (
+                cache_key TEXT PRIMARY KEY,
+                found INTEGER NOT NULL,
+                raw_format TEXT NOT NULL,
+                source TEXT NOT NULL,
+                raw_payload TEXT NOT NULL,
+                offset_ms INTEGER NOT NULL DEFAULT 0,
+                fetched_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    // ---- Likes ----
+    fun isLiked(track: Track): Boolean {
+        val key = trackKey(track)
+        readableDatabase.rawQuery("SELECT 1 FROM likes WHERE track_key = ? LIMIT 1", arrayOf(key)).use {
+            return it.moveToFirst()
+        }
+    }
+
+    fun toggleLike(track: Track): Boolean {
+        val key = trackKey(track)
+        val db = writableDatabase
+        return if (isLiked(track)) {
+            db.delete("likes", "track_key = ?", arrayOf(key))
+            false
+        } else {
+            val cv = ContentValues().apply {
+                put("track_key", key)
+                put("track_json", encodeTrack(track).toString())
+                put("liked_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("likes", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            true
+        }
+    }
+
+    fun getLikedTracks(): List<Track> {
+        val out = mutableListOf<Track>()
+        readableDatabase.rawQuery("SELECT track_json FROM likes ORDER BY liked_at DESC", null).use { c ->
+            while (c.moveToNext()) decodeTrack(c.getString(0))?.let { out += it }
+        }
+        return out
+    }
+
+    // ---- Playlists ----
+    fun getPlaylists(): List<SavedPlaylist> {
+        val out = mutableListOf<SavedPlaylist>()
+        readableDatabase.rawQuery(
+            """
+            SELECT p.id, p.name, COUNT(pt.track_key)
+            FROM playlists p
+            LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+            GROUP BY p.id
+            ORDER BY p.created_at DESC
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += SavedPlaylist(c.getLong(0), c.getString(1), c.getInt(2))
+            }
+        }
+        return out
+    }
+
+    fun createPlaylist(name: String): Long {
+        val clean = name.trim()
+        if (clean.isEmpty()) return -1L
+        val cv = ContentValues().apply {
+            put("name", clean)
+            put("created_at", System.currentTimeMillis())
+        }
+        return writableDatabase.insertWithOnConflict("playlists", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    fun deletePlaylist(playlistId: Long) {
+        writableDatabase.delete("playlists", "id = ?", arrayOf(playlistId.toString()))
+    }
+
+    fun addTrackToPlaylist(playlistId: Long, track: Track) {
+        val db = writableDatabase
+        val nextPos = db.rawQuery(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?",
+            arrayOf(playlistId.toString()),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        val cv = ContentValues().apply {
+            put("playlist_id", playlistId)
+            put("position", nextPos)
+            put("track_key", trackKey(track))
+            put("track_json", encodeTrack(track).toString())
+        }
+        db.insert("playlist_tracks", null, cv)
+    }
+
+    fun getPlaylistTracks(playlistId: Long): List<Track> {
+        val out = mutableListOf<Track>()
+        readableDatabase.rawQuery(
+            "SELECT track_json FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC",
+            arrayOf(playlistId.toString()),
+        ).use { c ->
+            while (c.moveToNext()) decodeTrack(c.getString(0))?.let { out += it }
+        }
+        return out
+    }
+
+    // ---- Play History ----
+    fun recordPlay(track: Track) {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("track_key", trackKey(track))
+            put("track_json", encodeTrack(track).toString())
+            put("played_at", System.currentTimeMillis())
+        }
+        db.insert("play_history", null, cv)
+        // Keep last 200 plays
+        db.execSQL("DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC LIMIT 200)")
+    }
+
+    fun getHistory(limit: Int = 40): List<Track> {
+        val out = mutableListOf<Track>()
+        val seen = mutableSetOf<String>()
+        readableDatabase.rawQuery(
+            "SELECT track_key, track_json FROM play_history ORDER BY played_at DESC LIMIT ?",
+            arrayOf((limit * 3).toString()),
+        ).use { c ->
+            while (c.moveToNext() && out.size < limit) {
+                val key = c.getString(0)
+                if (seen.add(key)) {
+                    decodeTrack(c.getString(1))?.let { out += it }
+                }
+            }
+        }
+        return out
+    }
+
+    fun clearHistory() {
+        writableDatabase.delete("play_history", null, null)
+    }
+
+    // ---- Queue State ----
+    fun saveQueueState(queue: List<Track>, activeIndex: Int, positionMs: Long) {
+        val arr = JSONArray()
+        for (t in queue.take(150)) arr.put(encodeTrack(t))
+        val cv = ContentValues().apply {
+            put("id", 1)
+            put("queue_json", arr.toString())
+            put("active_index", activeIndex.coerceAtLeast(0))
+            put("position_ms", positionMs.coerceAtLeast(0L))
+        }
+        writableDatabase.insertWithOnConflict("queue_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun loadQueueState(): Triple<List<Track>, Int, Long>? {
+        readableDatabase.rawQuery("SELECT queue_json, active_index, position_ms FROM queue_state WHERE id = 1", null)
+            .use { c ->
+                if (!c.moveToFirst()) return null
+                val arr = runCatching { JSONArray(c.getString(0)) }.getOrNull() ?: return null
+                val list = mutableListOf<Track>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { decodeTrack(it.toString())?.let { t -> list += t } }
+                }
+                if (list.isEmpty()) return null
+                return Triple(list, c.getInt(1).coerceIn(0, list.lastIndex), c.getLong(2).coerceAtLeast(0L))
+            }
+    }
+
+    // ---- Recent Searches ----
+    fun addRecentSearch(query: String, title: String = "", artUrl: String = "") {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        val cv = ContentValues().apply {
+            put("query", clean)
+            put("title", title)
+            put("art_url", artUrl)
+            put("searched_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("recent_searches", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun removeRecentSearch(query: String) {
+        writableDatabase.delete("recent_searches", "query = ?", arrayOf(query))
+    }
+
+    fun clearRecentSearches() {
+        writableDatabase.delete("recent_searches", null, null)
+    }
+
+    fun getRecentSearches(limit: Int = 12): List<RecentSearchEntry> {
+        val out = mutableListOf<RecentSearchEntry>()
+        readableDatabase.rawQuery(
+            "SELECT query, title, art_url, searched_at FROM recent_searches ORDER BY searched_at DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += RecentSearchEntry(c.getString(0), c.getString(1), c.getString(2), c.getLong(3))
+            }
+        }
+        return out
+    }
+
+    // ---- Lyrics Cache (with 7-day miss cache + per-track offset_ms) ----
+    fun getLyricsCache(cacheKey: String): CachedLyricsEntry? {
+        readableDatabase.rawQuery(
+            "SELECT found, raw_format, source, raw_payload, offset_ms, expires_at FROM lyrics_cache WHERE cache_key = ?",
+            arrayOf(cacheKey),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val found = c.getInt(0) == 1
+            val fmt = c.getString(1)
+            val source = c.getString(2)
+            val payload = c.getString(3)
+            val offset = c.getLong(4)
+            val expires = c.getLong(5)
+            val now = System.currentTimeMillis()
+            if (expires > 0L && now > expires) {
+                return null
+            }
+            val parsed = if (found && payload.isNotEmpty()) {
+                if (fmt == "lyricsplus") LrcParser.parseLyricsPlusJson(payload, source = source)
+                else LrcParser.parse(payload, source = source)
+            } else null
+            return CachedLyricsEntry(found = found, lyrics = parsed, offsetMs = offset, expiresAtMs = expires)
+        }
+    }
+
+    fun getLyricOffset(cacheKey: String): Long {
+        readableDatabase.rawQuery(
+            "SELECT offset_ms FROM lyrics_cache WHERE cache_key = ?",
+            arrayOf(cacheKey),
+        ).use { c -> return if (c.moveToFirst()) c.getLong(0) else 0L }
+    }
+
+    fun saveLyricOffset(cacheKey: String, offsetMs: Long) {
+        val db = writableDatabase
+        val updated = db.update(
+            "lyrics_cache",
+            ContentValues().apply { put("offset_ms", offsetMs) },
+            "cache_key = ?",
+            arrayOf(cacheKey),
+        )
+        if (updated == 0) {
+            val cv = ContentValues().apply {
+                put("cache_key", cacheKey)
+                put("found", 0)
+                put("raw_format", "")
+                put("source", "")
+                put("raw_payload", "")
+                put("offset_ms", offsetMs)
+                put("fetched_at", 0L)
+                put("expires_at", 1L) // force refetch while preserving offset
+            }
+            db.insert("lyrics_cache", null, cv)
+        }
+    }
+
+    fun saveLyricsCache(cacheKey: String, found: Boolean, rawFormat: String, source: String, rawPayload: String) {
+        val existingOffset = getLyricOffset(cacheKey)
+        val now = System.currentTimeMillis()
+        val expires = if (found) now + 30L * 24 * 60 * 60 * 1000 else now + 7L * 24 * 60 * 60 * 1000
+        val cv = ContentValues().apply {
+            put("cache_key", cacheKey)
+            put("found", if (found) 1 else 0)
+            put("raw_format", rawFormat)
+            put("source", source)
+            put("raw_payload", rawPayload)
+            put("offset_ms", existingOffset)
+            put("fetched_at", now)
+            put("expires_at", expires)
+        }
+        writableDatabase.insertWithOnConflict("lyrics_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun deleteLyricsCache(cacheKey: String) {
+        val offset = getLyricOffset(cacheKey)
+        writableDatabase.delete("lyrics_cache", "cache_key = ?", arrayOf(cacheKey))
+        if (offset != 0L) saveLyricOffset(cacheKey, offset)
+    }
+
+    fun clearAllLyricsCache() {
+        writableDatabase.delete("lyrics_cache", null, null)
+    }
+
+    companion object {
+        fun trackKey(t: Track): String =
+            if (t.isOnline && t.ytVideoId.isNotEmpty()) "yt:${t.ytVideoId}"
+            else "loc:${t.uriString}"
+
+        private fun encodeTrack(t: Track): JSONObject = JSONObject().apply {
+            put("id", t.id)
+            put("uriString", if (t.isOnline) "" else t.uriString) // online URLs expire, re-resolve on play
+            put("title", t.title)
+            put("artist", t.artist)
+            put("album", t.album)
+            put("durationMs", t.durationMs)
+            put("mimeType", t.mimeType)
+            put("sizeBytes", t.sizeBytes)
+            put("bitrateBps", t.bitrateBps)
+            put("sampleRateHz", t.sampleRateHz)
+            put("bitsPerSample", t.bitsPerSample)
+            put("albumId", t.albumId)
+            put("filePath", t.filePath)
+            put("ytVideoId", t.ytVideoId)
+            put("artUrl", t.artUrl)
+            put("isOnline", t.isOnline)
+        }
+
+        private fun decodeTrack(raw: String): Track? = runCatching {
+            val o = JSONObject(raw)
+            Track(
+                id = o.optLong("id"),
+                uriString = o.optString("uriString"),
+                title = o.optString("title"),
+                artist = o.optString("artist"),
+                album = o.optString("album"),
+                durationMs = o.optLong("durationMs"),
+                mimeType = o.optString("mimeType"),
+                sizeBytes = o.optLong("sizeBytes"),
+                bitrateBps = o.optInt("bitrateBps"),
+                sampleRateHz = o.optInt("sampleRateHz"),
+                bitsPerSample = o.optInt("bitsPerSample"),
+                albumId = o.optLong("albumId"),
+                filePath = o.optString("filePath"),
+                ytVideoId = o.optString("ytVideoId"),
+                artUrl = o.optString("artUrl"),
+                isOnline = o.optBoolean("isOnline"),
+            )
+        }.getOrNull()
+    }
+}

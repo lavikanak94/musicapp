@@ -33,21 +33,38 @@ data class AccountInfo(
     val signedIn: Boolean,
     val name: String = "",
     val handle: String = "",
+    val accounts: List<AccountProfile> = emptyList(),
+)
+
+data class AccountProfile(
+    val name: String,
+    val handle: String = "",
+    val pageId: String = "",
+    val authUser: Int = 0,
+    val isSelected: Boolean = false,
 )
 
 object YouTubeMusicClient {
     private const val ORIGIN = "https://music.youtube.com"
     private const val WEB_REMIX_UA =
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-    private const val ANDROID_PLAYER_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
-    private const val IOS_PLAYER_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+    const val ANDROID_PLAYER_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+    const val IOS_PLAYER_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
     private const val TIMEOUT_MS = 10_000
+
+    private val viewsOrPlaysRegex = Regex("""^[\d.,]+[kmb]?\s+(?:plays?|views?|listens?)$""", RegexOption.IGNORE_CASE)
+
+    fun isPlayCountToken(text: String): Boolean = viewsOrPlaysRegex.matches(text.trim())
 
     suspend fun fetchAccountMenu(authHeaders: Map<String, String>): AccountInfo = withContext(Dispatchers.IO) {
         if (authHeaders.isEmpty()) return@withContext AccountInfo(false)
         val body = postJson("$ORIGIN/youtubei/v1/account/account_menu?prettyPrint=false", webRemixPayload(), authHeaders)
             ?: return@withContext AccountInfo(false)
-        parseAccountMenu(body)
+        val menu = parseAccountMenu(body)
+        // Best-effort fetch of multi-account switcher list ("Use YouTube As").
+        val listBody = postJson("$ORIGIN/youtubei/v1/account/accounts_list?prettyPrint=false", webRemixPayload(), authHeaders)
+        val profiles = listBody?.let(::parseAccountsList).orEmpty()
+        menu.copy(accounts = profiles)
     }
 
     suspend fun fetchLibraryPlaylists(authHeaders: Map<String, String>): List<OnlinePlaylist> = withContext(Dispatchers.IO) {
@@ -77,34 +94,127 @@ object YouTubeMusicClient {
         parseHomeShelves(body)
     }
 
+    @Volatile
+    private var cachedSongsFilterParams: String = ""
+
     suspend fun searchSongs(query: String, authHeaders: Map<String, String>): List<Track> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
-        // First query with Songs filter params discovered dynamically, or general search
+        // Always fetch the general search first so we capture YouTube Music's #1 musicCardShelfRenderer exact match!
         val generalBody = postJson(
             "$ORIGIN/youtubei/v1/search?prettyPrint=false",
             webRemixPayload(mapOf("query" to trimmed)),
             authHeaders,
         ) ?: return@withContext emptyList()
-        val tracks = parseSearchSongs(generalBody)
-        if (tracks.isNotEmpty()) return@withContext tracks
-        emptyList()
+        val generalTracks = parseSearchSongs(generalBody)
+        val topCard = generalTracks.firstOrNull()
+
+        val filterParams = cachedSongsFilterParams.ifEmpty {
+            extractFilterParam(generalBody, "songs").also { if (it.isNotEmpty()) cachedSongsFilterParams = it }
+        }
+        val filteredTracks = if (filterParams.isNotEmpty()) {
+            postJson(
+                "$ORIGIN/youtubei/v1/search?prettyPrint=false",
+                webRemixPayload(mapOf("query" to trimmed, "params" to filterParams)),
+                authHeaders,
+            )?.let(::parseSearchSongs).orEmpty()
+        } else emptyList()
+
+        // Put exact/matching title+artist tracks first (prevents unrelated personalized cards from outranking the query).
+        val qTokens = trimmed.lowercase().split(Regex("""\s+""")).filter { it.length >= 2 }
+        fun relevance(t: Track): Int {
+            val hay = "${t.title} ${t.artist}".lowercase()
+            val titleL = t.title.lowercase()
+            var score = 0
+            for (tok in qTokens) {
+                if (titleL.contains(tok)) score += 30
+                else if (hay.contains(tok)) score += 15
+            }
+            if (titleL == trimmed.lowercase() || (qTokens.isNotEmpty() && titleL == qTokens.first())) score += 40
+            if (titleL.contains("live") || titleL.contains("remix") || titleL.contains("acapella") || titleL.contains("cover")) score -= 18
+            if (t.ytVideoId == topCard?.ytVideoId) score += 10
+            return score
+        }
+
+        val merged = mutableListOf<Track>()
+        val seen = mutableSetOf<String>()
+        if (topCard != null && seen.add(topCard.ytVideoId)) merged += topCard
+        for (t in filteredTracks) if (seen.add(t.ytVideoId)) merged += t
+        for (t in generalTracks) if (seen.add(t.ytVideoId)) merged += t
+        merged.sortedByDescending(::relevance)
     }
 
+    fun extractFilterParam(json: String, targetLabel: String): String {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return ""
+        val want = targetLabel.lowercase().trim()
+        var found = ""
+        fun walk(value: Any?) {
+            if (found.isNotEmpty()) return
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("chipCloudChipRenderer")?.let { chip ->
+                        val label = joinRuns(chip.optJSONObject("text")).lowercase()
+                        val params = chip.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("searchEndpoint")
+                            ?.optString("params")
+                            .orEmpty()
+                        if (label == want && params.isNotEmpty()) {
+                            found = params
+                            return
+                        }
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+            }
+        }
+        walk(root)
+        return found
+    }
+
+    /**
+     * Fetches playlist tracks with continuation pagination (up to 5 pages) so playlists like
+     * "Top songs" (101 songs) don't stop at 100 tracks.
+     */
     suspend fun fetchPlaylistTracks(playlistId: String, authHeaders: Map<String, String>): List<Track> =
         withContext(Dispatchers.IO) {
             val bid = if (playlistId.startsWith("VL")) playlistId else "VL$playlistId"
-            val body = postJson(
+            val firstBody = postJson(
                 "$ORIGIN/youtubei/v1/browse?prettyPrint=false",
                 webRemixPayload(mapOf("browseId" to bid)),
                 authHeaders,
             ) ?: return@withContext emptyList()
-            parsePlaylistTracks(body)
+            val all = mutableListOf<Track>()
+            val seen = mutableSetOf<String>()
+            fun append(list: List<Track>) {
+                for (t in list) if (seen.add(t.ytVideoId)) all += t
+            }
+            append(parsePlaylistTracks(firstBody))
+            var token = extractContinuationToken(firstBody)
+            var pages = 1
+            while (token.isNotEmpty() && pages < 5) {
+                val nextBody = postJson(
+                    "$ORIGIN/youtubei/v1/browse?prettyPrint=false&ctoken=$token&continuation=$token",
+                    webRemixPayload(mapOf("continuation" to token)),
+                    authHeaders,
+                ) ?: break
+                val batch = parsePlaylistTracks(nextBody)
+                if (batch.isEmpty()) break
+                append(batch)
+                token = extractContinuationToken(nextBody)
+                pages++
+            }
+            all
         }
 
-    // Audio stream resolution stays anonymous (zero cookies, zero DRM/PO-token bypass).
-    suspend fun resolveAudioStream(videoId: String): ResolvedStream? = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext null
+    /**
+     * Anonymous direct player fallback — only returns streams that PASS the past-1MB Range probe
+     * with their exact matching client User-Agent (never hands ExoPlayer a known-403 URL!).
+     */
+    suspend fun resolveVerifiedAudioStreams(videoId: String): List<ResolvedStream> = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) return@withContext emptyList()
+        val verified = mutableListOf<ResolvedStream>()
 
         val androidBody = JSONObject().apply {
             put("videoId", videoId)
@@ -122,8 +232,16 @@ object YouTubeMusicClient {
             )
         }.toString()
         postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", androidBody, emptyMap(), ANDROID_PLAYER_UA)
-            ?.let { parseDirectAudioStream(it, ANDROID_PLAYER_UA) }
-            ?.let { return@withContext it }
+            ?.let { parseDirectAudioStreams(it, ANDROID_PLAYER_UA) }
+            ?.forEach { candidate ->
+                val headers = StreamHttpHeaders(userAgent = ANDROID_PLAYER_UA)
+                val code = NewPipeStreamResolver.probeRangeCode(candidate.url, headers)
+                if (code == 206 || code == 200 || code == 416) {
+                    StreamHeadersRegistry.register(candidate.url, headers)
+                    verified += candidate
+                }
+            }
+        if (verified.isNotEmpty()) return@withContext verified
 
         val iosBody = JSONObject().apply {
             put("videoId", videoId)
@@ -141,8 +259,20 @@ object YouTubeMusicClient {
             )
         }.toString()
         postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", iosBody, emptyMap(), IOS_PLAYER_UA)
-            ?.let { parseDirectAudioStream(it, IOS_PLAYER_UA) }
+            ?.let { parseDirectAudioStreams(it, IOS_PLAYER_UA) }
+            ?.forEach { candidate ->
+                val headers = StreamHttpHeaders(userAgent = IOS_PLAYER_UA)
+                val code = NewPipeStreamResolver.probeRangeCode(candidate.url, headers)
+                if (code == 206 || code == 200 || code == 416) {
+                    StreamHeadersRegistry.register(candidate.url, headers)
+                    verified += candidate
+                }
+            }
+        verified
     }
+
+    suspend fun resolveAudioStream(videoId: String): ResolvedStream? =
+        resolveVerifiedAudioStreams(videoId).firstOrNull()
 
     // ---- Pure parsers (unit-tested) ----
 
@@ -152,6 +282,49 @@ object YouTubeMusicClient {
         val name = joinRuns(hdr.optJSONObject("accountName"))
         val handle = joinRuns(hdr.optJSONObject("channelHandle"))
         return AccountInfo(signedIn = true, name = name, handle = handle)
+    }
+
+    fun parseAccountsList(json: String): List<AccountProfile> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<AccountProfile>()
+        val seen = mutableSetOf<String>()
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("accountItem")?.let { ai ->
+                        val name = joinRuns(ai.optJSONObject("accountName"))
+                        val handle = joinRuns(ai.optJSONObject("channelHandle"))
+                        val selected = ai.optBoolean("isSelected", false)
+                        val tok = ai.optJSONObject("serviceEndpoint")
+                            ?.optJSONObject("selectActiveIdentityEndpoint")
+                            ?.optJSONArray("supportedTokens")
+                        var pageId = ""
+                        var authUser = 0
+                        if (tok != null) {
+                            for (i in 0 until tok.length()) {
+                                val t = tok.optJSONObject(i) ?: continue
+                                t.optJSONObject("pageIdToken")?.optString("pageId")?.let { if (it.isNotEmpty()) pageId = it }
+                                t.optJSONObject("accountStateToken")?.optString("obfuscatedGaiaId")?.let {
+                                    if (pageId.isEmpty() && it.isNotEmpty()) pageId = it
+                                }
+                                t.optJSONObject("datasyncIdToken")?.optString("datasyncIdToken")?.let { }
+                                val au = t.optJSONObject("offlineCacheKeyToken")?.optString("clientCacheKey")
+                                if (!au.isNullOrEmpty()) authUser = au.toIntOrNull() ?: authUser
+                            }
+                        }
+                        val dedupKey = "$name|$handle|$pageId"
+                        if (name.isNotEmpty() && seen.add(dedupKey)) {
+                            out += AccountProfile(name, handle, pageId, authUser, selected)
+                        }
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+            }
+        }
+        walk(root)
+        return out
     }
 
     fun parseLibraryPlaylists(json: String): List<OnlinePlaylist> {
@@ -284,6 +457,37 @@ object YouTubeMusicClient {
         fun walk(value: Any?) {
             when (value) {
                 is JSONObject -> {
+                    value.optJSONObject("musicCardShelfRenderer")?.let { card ->
+                        val vid = card.optJSONObject("onTap")
+                            ?.optJSONObject("watchEndpoint")
+                            ?.optString("videoId")
+                            .orEmpty()
+                        val title = joinRuns(card.optJSONObject("title"))
+                        if (vid.isNotEmpty() && title.isNotEmpty() && seen.add(vid)) {
+                            val sub = joinRuns(card.optJSONObject("subtitle"))
+                            val parts = sub.split(" • ").map { it.trim() }.filter { it.isNotEmpty() }
+                            val durMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
+                            val artist = parts.firstOrNull {
+                                parseDurationMs(it) == 0L &&
+                                    !it.equals("Song", ignoreCase = true) &&
+                                    !it.equals("Video", ignoreCase = true) &&
+                                    !isPlayCountToken(it)
+                            }.orEmpty().ifEmpty { "YouTube Music" }
+                            out += Track(
+                                id = vid.hashCode().toLong(),
+                                uriString = "",
+                                title = title,
+                                artist = artist,
+                                album = "",
+                                durationMs = durMs,
+                                mimeType = "audio/webm",
+                                sizeBytes = 0L,
+                                ytVideoId = vid,
+                                artUrl = extractThumb(card.optJSONObject("thumbnail")),
+                                isOnline = true,
+                            )
+                        }
+                    }
                     val r = value.optJSONObject("musicResponsiveListItemRenderer")
                     if (r != null) {
                         val t = trackFromResponsive(r)
@@ -301,33 +505,38 @@ object YouTubeMusicClient {
 
     fun parsePlaylistTracks(json: String): List<Track> = parseSearchSongs(json)
 
-    fun parseDirectAudioStream(json: String, userAgent: String): ResolvedStream? {
-        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
-        val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-        if (status != "OK") return null
-        val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
-        val durationMs = root.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L
+    fun extractContinuationToken(json: String): String {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return ""
+        val next = findFirstObject(root, "nextContinuationData")
+        return next?.optString("continuation").orEmpty()
+    }
 
-        var best: ResolvedStream? = null
+    fun parseDirectAudioStreams(json: String, userAgent: String): List<ResolvedStream> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+        if (status != "OK") return emptyList()
+        val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return emptyList()
+        val durationMs = root.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L
+        val out = mutableListOf<ResolvedStream>()
         for (i in 0 until formats.length()) {
             val f = formats.optJSONObject(i) ?: continue
             val mime = f.optString("mimeType")
             if (!mime.startsWith("audio/")) continue
             val url = f.optString("url")
             if (url.isEmpty()) continue
-            val bitrate = f.optInt("bitrate", 0)
-            if (best == null || bitrate > best.bitrateBps) {
-                best = ResolvedStream(
-                    url = url,
-                    mimeType = mime.substringBefore(';'),
-                    bitrateBps = bitrate,
-                    userAgent = userAgent,
-                    durationMs = durationMs,
-                )
-            }
+            out += ResolvedStream(
+                url = url,
+                mimeType = mime.substringBefore(';'),
+                bitrateBps = f.optInt("bitrate", 0),
+                userAgent = userAgent,
+                durationMs = durationMs,
+            )
         }
-        return best
+        return out.sortedByDescending { it.bitrateBps }
     }
+
+    fun parseDirectAudioStream(json: String, userAgent: String): ResolvedStream? =
+        parseDirectAudioStreams(json, userAgent).firstOrNull()
 
     private fun trackFromResponsive(r: JSONObject): Track? {
         val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty()
@@ -347,9 +556,15 @@ object YouTubeMusicClient {
         val meta = flexText(r, 1)
         val parts = meta.split(" • ").map { it.trim() }.filter { it.isNotEmpty() }
         val durationMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
-        val nonDur = parts.filterNot { parseDurationMs(it) > 0L || it.equals("Song", ignoreCase = true) || it.equals("Video", ignoreCase = true) }
+        val nonDur = parts.filterNot {
+            parseDurationMs(it) > 0L ||
+                it.equals("Song", ignoreCase = true) ||
+                it.equals("Video", ignoreCase = true) ||
+                isPlayCountToken(it)
+        }
         val artist = nonDur.firstOrNull().orEmpty().ifEmpty { "YouTube Music" }
-        val album = nonDur.getOrNull(1).orEmpty()
+        val rawAlbum = nonDur.getOrNull(1).orEmpty()
+        val album = if (isPlayCountToken(rawAlbum)) "" else rawAlbum
         val art = extractThumb(r.optJSONObject("thumbnail"))
         return Track(
             id = vid.hashCode().toLong(),
@@ -465,6 +680,10 @@ object YouTubeMusicClient {
                 best = u
             }
         }
-        return best
+        return if (best.contains("googleusercontent.com") || best.contains("ggpht.com")) {
+            // Upgrade small =w120-h120 search thumbs to crisp 544x544 covers for Now Playing.
+            best.replace(Regex("""=w\d+-h\d+[^&]*$"""), "=w544-h544-l90-rj")
+                .replace(Regex("""=s\d+[^&]*$"""), "=s544")
+        } else best
     }
 }

@@ -39,9 +39,12 @@ import androidx.compose.ui.unit.sp
 import com.mochy.android.R
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
-import com.mochy.android.ui.glass.LiquidGlassSurface
 import com.mochy.android.ui.theme.InterFontFamily
 
+/**
+ * Borderless translucent Apple Music–style Lossless / Audio Quality pill badge
+ * using the 3-strand open sine wave icon.
+ */
 @Composable
 fun AudioQualityBadge(
     track: Track,
@@ -59,10 +62,9 @@ fun AudioQualityBadge(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(50))
-            .background(Color.White.copy(alpha = 0.11f))
-            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+            .background(Color.White.copy(alpha = if (compact) 0.12f else 0.13f))
             .clickable(onClick = onClick)
-            .padding(horizontal = if (compact) 8.dp else 11.dp, vertical = if (compact) 2.dp else 4.dp),
+            .padding(horizontal = if (compact) 7.dp else 10.dp, vertical = if (compact) 2.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
     ) {
@@ -72,7 +74,7 @@ fun AudioQualityBadge(
                 contentDescription = "Lossless",
                 tint = Color.White.copy(alpha = 0.94f),
                 modifier = Modifier
-                    .width(if (compact) 14.dp else 18.dp)
+                    .width(if (compact) 13.dp else 17.dp)
                     .height(if (compact) 8.dp else 10.dp),
             )
         }
@@ -88,13 +90,14 @@ fun AudioQualityBadge(
 }
 
 /**
- * Two-tone frosted Liquid Glass Audio Quality modal matching
- * /home/lavi/Musicapp/qml/components/AudioQualityDialog.qml.
+ * Two-tone Apple Music–style Audio Quality modal matching
+ * /home/lavi/Musicapp/qml/components/AudioQualityDialog.qml (clean user-facing copy, no dev jargon).
  */
 @Composable
 fun AudioQualityDialog(
     visible: Boolean,
     track: Track?,
+    onOpenSettings: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     AnimatedVisibility(
@@ -107,20 +110,20 @@ fun AudioQualityDialog(
         val tier = when {
             isLossless && t.bitsPerSample >= 24 && t.sampleRateHz > 48_000 -> "Hi-Res Lossless"
             isLossless -> "Lossless"
-            t.isOnline -> "Online Audio Stream"
+            t.isOnline -> "Online Stream"
             else -> "Compressed Audio"
         }
         val spec = FormatBadge.formatAudioBadge(t)
         val desc = when {
-            isLossless -> "Bit-accurate local lossless audio decoded directly via Media3 / ExoPlayer with no lossy transcoding."
-            t.isOnline -> "Adaptive compressed audio stream fetched live via YouTube extractor and decoded natively by ExoPlayer."
-            else -> "Standard local compressed audio playback decoded cleanly by Media3 / ExoPlayer."
+            isLossless -> "Bit-accurate local audio preserving every detail of the original studio master with no lossy compression."
+            t.isOnline -> "Adaptive audio stream played directly over the internet. When a matching lossless file is on your device, Mochy automatically plays it instead."
+            else -> "Standard local compressed audio file played directly from your device storage."
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.56f))
+                .background(Color.Black.copy(alpha = 0.58f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -128,22 +131,23 @@ fun AudioQualityDialog(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            LiquidGlassSurface(
+            Column(
                 modifier = Modifier
                     .padding(horizontal = 28.dp)
                     .fillMaxWidth()
                     .animateEnterExit(enter = scaleIn(initialScale = 0.92f), exit = scaleOut(targetScale = 0.94f))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xF520222A))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                     ) {},
-                cornerRadius = 24.dp,
-                tintColor = Color(0xFF161822),
-                tintAlpha = 0.92f,
-                borderAlpha = 0.28f,
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 28.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 26.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (isLossless) {
@@ -152,15 +156,15 @@ fun AudioQualityDialog(
                             contentDescription = "Lossless wave",
                             tint = Color.White,
                             modifier = Modifier
-                                .width(76.dp)
-                                .height(42.dp),
+                                .width(84.dp)
+                                .height(46.dp),
                         )
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.Info,
                             contentDescription = null,
                             tint = Color.White.copy(alpha = 0.90f),
-                            modifier = Modifier.size(38.dp),
+                            modifier = Modifier.size(40.dp),
                         )
                     }
                     Spacer(Modifier.height(14.dp))
@@ -169,16 +173,15 @@ fun AudioQualityDialog(
                         color = Color.White,
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 22.sp,
+                        fontSize = 21.sp,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.12f))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .padding(horizontal = 13.dp, vertical = 5.dp),
                     ) {
                         Text(
                             text = spec,
@@ -188,7 +191,7 @@ fun AudioQualityDialog(
                             fontSize = 12.sp,
                         )
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Text(
                         text = desc,
                         color = Color.White.copy(alpha = 0.72f),
@@ -197,24 +200,43 @@ fun AudioQualityDialog(
                         lineHeight = 19.sp,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(22.dp))
-                    Box(
+                }
+
+                // Two-tone bottom action bar (Apple Music style: Settings + OK).
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF14151B))
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Settings",
+                        color = Color(0xFF4DA3FF),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.White)
-                            .clickable(onClick = onDismiss),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "OK",
-                            color = Color(0xFF0C0D12),
-                            fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp,
-                        )
-                    }
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                onDismiss()
+                                onOpenSettings()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "OK",
+                        color = Color(0xFF4DA3FF),
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onDismiss)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
                 }
             }
         }

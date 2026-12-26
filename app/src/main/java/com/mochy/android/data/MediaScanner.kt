@@ -14,7 +14,59 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object MediaScanner {
-    suspend fun scanDeviceAudio(context: Context): List<Track> = withContext(Dispatchers.IO) {
+    private val nonMusicPathTokens = listOf(
+        "/whatsapp/",
+        "/voice notes/",
+        "/voice_notes/",
+        "/callrecordings/",
+        "/call recordings/",
+        "/call_rec/",
+        "/recordings/",
+        "/voicerecorder/",
+        "/soundrecorder/",
+        "/notifications/",
+        "/ringtones/",
+        "/alarms/",
+        "/telegram audio/",
+    )
+
+    private val voiceTitleRegex = Regex("""^(\d+(\.\d+)?|\d{2}-\d{2}-\d{4}.*|aud-\d{8}-wa\d+.*|ptt-\d+.*|call_?rec.*)$""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Pure unit-testable music filter: excludes WhatsApp voice notes, call recordings,
+     * short untagged WAV clips (< 45 s), and generic numeric recording names unless opted in.
+     */
+    fun isMusicTrack(
+        title: String,
+        artist: String,
+        durationMs: Long,
+        mimeType: String,
+        filePath: String,
+        includeVoiceNotes: Boolean = false,
+    ): Boolean {
+        if (durationMs < 1_000L) return false
+        if (includeVoiceNotes) return true
+
+        val lowerPath = filePath.lowercase()
+        if (nonMusicPathTokens.any { lowerPath.contains(it) }) return false
+        val lowerTitle = title.trim().lowercase()
+        val lowerArtist = artist.trim().lowercase()
+        val isUnknownArtist = lowerArtist.isEmpty() || lowerArtist == "<unknown>" || lowerArtist == "unknown artist"
+        val isWav = mimeType.lowercase().contains("wav") || lowerPath.endsWith(".wav")
+
+        if (lowerTitle.contains("voiceover") || lowerTitle.contains("voice note") || lowerTitle.contains("recording")) {
+            if (isUnknownArtist) return false
+        }
+        if (voiceTitleRegex.matches(lowerTitle) && isUnknownArtist) return false
+        if (isWav && isUnknownArtist && durationMs < 45_000L) return false
+        if (isUnknownArtist && durationMs < 30_000L && !lowerPath.contains("/music/")) return false
+        return true
+    }
+
+    suspend fun scanDeviceAudio(
+        context: Context,
+        includeVoiceNotes: Boolean = false,
+    ): List<Track> = withContext(Dispatchers.IO) {
         val out = mutableListOf<Track>()
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -37,7 +89,11 @@ object MediaScanner {
             projection += MediaStore.Audio.Media.BITRATE
         }
 
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%'"
+        val selection = if (includeVoiceNotes) {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.MIME_TYPE} LIKE 'audio/%'"
+        } else {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        }
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
         context.contentResolver.query(
@@ -68,21 +124,29 @@ object MediaScanner {
                 val size = cursor.getLong(sizeCol)
                 if (duration < 1000L || size <= 0L) continue
 
-                val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                val rawTitle = cursor.getString(titleCol).orEmpty().trim()
-                val rawArtist = cursor.getString(artistCol).orEmpty().trim()
-                val rawAlbum = cursor.getString(albumCol).orEmpty().trim()
-                val mime = cursor.getString(mimeCol).orEmpty().trim()
-                val albumId = cursor.getLong(albumIdCol)
                 val filePath = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
+                val rawTitle = cursor.getString(titleCol).orEmpty().trim()
+                val title = rawTitle.ifEmpty { filePath.substringAfterLast('/').substringBeforeLast('.') }
+                val rawArtist = cursor.getString(artistCol).orEmpty().trim()
+                val artist = if (rawArtist.isEmpty() || rawArtist == "<unknown>") "Unknown Artist" else rawArtist
+                val rawAlbum = cursor.getString(albumCol).orEmpty().trim()
+                val album = if (rawAlbum.isEmpty() || rawAlbum == "<unknown>") "Unknown Album" else rawAlbum
+                val mime = cursor.getString(mimeCol).orEmpty().trim()
+
+                if (!isMusicTrack(title, artist, duration, mime, filePath, includeVoiceNotes)) {
+                    continue
+                }
+
+                val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                val albumId = cursor.getLong(albumIdCol)
                 val bitrate = if (bitrateCol >= 0) cursor.getInt(bitrateCol) else 0
 
                 out += Track(
                     id = id,
                     uriString = uri.toString(),
-                    title = rawTitle.ifEmpty { filePath.substringAfterLast('/').substringBeforeLast('.') },
-                    artist = if (rawArtist.isEmpty() || rawArtist == "<unknown>") "Unknown Artist" else rawArtist,
-                    album = if (rawAlbum.isEmpty() || rawAlbum == "<unknown>") "Unknown Album" else rawAlbum,
+                    title = title,
+                    artist = artist,
+                    album = album,
                     durationMs = duration,
                     mimeType = mime,
                     sizeBytes = size,
@@ -180,8 +244,15 @@ object MediaScanner {
         }
     }
 
-    suspend fun loadArtwork(context: Context, track: Track, maxDimPx: Int = 512): Bitmap? =
-        withContext(Dispatchers.IO) {
+    private val artCache = object : android.util.LruCache<String, Bitmap>(20 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun getCachedArtwork(track: Track): Bitmap? = artCache.get(track.uriString)
+
+    suspend fun loadArtwork(context: Context, track: Track, maxDimPx: Int = 512): Bitmap? {
+        artCache.get(track.uriString)?.let { return it }
+        return withContext(Dispatchers.IO) {
             val uri = Uri.parse(track.uriString)
             val mmr = MediaMetadataRetriever()
             try {
@@ -193,16 +264,19 @@ object MediaScanner {
                 while (bounds.outWidth / sample > maxDimPx * 2 || bounds.outHeight / sample > maxDimPx * 2) {
                     sample *= 2
                 }
-                BitmapFactory.decodeByteArray(
+                val bmp = BitmapFactory.decodeByteArray(
                     art,
                     0,
                     art.size,
                     BitmapFactory.Options().apply { inSampleSize = sample },
                 )
+                if (bmp != null) artCache.put(track.uriString, bmp)
+                bmp
             } catch (_: Throwable) {
                 null
             } finally {
                 runCatching { mmr.release() }
             }
         }
+    }
 }

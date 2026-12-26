@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
 
             MochyApp(
                 state = state,
+                viewModel = viewModel,
                 hasAudioPermission = hasPermission,
                 onRequestPermission = {
                     val perms = buildList {
@@ -80,29 +81,9 @@ class MainActivity : ComponentActivity() {
                     }.toTypedArray()
                     permLauncher.launch(perms)
                 },
-                onRescan = {
-                    if (hasPermission) viewModel.scanLibrary()
-                },
                 onPickFile = {
                     filePicker.launch(arrayOf("audio/*"))
                 },
-                onPlayTracks = viewModel::playTracks,
-                onPlayPause = viewModel::playPause,
-                onSeek = viewModel::seekTo,
-                onNext = viewModel::next,
-                onPrevious = viewModel::previous,
-                onToggleShuffle = viewModel::toggleShuffle,
-                onCycleRepeat = viewModel::cycleRepeatMode,
-                onSearchChange = viewModel::setSearchQuery,
-                onSearchYouTube = viewModel::searchYouTube,
-                onRefreshYouTube = { viewModel.refreshYouTube() },
-                onWebViewCookies = viewModel::onWebViewCookiesCaptured,
-                onSignOutYouTube = viewModel::signOutYouTube,
-                onOpenPlaylist = viewModel::openOnlinePlaylist,
-                onClosePlaylist = viewModel::closeOnlinePlaylist,
-                onAdjustLyricOffset = viewModel::adjustLyricOffset,
-                onResetLyricOffset = viewModel::resetLyricOffset,
-                onRefetchLyrics = viewModel::refetchLyrics,
             )
         }
     }

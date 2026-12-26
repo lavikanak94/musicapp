@@ -1,6 +1,7 @@
 package com.mochy.android.lyrics
 
 import android.util.Log
+import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -15,55 +16,99 @@ import java.net.URLEncoder
 import kotlin.math.abs
 
 /**
- * Parallel multi-provider lyrics racer matching /home/lavi/Musicapp/src/lyrics/LyricsService.cpp.
- * Strictly picks the highest-quality candidate:
- * Apple/TTML word-sync (1000) > word-sync LRC/JSON (800) > line-synced LRC (400) > plain (100).
+ * Parallel multi-provider lyrics racer matching /home/lavi/Musicapp/src/lyrics/LyricsService.cpp,
+ * backed by SQLite lyrics_cache with 30-day hit TTL, 7-day miss TTL, and persistent per-track offset_ms.
  */
 object LyricsRepository {
     private const val TAG = "Mochy"
-    private const val USER_AGENT = "Mochy-Android/0.2.0 (+https://github.com/realidkroo/Mochy-Music)"
+    private const val USER_AGENT = "Mochy-Android/0.3.0 (+https://github.com/realidkroo/Mochy-Music)"
     private const val TIMEOUT_MS = 7_500
-    private val cache = mutableMapOf<String, ParsedLyrics>()
+    private val memoryCache = mutableMapOf<String, ParsedLyrics>()
+    @Volatile
+    private var db: MochyDatabase? = null
 
-    fun clearCacheFor(track: Track) {
-        cache.remove(cacheKey(track))
+    fun init(database: MochyDatabase) {
+        db = database
     }
 
-    suspend fun fetchBestLyrics(track: Track, bypassCache: Boolean = false): ParsedLyrics? =
-        withContext(Dispatchers.IO) {
-            val key = cacheKey(track)
-            if (!bypassCache) cache[key]?.let { return@withContext it }
+    fun getSavedOffset(track: Track): Long = db?.getLyricOffset(cacheKey(track)) ?: 0L
 
-            val title = track.title.trim()
-            val artist = track.artist.takeIf { it != "Unknown Artist" }?.trim().orEmpty()
-            val album = track.album.takeIf { it != "Unknown Album" }?.trim().orEmpty()
-            val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
-            if (title.isEmpty()) return@withContext null
+    fun saveOffset(track: Track, offsetMs: Long) {
+        db?.saveLyricOffset(cacheKey(track), offsetMs)
+    }
 
-            val candidates = coroutineScope {
-                listOf(
-                    async { fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec) },
-                    async { fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec) },
-                    async { fetchUnison(title, artist, album, durSec) },
-                    async { fetchSimpMusic(track.ytVideoId, title, artist, durSec) },
-                    async { fetchLrclib(title, artist, album, durSec) },
-                ).awaitAll().filterNotNull()
+    fun clearCacheFor(track: Track) {
+        val key = cacheKey(track)
+        memoryCache.remove(key)
+        db?.deleteLyricsCache(key)
+    }
+
+    fun clearAllCache() {
+        memoryCache.clear()
+        db?.clearAllLyricsCache()
+    }
+
+    private data class Candidate(
+        val parsed: ParsedLyrics,
+        val rawFormat: String,
+        val rawPayload: String,
+    )
+
+    suspend fun fetchBestLyrics(
+        track: Track,
+        bypassCache: Boolean = false,
+        allowOnline: Boolean = true,
+    ): ParsedLyrics? = withContext(Dispatchers.IO) {
+        val key = cacheKey(track)
+        if (!bypassCache) {
+            memoryCache[key]?.let { return@withContext it }
+            db?.getLyricsCache(key)?.let { cached ->
+                if (!cached.found) {
+                    Log.i(TAG, "Lyrics 7-day miss cache hit for \"${track.title}\"")
+                    return@withContext null
+                }
+                if (cached.lyrics != null && cached.lyrics.lines.isNotEmpty()) {
+                    memoryCache[key] = cached.lyrics
+                    Log.i(TAG, "Lyrics SQLite hit source=\"${cached.lyrics.source}\" lines=${cached.lyrics.lines.size}")
+                    return@withContext cached.lyrics
+                }
             }
+        }
+        if (!allowOnline) return@withContext null
 
-            val best = candidates.maxByOrNull { it.qualityScore }
-            if (best != null) {
-                cache[key] = best
-                Log.i(
-                    TAG,
-                    "Lyrics winner=\"${best.source}\" wordSynced=${best.isWordSynced} synced=${best.isSynced} lines=${best.lines.size} candidates=${candidates.size}",
-                )
-            } else {
-                Log.i(TAG, "Lyrics not found for \"$title\" (candidates=0)")
-            }
-            best
+        val title = track.title.trim()
+        val artist = track.artist.takeIf { it != "Unknown Artist" }?.trim().orEmpty()
+        val album = track.album.takeIf { it != "Unknown Album" }?.trim().orEmpty()
+        val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
+        if (title.isEmpty()) return@withContext null
+
+        val candidates = coroutineScope {
+            listOf(
+                async { fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec) },
+                async { fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec) },
+                async { fetchUnison(title, artist, album, durSec) },
+                async { fetchSimpMusic(track.ytVideoId, title, artist, durSec) },
+                async { fetchLrclib(title, artist, album, durSec) },
+            ).awaitAll().filterNotNull()
         }
 
-    private fun fetchLyricsPlus(base: String, title: String, artist: String, album: String, durSec: Long): ParsedLyrics? {
+        val best = candidates.maxByOrNull { it.parsed.qualityScore }
+        if (best != null) {
+            memoryCache[key] = best.parsed
+            db?.saveLyricsCache(key, true, best.rawFormat, best.parsed.source, best.rawPayload)
+            Log.i(
+                TAG,
+                "Lyrics winner=\"${best.parsed.source}\" wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} candidates=${candidates.size}",
+            )
+            best.parsed
+        } else {
+            db?.saveLyricsCache(key, false, "", "", "")
+            Log.i(TAG, "Lyrics not found for \"$title\" (saved 7-day miss cache)")
+            null
+        }
+    }
+
+    private fun fetchLyricsPlus(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
         val q = buildString {
             append("title=").append(enc(title))
             if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
@@ -72,10 +117,10 @@ object LyricsRepository {
         }
         val body = httpGet("$base?$q") ?: return null
         val parsed = LrcParser.parseLyricsPlusJson(body, source = "LyricsPlus")
-        return parsed.takeIf { it.lines.isNotEmpty() }
+        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "lyricsplus", body) else null
     }
 
-    private fun fetchUnison(title: String, artist: String, album: String, durSec: Long): ParsedLyrics? {
+    private fun fetchUnison(title: String, artist: String, album: String, durSec: Long): Candidate? {
         if (artist.isEmpty()) return null
         val q = buildString {
             append("song=").append(enc(title))
@@ -88,10 +133,10 @@ object LyricsRepository {
         val ttml = obj.optString("ttml").ifEmpty { obj.optString("lyrics") }.trim()
         if (ttml.isEmpty()) return null
         val parsed = LrcParser.parse(ttml, source = "BetterLyrics")
-        return parsed.takeIf { it.lines.isNotEmpty() }
+        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", ttml) else null
     }
 
-    private fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): ParsedLyrics? {
+    private fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): Candidate? {
         val url = if (videoId.isNotEmpty()) {
             "https://api-lyrics.simpmusic.org/v1/$videoId"
         } else {
@@ -104,14 +149,20 @@ object LyricsRepository {
             val d = o.optInt("duration", 0)
             if (durSec > 0L && d > 0 && abs(d - durSec) > 15L) continue
             val rich = o.optString("richSyncLyrics").trim()
-            if (rich.isNotEmpty()) return LrcParser.parse(rich, source = "SimpMusic").takeIf { it.lines.isNotEmpty() }
+            if (rich.isNotEmpty()) {
+                val p = LrcParser.parse(rich, source = "SimpMusic")
+                if (p.lines.isNotEmpty()) return Candidate(p, "raw", rich)
+            }
             val synced = o.optString("syncedLyrics").trim()
-            if (synced.isNotEmpty()) return LrcParser.parse(synced, source = "SimpMusic").takeIf { it.lines.isNotEmpty() }
+            if (synced.isNotEmpty()) {
+                val p = LrcParser.parse(synced, source = "SimpMusic")
+                if (p.lines.isNotEmpty()) return Candidate(p, "raw", synced)
+            }
         }
         return null
     }
 
-    private fun fetchLrclib(title: String, artist: String, album: String, durSec: Long): ParsedLyrics? {
+    private fun fetchLrclib(title: String, artist: String, album: String, durSec: Long): Candidate? {
         val q = buildString {
             append("track_name=").append(enc(title))
             if (artist.isNotEmpty()) append("&artist_name=").append(enc(artist))
@@ -122,9 +173,9 @@ object LyricsRepository {
             val obj = runCatching { JSONObject(body) }.getOrNull()
             if (obj != null) {
                 val s = obj.optString("syncedLyrics").trim()
-                if (s.isNotEmpty()) return LrcParser.parse(s, source = "LRCLIB")
+                if (s.isNotEmpty()) return Candidate(LrcParser.parse(s, source = "LRCLIB"), "raw", s)
                 val p = obj.optString("plainLyrics").trim()
-                if (p.isNotEmpty()) return LrcParser.parse(p, source = "LRCLIB")
+                if (p.isNotEmpty()) return Candidate(LrcParser.parse(p, source = "LRCLIB"), "raw", p)
             }
         }
         val searchBody = httpGet("https://lrclib.net/api/search?track_name=${enc(title)}&artist_name=${enc(artist)}") ?: return null
@@ -150,8 +201,11 @@ object LyricsRepository {
         }
         return best?.let {
             val s = it.optString("syncedLyrics").trim()
-            if (s.isNotEmpty()) LrcParser.parse(s, source = "LRCLIB")
-            else LrcParser.parse(it.optString("plainLyrics").trim(), source = "LRCLIB")
+            if (s.isNotEmpty()) Candidate(LrcParser.parse(s, source = "LRCLIB"), "raw", s)
+            else {
+                val p = it.optString("plainLyrics").trim()
+                Candidate(LrcParser.parse(p, source = "LRCLIB"), "raw", p)
+            }
         }
     }
 
@@ -173,7 +227,7 @@ object LyricsRepository {
         }
     }
 
-    private fun cacheKey(track: Track): String =
+    fun cacheKey(track: Track): String =
         "${track.artist.lowercase()}|${track.title.lowercase()}|${track.durationMs / 1000L}"
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")

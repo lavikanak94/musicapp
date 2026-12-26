@@ -63,8 +63,8 @@ fun LiquidGlassSurface(
     val shape = RoundedCornerShape(cornerRadius)
     val fillBrush = Brush.verticalGradient(
         colors = listOf(
-            tintColor.copy(alpha = (tintAlpha + 0.03f).coerceIn(0f, 0.98f)),
-            tintColor.copy(alpha = tintAlpha.coerceIn(0f, 0.98f)),
+            tintColor.copy(alpha = (tintAlpha + 0.02f).coerceIn(0f, 1.0f)),
+            tintColor.copy(alpha = tintAlpha.coerceIn(0f, 1.0f)),
         ),
     )
     val rimBrush = Brush.linearGradient(
@@ -101,7 +101,8 @@ fun GlassPillBar(
             .fillMaxWidth()
             .height(62.dp),
         cornerRadius = 31.dp,
-        tintAlpha = 0.94f,
+        tintAlpha = 0.99f,
+        tintColor = Color(0xFF0E1017),
         borderAlpha = 0.24f,
     ) {
         Row(
