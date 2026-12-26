@@ -34,7 +34,7 @@ object ArtworkPaletteExtractor {
 
     fun extract(bitmap: Bitmap?): MosaicPalette {
         if (bitmap == null || bitmap.width <= 0 || bitmap.height <= 0) return MosaicPalette()
-        val scaled = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+        val scaled = Bitmap.createScaledBitmap(bitmap, 96, 96, true)
         val pixels = IntArray(scaled.width * scaled.height)
         scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
         if (scaled !== bitmap) scaled.recycle()
@@ -151,18 +151,59 @@ object ArtworkPaletteExtractor {
         val meshShares = chosen.map { it.share / shareSum }
         val isMono = chosen.none { chroma(it.lab) >= CHROMATIC_THRESHOLD }
 
-        val deepLab = fitToSrgbGamut(darkest.lab.copy(l = (darkest.lab.l * 0.45f).coerceIn(0.08f, 0.16f)))
+        // Exact desktop ArtworkPalette.cpp shadow, roles, highlight, and luminance caps.
+        val deepRaw = fitToSrgbGamut(
+            OkLab(
+                min(darkest.lab.l, 0.13f),
+                darkest.lab.a * 0.8f,
+                darkest.lab.b * 0.8f,
+            ),
+        )
+        val mostChromatic = chosen.maxBy { chroma(it.lab) }.lab
+        val hiLab = fitToSrgbGamut(mostChromatic.copy(l = max(mostChromatic.l, 0.66f).coerceIn(0f, 0.80f)))
+
+        fun roleAt(i: Int): OkLab = chosen[min(i, chosen.lastIndex)].lab
         return MosaicPalette(
-            deep = oklabToColor(deepLab),
-            primary = meshColors.getOrElse(0) { Color(0xFF181A22) },
-            secondary = meshColors.getOrElse(1) { meshColors.first() },
-            complement = meshColors.getOrElse(2) { meshColors.last() },
-            highlight = meshColors.getOrElse(3) { Color(0xFFD8DCE8) },
+            deep = capLuminanceKeepChroma(oklabToColor(deepRaw), 0.024f),
+            primary = capLuminanceKeepChroma(oklabToColor(meshTone(roleAt(0))), 0.18f),
+            secondary = capLuminanceKeepChroma(oklabToColor(meshTone(roleAt(1))), 0.30f),
+            complement = capLuminanceKeepChroma(oklabToColor(meshTone(roleAt(2))), 0.24f),
+            highlight = oklabToColor(hiLab),
             meshColors = meshColors,
             meshShares = meshShares,
             hasArtwork = true,
             isMonochrome = isMono,
         )
+    }
+
+    private fun relativeLuminance(c: Color): Double =
+        0.2126 * toLinear(c.red) + 0.7152 * toLinear(c.green) + 0.0722 * toLinear(c.blue)
+
+    private fun capLuminanceKeepChroma(src: Color, maxLum: Float): Color {
+        var c = src
+        val hsv = FloatArray(3)
+        val r = c.red
+        val g = c.green
+        val b = c.blue
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+        var l = (maxC + minC) * 0.5f
+        val sat = if (delta < 1e-6f) 0f else delta / (1f - kotlin.math.abs(2f * l - 1f)).coerceAtLeast(1e-6f)
+        val hue = when {
+            delta < 1e-6f -> 0.62f * 360f
+            maxC == r -> 60f * (((g - b) / delta) % 6f)
+            maxC == g -> 60f * (((b - r) / delta) + 2f)
+            else -> 60f * (((r - g) / delta) + 4f)
+        }.let { if (it < 0f) it + 360f else it }
+        hsv[0] = hue
+        hsv[1] = sat
+        var guard = 0
+        while (relativeLuminance(c) > maxLum && l > 0.02f && guard++ < 18) {
+            l = max(0.02f, l * 0.86f)
+            c = Color.hsl(hue, sat.coerceIn(0f, 1f), l.coerceIn(0f, 1f), 1f)
+        }
+        return c
     }
 
     private fun meshTone(src: OkLab): OkLab {

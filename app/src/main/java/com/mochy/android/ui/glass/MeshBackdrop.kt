@@ -33,6 +33,7 @@ uniform float uScrim;
 uniform float uSharpness;
 uniform float uBeat;
 uniform float3 uDeepLab;
+uniform float3 uScrimRgb;
 uniform float2 c0; uniform float2 c1; uniform float2 c2; uniform float2 c3;
 uniform float2 c4; uniform float2 c5; uniform float2 c6; uniform float2 c7;
 uniform float3 l0; uniform float3 l1; uniform float3 l2; uniform float3 l3;
@@ -72,7 +73,7 @@ half4 main(float2 fragCoord) {
 
     float2 p = uv - 0.5;
     p.x *= aspect;
-    p *= 1.0 - 0.025 * sin(t * 0.17) - 0.03 * uBeat;
+    p *= 1.0 - 0.025 * sin(t * 0.17) - 0.045 * uBeat;
     float warp = 0.10;
     p += warp * float2(sin(p.y * 2.6 + t * 0.41), cos(p.x * 2.2 - t * 0.37));
     p += 0.55 * warp * float2(sin((p.x + p.y) * 4.3 - t * 0.63), cos((p.x - p.y) * 3.9 + t * 0.57));
@@ -101,17 +102,19 @@ half4 main(float2 fragCoord) {
     float wsum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
     float3 lab = (l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3 + l4 * w4 + l5 * w5 + l6 * w6 + l7 * w7) / max(wsum, 0.0001);
 
-    float coreR = 0.24 + 0.05 * uBeat;
+    float coreR = 0.22 + 0.06 * uBeat;
     float glow = exp(-dmin / (coreR * coreR));
-    lab.x *= 0.72 + 0.36 * glow;
-    float valley = smoothstep(0.18, 0.56, sqrt(dmin));
-    lab = mix(lab, float3(max(0.06, uDeepLab.x * 0.65), uDeepLab.y, uDeepLab.z), valley * 0.52);
-    lab.x = min(lab.x, 0.74);
+    lab.x *= 0.70 + 0.38 * glow;
+    float valley = smoothstep(0.18, 0.55, sqrt(dmin));
+    lab = mix(lab, float3(max(0.06, uDeepLab.x * 0.65), uDeepLab.y, uDeepLab.z), valley * 0.55);
+    lab.x *= 0.92 + 0.10 * uBeat;
+    lab.yz *= 0.96;
+    lab.x = min(lab.x, 0.80);
 
     float3 rgb = oklabToSrgb(lab);
-    float vig = 1.0 - 0.28 * smoothstep(0.32, 0.96, length((uv - 0.5) * float2(1.05, 1.0)));
+    float vig = 1.0 - 0.30 * smoothstep(0.34, 0.98, length((uv - 0.5) * float2(1.08, 1.00)));
     rgb *= vig;
-    rgb = mix(rgb, float3(0.03, 0.035, 0.05), clamp(uScrim * 0.65, 0.0, 0.52));
+    rgb = mix(rgb, uScrimRgb * 0.16, clamp(uScrim * 0.68, 0.0, 0.52));
 
     // Micro-dither eliminates 8-bit gradient banding
     float grain = (hash12(fragCoord + fract(t) * 100.0) - 0.5) / 255.0;
@@ -178,7 +181,7 @@ fun MeshBackdrop(
     palette: MosaicPalette,
     isPlaying: Boolean,
     scrim: Float = 0.18f,
-    sharpness: Float = 3.0f,
+    sharpness: Float = 3.2f,
     ambientMotion: String = "On",
     modifier: Modifier = Modifier,
 ) {
@@ -244,6 +247,7 @@ fun MeshBackdrop(
             shader.setFloatUniform("uSharpness", sharpness)
             shader.setFloatUniform("uBeat", beatPulse)
             shader.setFloatUniform("uDeepLab", deepCur.l, deepCur.a, deepCur.b)
+            shader.setFloatUniform("uScrimRgb", palette.deep.red, palette.deep.green, palette.deep.blue)
             for (i in 0 until 8) {
                 val cx = ORBIT_AMP[i].first * aspect * sin(t * ORBIT_FREQ[i].first + ORBIT_PHASE[i].first)
                 val cy = ORBIT_AMP[i].second * cos(t * ORBIT_FREQ[i].second + ORBIT_PHASE[i].second)

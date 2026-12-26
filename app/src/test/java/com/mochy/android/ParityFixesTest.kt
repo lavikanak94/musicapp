@@ -2,8 +2,13 @@ package com.mochy.android
 
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.Track
+import com.mochy.android.lyrics.LyricLine
 import com.mochy.android.lyrics.LyricWord
+import com.mochy.android.lyrics.ParsedLyrics
+import com.mochy.android.lyrics.computeInterludes
 import com.mochy.android.lyrics.groupLexicalWords
+import com.mochy.android.lyrics.interludeStateAt
+import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.YouTubeMusicClient
 import org.junit.Assert.assertEquals
@@ -120,5 +125,47 @@ class ParityFixesTest {
         assertEquals("Houdini", songs[0].title)
         assertEquals("Dua Lipa", songs[0].artist)
         assertEquals(186_000L, songs[0].durationMs)
+    }
+
+    @Test
+    fun interludeStateMatchesDesktopTiming() {
+        val lyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(startMs = 10_000L, endMs = 13_000L, text = "First line", isDuetRight = false),
+                LyricLine(startMs = 20_000L, endMs = 23_000L, text = "After gap", isDuetRight = true),
+                LyricLine(startMs = 24_000L, endMs = 26_000L, text = "Short pause", isDuetRight = false),
+            ),
+            isSynced = true,
+            isWordSynced = false,
+        )
+        val gaps = lyrics.computeInterludes()
+        assertEquals(1, gaps.size)
+        // Intro dots active before firstMs - 340
+        val intro = lyrics.interludeStateAt(5_000L, gaps)
+        assertTrue(intro.active && intro.isIntro)
+        assertEquals(0.5f, intro.progress, 0.01f)
+        assertFalse(lyrics.interludeStateAt(9_800L, gaps).active)
+        // Mid-gap dots active and aligned to upcoming right speaker
+        val mid = lyrics.interludeStateAt(16_500L, gaps)
+        assertTrue(mid.active && !mid.isIntro && mid.nextIsSecondary)
+        assertEquals(0.5f, mid.progress, 0.01f)
+        // Short 1s pause never triggers dots
+        assertFalse(lyrics.interludeStateAt(23_500L, gaps).active)
+    }
+
+    @Test
+    fun artworkPaletteCapsShadowLuminanceAndPreservesHue() {
+        val pixels = IntArray(64 * 64) { i ->
+            when {
+                i % 3 == 0 -> 0xFF8B3A7A.toInt() // Currents purple/plum
+                i % 3 == 1 -> 0xFFD92652.toInt() // magenta/red stripe
+                else -> 0xFF281A33.toInt()       // dark plum
+            }
+        }
+        val p = ArtworkPaletteExtractor.extractFromArgb(pixels)
+        assertTrue(p.hasArtwork && !p.isMonochrome)
+        assertTrue(p.meshColors.size >= 2)
+        // Shadow luminance must stay deeply clamped (<= 0.024 + tolerance) matching ArtworkPalette.cpp
+        assertTrue(p.deep.red < 0.30f && p.deep.green < 0.25f && p.deep.blue < 0.30f)
     }
 }

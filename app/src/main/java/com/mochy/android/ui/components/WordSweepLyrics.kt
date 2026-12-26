@@ -23,6 +23,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -79,6 +84,8 @@ import com.mochy.android.lyrics.LrcParser
 import com.mochy.android.lyrics.LyricLine
 import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.lyrics.WordGroup
+import com.mochy.android.lyrics.computeInterludes
+import com.mochy.android.lyrics.interludeStateAt
 import com.mochy.android.ui.theme.InterFontFamily
 import kotlinx.coroutines.delay
 import kotlin.math.PI
@@ -187,16 +194,34 @@ fun WordSweepLyricsPanel(
     val listState = rememberLazyListState()
     var viewportHeightPx by remember { mutableIntStateOf(600) }
     var autoFollow by remember { mutableStateOf(true) }
+    var lastUserScrollMs by remember { mutableLongStateOf(0L) }
     val density = LocalDensity.current
 
-    // Detect manual scrolling to pause auto-follow cleanly and sharpen lines around center.
-    val isUserScrolling by remember { derivedStateOf { listState.isScrollInProgress } }
-    LaunchedEffect(isUserScrolling) {
-        if (isUserScrolling) {
+    // ONLY real touch input disables autoFollow — programmatic animateScrollBy MUST NEVER flip autoFollow off!
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
+    val userScrollWatcher = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    autoFollow = false
+                    lastUserScrollMs = System.currentTimeMillis()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    LaunchedEffect(isDragged) {
+        if (isDragged) {
             autoFollow = false
-        } else if (!autoFollow) {
+            lastUserScrollMs = System.currentTimeMillis()
+        }
+    }
+    LaunchedEffect(autoFollow, lastUserScrollMs, isDragged) {
+        if (!autoFollow && !isDragged && lastUserScrollMs > 0L) {
             delay(3_200L)
-            autoFollow = true
+            if (System.currentTimeMillis() - lastUserScrollMs >= 3_100L) {
+                autoFollow = true
+            }
         }
     }
 
@@ -210,7 +235,7 @@ fun WordSweepLyricsPanel(
 
     // Active line anchored ~34% down from top, with desktop's silky ~760 ms glide!
     LaunchedEffect(anchorIdx, autoFollow, viewportHeightPx) {
-        if (!autoFollow || lyrics == null || !lyrics.isSynced || anchorIdx < 0) return@LaunchedEffect
+        if (!autoFollow || lyrics == null || !lyrics.isSynced || anchorIdx < 0 || viewportHeightPx <= 0) return@LaunchedEffect
         val info = listState.layoutInfo
         val targetOffset = (viewportHeightPx * 0.34f).roundToInt()
         val visible = info.visibleItemsInfo.firstOrNull { it.index == anchorIdx }
@@ -222,24 +247,21 @@ fun WordSweepLyricsPanel(
         } else {
             listState.animateScrollToItem(index = anchorIdx, scrollOffset = -targetOffset)
         }
+        // Re-check after viewport/header settles (e.g. controls auto-hiding or opening mid-song).
+        val after = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == anchorIdx }
+        if (after != null && abs(after.offset - targetOffset) > 18) {
+            listState.animateScrollBy(
+                (after.offset - targetOffset).toFloat(),
+                animationSpec = tween(durationMillis = 360, easing = GlideEasing),
+            )
+        }
     }
 
-    // Intro / interlude dots detection (>= 5 s gap before next line)
-    val interludeSideRight = remember(lyrics, effectivePos, anchorIdx) {
-        if (lyrics == null || !lyrics.isSynced || lyrics.lines.isEmpty()) return@remember null
-        val first = lyrics.lines.first()
-        if (effectivePos < first.startMs && first.startMs >= 3_500L) {
-            return@remember first.isDuetRight
-        }
-        if (anchorIdx in lyrics.lines.indices) {
-            val cur = lyrics.lines[anchorIdx]
-            val next = lyrics.lines.getOrNull(anchorIdx + 1)
-            val curEnd = if (cur.endMs > cur.startMs) cur.endMs else cur.startMs + 3_500L
-            if (next != null && (next.startMs - curEnd) >= 5_000L && effectivePos in curEnd until next.startMs) {
-                return@remember next.isDuetRight
-            }
-        }
-        null
+    // Exact desktop LyricsModel::interludeStateAt() progressive dots.
+    val interludeGaps = remember(lyrics) { lyrics?.computeInterludes().orEmpty() }
+    val interludeState = remember(lyrics, effectivePos, interludeGaps) {
+        lyrics?.interludeStateAt(effectivePos, interludeGaps)
+            ?: com.mochy.android.lyrics.InterludeState()
     }
 
     val badgeLabel = remember(lyrics) {
@@ -292,6 +314,7 @@ fun WordSweepLyricsPanel(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
+                            .nestedScroll(userScrollWatcher)
                             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                             .drawWithContent {
                                 drawContent()
@@ -308,15 +331,19 @@ fun WordSweepLyricsPanel(
                         contentPadding = PaddingValues(top = topPad, bottom = botPad),
                         verticalArrangement = Arrangement.spacedBy(30.dp),
                     ) {
-                        if (interludeSideRight != null && anchorIdx < 0) {
+                        if (interludeState.active && interludeState.isIntro) {
                             item(key = "intro_dots") {
-                                InterludeDotsRow(rightAligned = interludeSideRight, active = isPlaying)
+                                InterludeDotsRow(
+                                    rightAligned = interludeState.nextIsSecondary,
+                                    progress = interludeState.progress,
+                                    active = isPlaying,
+                                )
                             }
                         }
                         itemsIndexed(lyrics.lines, key = { idx, l -> "${l.startMs}_$idx" }) { idx, line ->
                             val isActive = if (autoFollow) idx == anchorIdx else idx == manualCenterIdx
                             val refIdx = if (autoFollow) anchorIdx else manualCenterIdx
-                            val dist = if (refIdx >= 0) abs(idx - refIdx) else if (idx == 0) 0 else 1
+                            val dist = if (refIdx >= 0) abs(idx - refIdx) else (idx + 1)
 
                             LyricEntryRow(
                                 line = line,
@@ -338,9 +365,17 @@ fun WordSweepLyricsPanel(
                                 },
                             )
 
-                            if (interludeSideRight != null && idx == anchorIdx) {
-                                Spacer(Modifier.height(22.dp))
-                                InterludeDotsRow(rightAligned = interludeSideRight, active = isPlaying)
+                            val showMid = interludeState.active && !interludeState.isIntro && interludeState.afterLineIndex == idx
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = showMid,
+                                enter = fadeIn(tween(340)) + expandVertically(tween(480, easing = GlideEasing)),
+                                exit = fadeOut(tween(260)) + shrinkVertically(tween(420, easing = GlideEasing)),
+                            ) {
+                                InterludeDotsRow(
+                                    rightAligned = interludeState.nextIsSecondary,
+                                    progress = interludeState.progress,
+                                    active = isPlaying,
+                                )
                             }
                         }
                         if (lyrics.songWriters.isNotEmpty()) {
@@ -403,30 +438,40 @@ fun WordSweepLyricsPanel(
 }
 
 @Composable
-private fun InterludeDotsRow(rightAligned: Boolean, active: Boolean) {
+private fun InterludeDotsRow(
+    rightAligned: Boolean,
+    progress: Float,
+    active: Boolean,
+) {
+    // Exact desktop NowPlayingView.qml interlude dots: progressive 3-dot fill + gentle bobbing.
     val infinite = rememberInfiniteTransition(label = "dots")
-    val phase by infinite.animateFloat(
+    val clock by infinite.animateFloat(
         initialValue = 0f,
-        targetValue = 3f,
-        animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
-        label = "dotPhase",
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        label = "dotClock",
     )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        horizontalArrangement = if (rightAligned) Arrangement.End else Arrangement.Start,
+            .padding(vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(
+            10.dp,
+            alignment = if (rightAligned) Alignment.End else Alignment.Start,
+        ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (i in 0..2) {
-            val d = if (active) (phase - i).coerceIn(0f, 1f) else 0.5f
-            val alpha = 0.28f + 0.68f * sin(d * PI).toFloat().coerceIn(0f, 1f)
+            val sliceStart = i / 3.0f
+            val lit = ((progress - sliceStart) * 3.0f / 0.65f).coerceIn(0f, 1f)
+            val bobDp = if (active) sin((clock * PI * 2.0) - i * 0.9).toFloat() * 2.2f else 0f
+            val dotAlpha = 0.30f + 0.70f * lit
             Box(
                 modifier = Modifier
-                    .padding(horizontal = 4.dp)
-                    .size(10.dp)
+                    .graphicsLayer { translationY = bobDp * density }
+                    .size(11.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = alpha)),
+                    .background(Color.White.copy(alpha = dotAlpha)),
             )
         }
     }
@@ -519,14 +564,6 @@ private fun LyricEntryRow(
     val bgVisible = line.backgroundText.isNotEmpty() && isActive && !isManualScroll && positionMs <= (bgEndMs + 220L)
 
     Row(modifier = baseModifier, verticalAlignment = Alignment.CenterVertically) {
-        if (isManualScroll && isActive) {
-            Text(
-                text = "▸",
-                color = Color.White.copy(alpha = 0.86f),
-                fontSize = 16.sp,
-                modifier = Modifier.padding(end = 6.dp),
-            )
-        }
         Column(modifier = Modifier.weight(1f), horizontalAlignment = horizAlign) {
             if (isWordSynced && line.words.isNotEmpty() && isActive && !isManualScroll) {
                 WordGroupFlow(

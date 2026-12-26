@@ -208,7 +208,7 @@ fun MochyApp(
                 sharpness = when (state.settings.glassQuality) {
                     "High" -> 3.6f
                     "Reduced" -> 1.8f
-                    else -> 3.0f
+                    else -> 3.2f
                 },
                 ambientMotion = state.settings.ambientMotion,
             )
