@@ -125,19 +125,28 @@ object YouTubeMusicClient {
             )?.let(::parseSearchSongs).orEmpty()
         } else emptyList()
 
-        // Put exact/matching title+artist tracks first (prevents unrelated personalized cards from outranking the query).
+        // Rank official Songs/album masters above video uploads, podcasts, karaoke, and cover reuploads.
         val qTokens = trimmed.lowercase().split(Regex("""\s+""")).filter { it.length >= 2 }
+        val filteredSet = filteredTracks.mapTo(HashSet()) { it.ytVideoId }
         fun relevance(t: Track): Int {
-            val hay = "${t.title} ${t.artist}".lowercase()
             val titleL = t.title.lowercase()
+            val artistL = t.artist.lowercase()
             var score = 0
             for (tok in qTokens) {
-                if (titleL.contains(tok)) score += 30
-                else if (hay.contains(tok)) score += 15
+                if (titleL.contains(tok)) score += 24
+                if (artistL.contains(tok)) score += 34
             }
-            if (titleL == trimmed.lowercase() || (qTokens.isNotEmpty() && titleL == qTokens.first())) score += 40
-            if (titleL.contains("live") || titleL.contains("remix") || titleL.contains("acapella") || titleL.contains("cover")) score -= 18
-            if (t.ytVideoId == topCard?.ytVideoId) score += 10
+            if (titleL == trimmed.lowercase() || (qTokens.isNotEmpty() && titleL == qTokens.first())) score += 38
+            if (t.album.isNotEmpty()) score += 24
+            if (t.ytVideoId in filteredSet) score += 16
+            if (listOf(
+                    "live", "remix", "acapella", "cover", "karaoke", "slowed", "reverb",
+                    "sped up", "made popular", "originally performed", "(lyrics)", "episode",
+                ).any { titleL.contains(it) || artistL.contains(it) }
+            ) {
+                score -= 55
+            }
+            if (t.ytVideoId == topCard?.ytVideoId && t.album.isNotEmpty()) score += 14
             return score
         }
 

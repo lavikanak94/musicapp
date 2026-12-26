@@ -707,13 +707,14 @@ private fun HomeScreen(
 
         if (state.history.isNotEmpty()) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Recently Played", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 18.dp))
-                    state.history.take(8).forEachIndexed { idx, track ->
-                        Box(Modifier.padding(horizontal = 16.dp)) {
-                            TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
-                                onPlayTrack(state.history, idx)
-                            }
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        itemsIndexed(state.history.take(12), key = { i, t -> "rp_${t.id}_$i" }) { idx, track ->
+                            HomeTrackSquareCard(track) { onPlayTrack(state.history, idx) }
                         }
                     }
                 }
@@ -1046,6 +1047,30 @@ private fun LocalTrackCard(track: Track, onClick: () -> Unit) {
 }
 
 @Composable
+private fun HomeTrackSquareCard(track: Track, onClick: () -> Unit) {
+    val ctx = LocalContext.current
+    val bmp by produceState<Bitmap?>(
+        initialValue = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl) else MediaScanner.getCachedArtwork(track),
+        track.uriString,
+        track.artUrl,
+    ) {
+        if (value == null) {
+            value = if (track.isOnline && track.artUrl.isNotEmpty()) ArtworkLoader.load(track.artUrl)
+            else if (!track.isOnline) MediaScanner.loadArtwork(ctx, track, maxDimPx = 320)
+            else null
+        }
+    }
+    Column(
+        modifier = Modifier.width(136.dp).clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ArtworkBox(bitmap = bmp, size = 136.dp, corner = 14.dp)
+        Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(track.artist, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 private fun OnlinePlaylistCard(playlist: OnlinePlaylist, onClick: () -> Unit) {
     val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(playlist.artUrl), playlist.artUrl) {
         if (value == null) value = ArtworkLoader.load(playlist.artUrl)
@@ -1057,10 +1082,9 @@ private fun OnlinePlaylistCard(playlist: OnlinePlaylist, onClick: () -> Unit) {
         Box(
             modifier = Modifier
                 .size(142.dp)
-                .shadow(10.dp, RoundedCornerShape(14.dp))
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0x661C2030))
-                .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp)),
+                .background(if (bmp == null) Color.White.copy(alpha = 0.10f) else Color.Transparent)
+                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp)),
             contentAlignment = Alignment.Center,
         ) {
             if (bmp != null) {
@@ -1143,16 +1167,17 @@ private fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onCli
             else null
         }
     }
-    LiquidGlassSurface(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
-        cornerRadius = 15.dp,
-        tintAlpha = if (isCurrent) 0.72f else 0.48f,
-        tintColor = if (isCurrent) Color(0xFF23293E) else Color(0xFF141826),
-        borderAlpha = if (isCurrent) 0.48f else 0.22f,
-        elevation = if (isCurrent) 8.dp else 4.dp,
+    // Borderless song row directly over the mosaic backdrop (matches desktop QueueView.qml / SearchView.qml);
+    // only the actively playing track receives a subtle translucent pill highlight.
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isCurrent) Color.White.copy(alpha = 0.13f) else Color.Transparent)
+            .clickable(onClick = onClick),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ArtworkBox(bitmap = art, size = 46.dp, corner = 10.dp)
@@ -1338,7 +1363,8 @@ private fun NowPlayingScreen(
     val stageFade = ((heroProgress - 0.62f) / 0.38f).coerceIn(0f, 1f)
 
     var controlsVisible by remember(activePage, state.settings.autoHideLyricsControls) { mutableStateOf(true) }
-    LaunchedEffect(activePage, state.isPlaying, controlsVisible, state.settings.autoHideLyricsControls) {
+    var controlsPokeCount by remember { mutableIntStateOf(0) }
+    LaunchedEffect(activePage, state.isPlaying, controlsVisible, controlsPokeCount, state.settings.autoHideLyricsControls) {
         if (activePage == "lyrics" && state.isPlaying && controlsVisible && state.settings.autoHideLyricsControls) {
             delay(3_200L)
             controlsVisible = false
@@ -1450,6 +1476,7 @@ private fun NowPlayingScreen(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (activePage) {
                     "lyrics" -> {
+                        // Full-height lyrics behind the overlaid Play/Pause controls -> zero height jump or clipping!
                         WordSweepLyricsPanel(
                             lyrics = state.lyrics,
                             loading = state.lyricsLoading,
@@ -1458,13 +1485,94 @@ private fun NowPlayingScreen(
                             offsetMs = state.lyricOffsetMs,
                             isPlaying = state.isPlaying,
                             highQuality = state.settings.glassQuality != "Reduced",
-                            onTapSurface = { controlsVisible = !controlsVisible },
-                            onSeek = onSeek,
+                            showTimingFooter = false,
+                            onTapSurface = {
+                                controlsVisible = !controlsVisible
+                                if (controlsVisible) controlsPokeCount++
+                            },
+                            onRevealControls = {
+                                controlsVisible = true
+                                controlsPokeCount++
+                            },
+                            onSeek = { pos ->
+                                onSeek(pos)
+                                controlsPokeCount++
+                            },
                             onAdjustOffset = onAdjustLyricOffset,
                             onResetOffset = onResetLyricOffset,
                             onRefetch = onRefetchLyrics,
                             modifier = Modifier.padding(horizontal = 22.dp),
                         )
+
+                        // Pure opacity fade overlay for Lyrics Play/Pause + timing section (zero shrinkVertically slicing!).
+                        val badgeLabel = remember(state.lyrics) {
+                            val l = state.lyrics ?: return@remember ""
+                            when {
+                                l.isOfficialTtml && l.isWordSynced -> "TTML"
+                                l.isWordSynced -> "Word"
+                                l.isSynced -> "LRC"
+                                else -> "Text"
+                            }
+                        }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = controlsVisible || !state.settings.autoHideLyricsControls,
+                            enter = fadeIn(tween(260)),
+                            exit = fadeOut(tween(300)),
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0.0f to Color.Transparent,
+                                            0.28f to state.palette.deep.copy(alpha = 0.72f),
+                                            1.0f to state.palette.deep.copy(alpha = 0.94f),
+                                        ),
+                                    )
+                                    .padding(horizontal = 24.dp)
+                                    .padding(top = 24.dp, bottom = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (state.lyrics != null && state.lyrics.lines.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (badgeLabel.isNotEmpty()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(Color.White.copy(alpha = 0.14f))
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                            ) {
+                                                Text(badgeLabel, color = Color.White.copy(alpha = 0.92f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        ActionPill("−", onClick = { onAdjustLyricOffset(-100L) })
+                                        ActionPill(if (state.lyricOffsetMs == 0L) "0 ms" else "${if (state.lyricOffsetMs > 0) "+" else ""}${state.lyricOffsetMs} ms", onClick = onResetLyricOffset)
+                                        ActionPill("+", onClick = { onAdjustLyricOffset(100L) })
+                                        ActionPill("", iconRes = R.drawable.ic_refresh, onClick = onRefetchLyrics)
+                                    }
+                                }
+                                NowPlayingTransportBlock(
+                                    track = track,
+                                    state = state,
+                                    positionMsFlow = positionMsFlow,
+                                    activePage = activePage,
+                                    onSeek = onSeek,
+                                    onOpenQualityDialog = onOpenQualityDialog,
+                                    onToggleShuffle = onToggleShuffle,
+                                    onPrevious = onPrevious,
+                                    onPlayPause = onPlayPause,
+                                    onNext = onNext,
+                                    onCycleRepeat = onCycleRepeat,
+                                    onPageChange = onPageChange,
+                                )
+                            }
+                        }
                     }
                     "queue" -> {
                         // Separate Up Next (user queue) + Infinite Automix (∞) + History!
@@ -1555,11 +1663,7 @@ private fun NowPlayingScreen(
                 }
             }
 
-            AnimatedVisibility(
-                visible = activePage != "lyrics" || controlsVisible || !state.settings.autoHideLyricsControls,
-                enter = fadeIn(tween(220)) + expandVertically(tween(260, easing = HeroEase)),
-                exit = fadeOut(tween(200)) + shrinkVertically(tween(240, easing = HeroEase)),
-            ) {
+            if (activePage != "lyrics") {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1583,81 +1687,108 @@ private fun NowPlayingScreen(
                         Spacer(Modifier.height(10.dp))
                     }
 
-                    AppleScrubber(positionMsFlow = positionMsFlow, durationMs = state.durationMs, onSeek = onSeek)
-                    TimeLabelsRow(track = track, isResolvingStream = state.isResolvingStream, positionMsFlow = positionMsFlow, durationMs = state.durationMs, onQualityClick = onOpenQualityDialog)
-
-                    Spacer(Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = onToggleShuffle) {
-                            Icon(painterResource(R.drawable.ic_shuffle), contentDescription = "Shuffle", tint = if (state.shuffleEnabled) Color.White else Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
-                        }
-                        IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-                            Icon(painterResource(R.drawable.ic_prev), contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(30.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(66.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.16f))
-                                .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
-                                .clickable(onClick = onPlayPause),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (state.isResolvingStream) {
-                                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
-                            } else {
-                                Icon(
-                                    painterResource(if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
-                                    contentDescription = "Play/Pause",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(30.dp),
-                                )
-                            }
-                        }
-                        IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                            Icon(painterResource(R.drawable.ic_next), contentDescription = "Next", tint = Color.White, modifier = Modifier.size(30.dp))
-                        }
-                        IconButton(onClick = onCycleRepeat) {
-                            Icon(
-                                painterResource(if (state.repeatMode == RepeatModeState.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
-                                contentDescription = "Repeat",
-                                tint = if (state.repeatMode != RepeatModeState.OFF) Color.White else Color.White.copy(alpha = 0.45f),
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") }) {
-                            Icon(
-                                painterResource(R.drawable.ic_lyrics),
-                                contentDescription = "Lyrics",
-                                tint = if (activePage == "lyrics") Color.White else Color.White.copy(alpha = 0.56f),
-                                modifier = Modifier.size(21.dp),
-                            )
-                        }
-                        IconButton(onClick = { onPageChange(if (activePage == "queue") "artwork" else "queue") }) {
-                            Icon(
-                                painterResource(R.drawable.ic_queue),
-                                contentDescription = "Queue & Automix",
-                                tint = if (activePage == "queue") Color.White else Color.White.copy(alpha = 0.56f),
-                                modifier = Modifier.size(21.dp),
-                            )
-                        }
-                    }
+                    NowPlayingTransportBlock(
+                        track = track,
+                        state = state,
+                        positionMsFlow = positionMsFlow,
+                        activePage = activePage,
+                        onSeek = onSeek,
+                        onOpenQualityDialog = onOpenQualityDialog,
+                        onToggleShuffle = onToggleShuffle,
+                        onPrevious = onPrevious,
+                        onPlayPause = onPlayPause,
+                        onNext = onNext,
+                        onCycleRepeat = onCycleRepeat,
+                        onPageChange = onPageChange,
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun NowPlayingTransportBlock(
+    track: Track,
+    state: MochyUiState,
+    positionMsFlow: StateFlow<Long>,
+    activePage: String,
+    onSeek: (Long) -> Unit,
+    onOpenQualityDialog: () -> Unit,
+    onToggleShuffle: () -> Unit,
+    onPrevious: () -> Unit,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onCycleRepeat: () -> Unit,
+    onPageChange: (String) -> Unit,
+) {
+    AppleScrubber(positionMsFlow = positionMsFlow, durationMs = state.durationMs, onSeek = onSeek)
+    TimeLabelsRow(track = track, isResolvingStream = state.isResolvingStream, positionMsFlow = positionMsFlow, durationMs = state.durationMs, onQualityClick = onOpenQualityDialog)
+    Spacer(Modifier.height(14.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onToggleShuffle) {
+            Icon(painterResource(R.drawable.ic_shuffle), contentDescription = "Shuffle", tint = if (state.shuffleEnabled) Color.White else Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
+        }
+        IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
+            Icon(painterResource(R.drawable.ic_prev), contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(30.dp))
+        }
+        Box(
+            modifier = Modifier
+                .size(66.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.16f))
+                .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
+                .clickable(onClick = onPlayPause),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (state.isResolvingStream) {
+                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+            } else {
+                Icon(
+                    painterResource(if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
+                    contentDescription = "Play/Pause",
+                    tint = Color.White,
+                    modifier = Modifier.size(30.dp),
+                )
+            }
+        }
+        IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
+            Icon(painterResource(R.drawable.ic_next), contentDescription = "Next", tint = Color.White, modifier = Modifier.size(30.dp))
+        }
+        IconButton(onClick = onCycleRepeat) {
+            Icon(
+                painterResource(if (state.repeatMode == RepeatModeState.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
+                contentDescription = "Repeat",
+                tint = if (state.repeatMode != RepeatModeState.OFF) Color.White else Color.White.copy(alpha = 0.45f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") }) {
+            Icon(
+                painterResource(R.drawable.ic_lyrics),
+                contentDescription = "Lyrics",
+                tint = if (activePage == "lyrics") Color.White else Color.White.copy(alpha = 0.56f),
+                modifier = Modifier.size(21.dp),
+            )
+        }
+        IconButton(onClick = { onPageChange(if (activePage == "queue") "artwork" else "queue") }) {
+            Icon(
+                painterResource(R.drawable.ic_queue),
+                contentDescription = "Queue & Automix",
+                tint = if (activePage == "queue") Color.White else Color.White.copy(alpha = 0.56f),
+                modifier = Modifier.size(21.dp),
+            )
         }
     }
 }

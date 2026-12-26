@@ -156,7 +156,8 @@ half4 main(float2 fragCoord) {
 }
 """
 
-private val GlideEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+// Exact match to desktop NowPlayingView.qml:1335 gentle glide Bezier curve (gradual lift, zero upward snap!).
+private val GlideEasing = CubicBezierEasing(0.28f, 0.08f, 0.22f, 1.0f)
 
 /** Pure helper tested by ParityFixesTest to lock top active-line anchor (~18% below header). */
 fun computeLyricsTargetOffsetPx(viewportHeightPx: Int): Int =
@@ -171,7 +172,9 @@ fun WordSweepLyricsPanel(
     offsetMs: Long,
     isPlaying: Boolean,
     highQuality: Boolean = true,
+    showTimingFooter: Boolean = true,
     onTapSurface: () -> Unit = {},
+    onRevealControls: () -> Unit = {},
     onSeek: (Long) -> Unit,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
@@ -242,8 +245,8 @@ fun WordSweepLyricsPanel(
         }
     }
 
-    // Active line anchored UP RIGHT BELOW THE SONG HEADER (~18% of lyrics pane)!
-    LaunchedEffect(anchorIdx, autoFollow, viewportHeightPx) {
+    // Active line anchored UP RIGHT BELOW THE SONG HEADER (~18% of lyrics pane) with gentle desktop glide!
+    LaunchedEffect(anchorIdx, autoFollow) {
         if (!autoFollow || lyrics == null || !lyrics.isSynced || anchorIdx < 0 || viewportHeightPx <= 0) return@LaunchedEffect
         val targetOffset = computeLyricsTargetOffsetPx(viewportHeightPx)
         val info = listState.layoutInfo
@@ -251,16 +254,23 @@ fun WordSweepLyricsPanel(
         if (visible != null) {
             val delta = (visible.offset - targetOffset).toFloat()
             if (abs(delta) > 6f) {
-                listState.animateScrollBy(delta, animationSpec = tween(durationMillis = 720, easing = GlideEasing))
+                listState.animateScrollBy(delta, animationSpec = tween(durationMillis = 760, easing = GlideEasing))
             }
         } else {
-            listState.animateScrollToItem(index = anchorIdx, scrollOffset = -targetOffset)
+            val firstVis = info.visibleItemsInfo.firstOrNull()
+            val avgH = info.visibleItemsInfo.takeIf { it.isNotEmpty() }?.map { it.size + 26 }?.average()?.toFloat() ?: 120f
+            if (firstVis != null && abs(anchorIdx - firstVis.index) <= 8) {
+                val estDelta = ((anchorIdx - firstVis.index) * avgH) + firstVis.offset - targetOffset
+                listState.animateScrollBy(estDelta, animationSpec = tween(durationMillis = 760, easing = GlideEasing))
+            } else {
+                listState.animateScrollToItem(index = anchorIdx, scrollOffset = -targetOffset)
+            }
         }
         val after = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == anchorIdx }
-        if (after != null && abs(after.offset - targetOffset) > 16) {
+        if (after != null && abs(after.offset - targetOffset) > 24) {
             listState.animateScrollBy(
                 (after.offset - targetOffset).toFloat(),
-                animationSpec = tween(durationMillis = 340, easing = GlideEasing),
+                animationSpec = tween(durationMillis = 480, easing = GlideEasing),
             )
         }
     }
@@ -364,10 +374,11 @@ fun WordSweepLyricsPanel(
                                 positionMs = effectivePos,
                                 highQuality = highQuality,
                                 onClick = {
-                                    if (lyrics.isSynced) {
+                                    if (lyrics.isSynced && idx != anchorIdx) {
                                         anchorIdx = idx
                                         autoFollow = true
                                         onSeek(line.startMs)
+                                        onRevealControls()
                                     } else {
                                         onTapSurface()
                                     }
@@ -424,7 +435,7 @@ fun WordSweepLyricsPanel(
             }
         }
 
-        if (lyrics != null && lyrics.lines.isNotEmpty()) {
+        if (showTimingFooter && lyrics != null && lyrics.lines.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -569,9 +580,9 @@ private fun LyricEntryRow(
     val staggerAnim = remember { Animatable(0f) }
     LaunchedEffect(staggerSerial) {
         if (staggerSerial > 0 && autoFollow && distance in 1..6) {
-            staggerAnim.snapTo(minOf(16f, maxOf(3f, distance * 3.8f)))
-            delay(minOf(240L, distance * 46L))
-            staggerAnim.animateTo(0f, animationSpec = tween(durationMillis = 660, easing = GlideEasing))
+            staggerAnim.snapTo(minOf(14f, maxOf(2.5f, distance * 3.0f)))
+            delay(minOf(200L, distance * 38L))
+            staggerAnim.animateTo(0f, animationSpec = tween(durationMillis = 680, easing = GlideEasing))
         } else {
             staggerAnim.snapTo(0f)
         }
@@ -580,10 +591,12 @@ private fun LyricEntryRow(
     val horizAlign = if (line.isDuetRight) Alignment.End else Alignment.Start
     val textAlign = if (line.isDuetRight) TextAlign.End else TextAlign.Start
 
-    // Exact match to desktop NowPlayingView.qml compact typography: Inter Bold (700) + tight -0.015em letterSpacing!
-    val mainFontSize = 31.sp
-    val mainLineHeight = 36.sp
-    val mainLetterSpacing = -(31f * 0.015f).sp
+    // Standalone backing vocals render at compact sub-lyric scale (20 sp), main lines at desktop 31 sp Bold.
+    val isStandaloneBg = line.isBackground
+    val mainFontSize = if (isStandaloneBg) 20.sp else 31.sp
+    val mainLineHeight = if (isStandaloneBg) 24.sp else 36.sp
+    val mainLetterSpacing = -( (if (isStandaloneBg) 20f else 31f) * 0.015f ).sp
+    val effectiveAlpha = if (isStandaloneBg) alpha * 0.82f else alpha
 
     val baseModifier = Modifier
         .fillMaxWidth()
@@ -596,7 +609,12 @@ private fun LyricEntryRow(
         .let { m ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurDp > 0.2.dp) m.blur(blurDp) else m
         }
-        .clickable(enabled = isSynced, onClick = onClick)
+        .clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            enabled = isSynced,
+            onClick = onClick,
+        )
 
     val bgEndMs = line.backgroundWords.lastOrNull()?.endMs
         ?: if (line.endMs > line.startMs) line.endMs else line.startMs + 4_000L
@@ -616,9 +634,9 @@ private fun LyricEntryRow(
         } else {
             Text(
                 text = line.text,
-                color = Color.White.copy(alpha = alpha),
+                color = Color.White.copy(alpha = effectiveAlpha),
                 fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Bold,
+                fontWeight = if (isStandaloneBg) FontWeight.SemiBold else FontWeight.Bold,
                 fontSize = mainFontSize,
                 lineHeight = mainLineHeight,
                 letterSpacing = mainLetterSpacing,

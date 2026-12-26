@@ -107,11 +107,11 @@ object LrcParser {
             }
         }
 
-        val sorted = lines.sortedBy { it.startMs }
+        val sorted = extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs })
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
-            isWordSynced = anyWords && (isWordType || sorted.any { it.words.size > 1 }),
+            isWordSynced = anyWords && (isWordType || sorted.any { it.words.size > 1 || it.backgroundWords.size > 1 }),
             isOfficialTtml = officialApple && anyWords,
             source = if (officialApple) "LyricsPlus • Apple" else source,
             songWriters = writers,
@@ -249,7 +249,7 @@ object LrcParser {
             }
         }
 
-        val sorted = lines.sortedBy { it.startMs }
+        val sorted = extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs })
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
@@ -319,7 +319,7 @@ object LrcParser {
             )
         }
 
-        val sorted = lines.sortedBy { it.startMs }
+        val sorted = extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs })
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
@@ -384,7 +384,8 @@ object LrcParser {
                     sorted[i] = sorted[i].copy(endMs = maxOf(sorted[i].startMs + 500L, nextStart))
                 }
             }
-            return ParsedLyrics(sorted, isSynced = true, isWordSynced = anyWordTiming, source = source)
+            val finalized = extractParenthesizedBackgroundVocals(sorted)
+            return ParsedLyrics(finalized, isSynced = true, isWordSynced = anyWordTiming, source = source)
         }
 
         return ParsedLyrics(
@@ -393,6 +394,117 @@ object LrcParser {
             isWordSynced = false,
             source = source,
         )
+    }
+
+    /**
+     * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsParser.cpp trailing/standalone
+     * parenthesized backing vocal extraction so "(let me hear you)" & "(Ooh-woah-oh)" render as sub-lyrics.
+     */
+    private fun extractParenthesizedBackgroundVocals(lines: List<LyricLine>): List<LyricLine> {
+        fun stripOuterParens(raw: String): String {
+            val s = raw.trim()
+            return when {
+                s.length >= 2 && s.startsWith("(") && s.endsWith(")") -> s.substring(1, s.length - 1).trim()
+                s.length >= 2 && s.startsWith("（") && s.endsWith("）") -> s.substring(1, s.length - 1).trim()
+                else -> s
+            }
+        }
+        fun isMetaTag(inner: String): Boolean {
+            val lo = inner.trim().lowercase()
+            return lo in setOf("instrumental", "intro", "outro", "verse", "chorus", "bridge", "solo", "interlude", "music", "break")
+        }
+        fun stripBrackets(words: List<LyricWord>, bg: Boolean): List<LyricWord> = words.mapNotNull { w ->
+            val trail = if (w.text.endsWith(" ")) " " else ""
+            val cleaned = w.text.trimEnd().replace(Regex("^[\\(\\)（）\\[\\]]+|[\\(\\)（）\\[\\]]+$"), "")
+            if (cleaned.isEmpty()) null else w.copy(text = cleaned + trail, isBackground = bg)
+        }
+
+        return lines.map { line ->
+            if (line.backgroundText.isNotEmpty() || line.backgroundWords.isNotEmpty()) return@map line
+            val t = line.text.trim()
+            if (t.isEmpty()) return@map line
+
+            // Case 1: Standalone full-line backing vocal e.g. "(Ooh-woah-oh)"
+            if ((t.startsWith("(") && t.endsWith(")")) || (t.startsWith("（") && t.endsWith("）"))) {
+                val inner = stripOuterParens(t)
+                if (inner.length < t.length && inner.any { it.isLetterOrDigit() } && !isMetaTag(inner)) {
+                    return@map line.copy(
+                        text = inner,
+                        isBackground = true,
+                        words = stripBrackets(line.words, bg = true),
+                    )
+                }
+            }
+
+            // Case 2: Trailing balanced parenthesized backing phrase e.g. "Yeah, yeah, yeah (let me hear you)"
+            val closeCh = when {
+                t.endsWith(")") -> ')'
+                t.endsWith("）") -> '）'
+                else -> return@map line
+            }
+            val openCh = if (closeCh == ')') '(' else '（'
+            var depth = 0
+            var openPos = -1
+            for (i in t.length - 1 downTo 0) {
+                when (t[i]) {
+                    closeCh -> depth++
+                    openCh -> {
+                        depth--
+                        if (depth == 0) {
+                            openPos = i
+                            break
+                        }
+                    }
+                }
+            }
+            if (openPos <= 0) return@map line
+
+            val lead = t.substring(0, openPos).trim()
+            val backingClean = stripOuterParens(t.substring(openPos))
+            if (lead.isEmpty() || backingClean.isEmpty() || !backingClean.any { it.isLetterOrDigit() } || isMetaTag(backingClean)) {
+                return@map line
+            }
+
+            if (line.words.isNotEmpty()) {
+                val leadWords = mutableListOf<LyricWord>()
+                val bgWords = mutableListOf<LyricWord>()
+                var searchFrom = 0
+                var enteredBracket = false
+                var matchedAll = true
+                for (w in line.words) {
+                    val tw = w.text.trim()
+                    if (tw.isEmpty()) continue
+                    val pos = t.indexOf(tw, searchFrom)
+                    if (pos < 0) {
+                        matchedAll = false
+                        break
+                    }
+                    searchFrom = pos + tw.length
+                    if (pos >= openPos || tw.startsWith(openCh)) enteredBracket = true
+                    if (enteredBracket) bgWords += w else leadWords += w
+                }
+                if (matchedAll && leadWords.isNotEmpty() && bgWords.isNotEmpty()) {
+                    val cleanLead = stripBrackets(leadWords, bg = false)
+                    val cleanBg = stripBrackets(bgWords, bg = true)
+                    if (cleanLead.isNotEmpty() && cleanBg.isNotEmpty()) {
+                        return@map line.copy(
+                            text = lead,
+                            words = cleanLead,
+                            backgroundText = backingClean,
+                            backgroundWords = cleanBg,
+                            endMs = maxOf(line.endMs, cleanBg.last().endMs),
+                        )
+                    }
+                }
+                val fallbackLead = if (leadWords.isNotEmpty()) stripBrackets(leadWords, bg = false) else line.words
+                return@map line.copy(
+                    text = lead,
+                    words = fallbackLead,
+                    backgroundText = backingClean,
+                )
+            }
+            line.copy(text = lead, backgroundText = backingClean)
+        }
     }
 
     fun activeLineIndex(lyrics: ParsedLyrics?, positionMs: Long): Int {

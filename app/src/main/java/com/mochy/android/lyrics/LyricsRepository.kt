@@ -135,14 +135,20 @@ object LyricsRepository {
 
     private fun fetchBetterLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
         if (artist.isEmpty()) return null
-        val q = buildString {
+        fun buildQ(withDur: Boolean) = buildString {
             append("s=").append(enc(title))
             append("&a=").append(enc(artist))
             if (album.isNotEmpty()) append("&al=").append(enc(album))
-            if (durSec > 0L) append("&d=").append(durSec)
+            if (withDur && durSec > 0L) append("&d=").append(durSec)
         }
+        val q = buildQ(withDur = true)
         val body = httpGet("https://api.betterlyrics.org/getLyrics?$q")
             ?: httpGet("https://api.betterlyrics.org/ttml/getLyrics?$q")
+            ?: (if (durSec > 0L) {
+                val qNoDur = buildQ(withDur = false)
+                httpGet("https://api.betterlyrics.org/getLyrics?$qNoDur")
+                    ?: httpGet("https://api.betterlyrics.org/ttml/getLyrics?$qNoDur")
+            } else null)
             ?: return null
         val trimmed = body.trim()
         val raw = if (trimmed.startsWith("{")) {
@@ -291,7 +297,7 @@ object LyricsRepository {
     }
 
     fun cacheKey(track: Track): String =
-        "v2|${track.artist.lowercase()}|${track.title.lowercase()}|${track.durationMs / 1000L}"
+        "v3|${track.artist.lowercase()}|${track.title.lowercase()}|${track.durationMs / 1000L}"
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 }

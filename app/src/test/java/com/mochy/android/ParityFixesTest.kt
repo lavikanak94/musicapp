@@ -246,4 +246,40 @@ class ParityFixesTest {
                 com.mochy.android.lyrics.LyricsRepository.rankScore(flat)
         )
     }
+
+    @Test
+    fun parenthesizedBackingVocalsExtractIntoSubLyrics() {
+        val lpJson = """
+            {
+              "type": "Word",
+              "metadata": {"source": "Apple Music"},
+              "lyrics": [
+                {
+                  "time": 1000, "duration": 1500, "text": "(Ooh-woah-oh)",
+                  "element": {"singer": "v1"},
+                  "syllabus": [{"time": 1000, "duration": 1500, "text": "(Ooh-woah-oh)"}]
+                },
+                {
+                  "time": 3000, "duration": 3000, "text": "Yeah, yeah, yeah (let me hear you)",
+                  "element": {"singer": "v1"},
+                  "syllabus": [
+                    {"time": 3000, "duration": 500, "text": "Yeah, "},
+                    {"time": 3500, "duration": 500, "text": "yeah, "},
+                    {"time": 4000, "duration": 500, "text": "yeah "},
+                    {"time": 4500, "duration": 500, "text": "(let "},
+                    {"time": 5000, "duration": 500, "text": "me "},
+                    {"time": 5500, "duration": 500, "text": "hear you)"}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(lpJson)
+        assertEquals(2, parsed.lines.size)
+        assertTrue(parsed.lines[0].isBackground)
+        assertEquals("Ooh-woah-oh", parsed.lines[0].text)
+        assertEquals("Yeah, yeah, yeah", parsed.lines[1].text)
+        assertEquals("let me hear you", parsed.lines[1].backgroundText)
+        assertEquals(3, parsed.lines[1].backgroundWords.size)
+    }
 }
