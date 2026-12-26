@@ -94,6 +94,12 @@ class MainActivity : ComponentActivity() {
                 onToggleShuffle = viewModel::toggleShuffle,
                 onCycleRepeat = viewModel::cycleRepeatMode,
                 onSearchChange = viewModel::setSearchQuery,
+                onSearchYouTube = viewModel::searchYouTube,
+                onRefreshYouTube = { viewModel.refreshYouTube() },
+                onWebViewCookies = viewModel::onWebViewCookiesCaptured,
+                onSignOutYouTube = viewModel::signOutYouTube,
+                onOpenPlaylist = viewModel::openOnlinePlaylist,
+                onClosePlaylist = viewModel::closeOnlinePlaylist,
                 onRefetchLyrics = viewModel::refetchLyrics,
             )
         }

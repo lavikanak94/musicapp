@@ -1,6 +1,11 @@
 package com.mochy.android.ui
 
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -31,11 +36,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
@@ -49,6 +60,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,12 +72,14 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,9 +95,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LrcParser
+import com.mochy.android.online.ArtworkLoader
+import com.mochy.android.online.OnlinePlaylist
+import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.playback.RepeatModeState
 
 @Composable
@@ -101,24 +119,29 @@ fun MochyApp(
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onSearchChange: (String) -> Unit,
+    onSearchYouTube: (String) -> Unit,
+    onRefreshYouTube: () -> Unit,
+    onWebViewCookies: (String) -> Boolean,
+    onSignOutYouTube: () -> Unit,
+    onOpenPlaylist: (OnlinePlaylist) -> Unit,
+    onClosePlaylist: () -> Unit,
     onRefetchLyrics: () -> Unit,
 ) {
     val topColor by animateColorAsState(state.palette.top, tween(900), label = "top")
     val midColor by animateColorAsState(state.palette.mid, tween(900), label = "mid")
     val bottomColor by animateColorAsState(state.palette.bottom, tween(900), label = "bottom")
     var nowPlayingOpen by remember { mutableStateOf(false) }
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Library, 1 = Queue
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Discover, 1=Library, 2=Search, 3=Queue
+    var showAccountDialog by remember { mutableStateOf(false) }
+    var showWebLogin by remember { mutableStateOf(false) }
 
-    val filteredTracks = remember(state.tracks, state.searchQuery) {
+    val filteredLocal = remember(state.tracks, state.searchQuery) {
         val q = state.searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            state.tracks
-        } else {
-            state.tracks.filter {
-                it.title.lowercase().contains(q) ||
-                    it.artist.lowercase().contains(q) ||
-                    it.album.lowercase().contains(q)
-            }
+        if (q.isEmpty()) state.tracks
+        else state.tracks.filter {
+            it.title.lowercase().contains(q) ||
+                it.artist.lowercase().contains(q) ||
+                it.album.lowercase().contains(q)
         }
     }
 
@@ -138,114 +161,206 @@ fun MochyApp(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = "Mochy",
                         color = Color.White,
-                        fontSize = 30.sp,
+                        fontSize = 28.sp,
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.weight(1f),
                     )
                     IconButton(onClick = onPickFile) {
                         Icon(Icons.Rounded.FolderOpen, contentDescription = "Open audio file", tint = Color.White)
                     }
-                    IconButton(onClick = onRescan) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Rescan library", tint = Color.White)
+                    IconButton(onClick = { showAccountDialog = true }) {
+                        Icon(
+                            Icons.Rounded.AccountCircle,
+                            contentDescription = "YouTube Account",
+                            tint = if (state.ytSignedIn) Color(0xFF76F7B4) else Color.White,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            onRescan()
+                            onRefreshYouTube()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Color.White)
                     }
                 }
 
-                // Segmented pills: Library / Queue
-                Row(
-                    modifier = Modifier.padding(horizontal = 20.dp),
+                // Segmented navigation pills
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PillChip("Library (${state.tracks.size})", selected = activeTab == 0) { activeTab = 0 }
-                    PillChip("Queue (${state.queue.size})", selected = activeTab == 1) { activeTab = 1 }
+                    item { PillChip("Discover", selected = activeTab == 0) { activeTab = 0; onClosePlaylist() } }
+                    item { PillChip("Library (${state.tracks.size})", selected = activeTab == 1) { activeTab = 1; onClosePlaylist() } }
+                    item { PillChip("Search", selected = activeTab == 2) { activeTab = 2; onClosePlaylist() } }
+                    item { PillChip("Queue (${state.queue.size})", selected = activeTab == 3) { activeTab = 3; onClosePlaylist() } }
                 }
 
-                Spacer(Modifier.height(12.dp))
-
-                if (activeTab == 0) {
-                    OutlinedTextField(
-                        value = state.searchQuery,
-                        onValueChange = onSearchChange,
-                        placeholder = { Text("Search songs, artists, albums", color = Color(0xAAFFFFFF)) },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = Color(0xCCFFFFFF)) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color(0x55FFFFFF),
-                            unfocusedBorderColor = Color(0x28FFFFFF),
-                            focusedContainerColor = Color(0x20FFFFFF),
-                            unfocusedContainerColor = Color(0x16FFFFFF),
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp),
-                    )
-                    Spacer(Modifier.height(12.dp))
-                }
+                Spacer(Modifier.height(10.dp))
 
                 if (state.statusError.isNotEmpty()) {
                     Text(
                         text = state.statusError,
                         color = Color(0xFFFF8E8E),
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     )
                 }
 
-                // Main list
                 Box(modifier = Modifier.weight(1f)) {
-                    if (!hasAudioPermission && activeTab == 0) {
-                        PermissionCard(onRequestPermission = onRequestPermission, onPickFile = onPickFile)
-                    } else if (state.isScanning && state.tracks.isEmpty()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = Color.White)
+                    val bottomPad = if (state.currentTrack != null) 96.dp else 24.dp
+                    when {
+                        state.openPlaylist != null -> {
+                            PlaylistDetailView(
+                                playlist = state.openPlaylist,
+                                tracks = state.openPlaylistTracks,
+                                loading = state.openPlaylistLoading,
+                                currentTrackId = state.currentTrack?.id,
+                                bottomPad = bottomPad,
+                                onBack = onClosePlaylist,
+                                onPlay = { idx ->
+                                    onPlayTracks(state.openPlaylistTracks, idx)
+                                    nowPlayingOpen = true
+                                },
+                            )
                         }
-                    } else {
-                        val list = if (activeTab == 0) filteredTracks else state.queue
-                        if (list.isEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(32.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (activeTab == 0) {
-                                        "No local audio files found yet.\nCopy music to /Music or tap the folder icon."
-                                    } else {
-                                        "Queue is empty. Tap any song to start playing."
-                                    },
-                                    color = Color(0xBBFFFFFF),
-                                    fontSize = 15.sp,
-                                )
-                            }
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    bottom = if (state.currentTrack != null) 96.dp else 24.dp,
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                itemsIndexed(list, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
-                                    val isCurrent = state.currentTrack?.id == track.id
-                                    TrackRow(
-                                        track = track,
-                                        isCurrent = isCurrent,
-                                        onClick = {
-                                            onPlayTracks(list, index)
-                                            nowPlayingOpen = true
-                                        },
+                        activeTab == 0 -> {
+                            DiscoverView(
+                                state = state,
+                                bottomPad = bottomPad,
+                                onSignIn = { showWebLogin = true },
+                                onOpenPlaylist = onOpenPlaylist,
+                                onPlayTrack = { list, idx ->
+                                    onPlayTracks(list, idx)
+                                    nowPlayingOpen = true
+                                },
+                            )
+                        }
+                        activeTab == 1 -> {
+                            if (!hasAudioPermission) {
+                                PermissionCard(onRequestPermission = onRequestPermission, onPickFile = onPickFile)
+                            } else if (state.isScanning && state.tracks.isEmpty()) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(color = Color.White)
+                                }
+                            } else if (filteredLocal.isEmpty()) {
+                                Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        "No local audio files found.\nCopy music to /Music or tap the folder icon.",
+                                        color = Color(0xBBFFFFFF),
+                                        fontSize = 15.sp,
                                     )
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    itemsIndexed(filteredLocal, key = { idx, t -> "loc_${t.id}_$idx" }) { idx, track ->
+                                        TrackRow(track, isCurrent = state.currentTrack?.id == track.id) {
+                                            onPlayTracks(filteredLocal, idx)
+                                            nowPlayingOpen = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        activeTab == 2 -> {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                OutlinedTextField(
+                                    value = state.searchQuery,
+                                    onValueChange = {
+                                        onSearchChange(it)
+                                        onSearchYouTube(it)
+                                    },
+                                    placeholder = { Text("Search YouTube Music & local", color = Color(0xAAFFFFFF)) },
+                                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = Color(0xCCFFFFFF)) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color(0x55FFFFFF),
+                                        unfocusedBorderColor = Color(0x28FFFFFF),
+                                        focusedContainerColor = Color(0x20FFFFFF),
+                                        unfocusedContainerColor = Color(0x16FFFFFF),
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp),
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                if (state.ytSearchLoading) {
+                                    Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (state.ytSearchResults.isNotEmpty()) {
+                                        item {
+                                            Text(
+                                                "YouTube Music",
+                                                color = Color(0xCCFFFFFF),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                        itemsIndexed(state.ytSearchResults, key = { idx, t -> "yt_${t.ytVideoId}_$idx" }) { idx, track ->
+                                            TrackRow(track, isCurrent = state.currentTrack?.id == track.id) {
+                                                onPlayTracks(state.ytSearchResults, idx)
+                                                nowPlayingOpen = true
+                                            }
+                                        }
+                                    }
+                                    if (filteredLocal.isNotEmpty()) {
+                                        item {
+                                            Text(
+                                                "Local Files",
+                                                color = Color(0xCCFFFFFF),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 4.dp),
+                                            )
+                                        }
+                                        itemsIndexed(filteredLocal, key = { idx, t -> "sloc_${t.id}_$idx" }) { idx, track ->
+                                            TrackRow(track, isCurrent = state.currentTrack?.id == track.id) {
+                                                onPlayTracks(filteredLocal, idx)
+                                                nowPlayingOpen = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            if (state.queue.isEmpty()) {
+                                Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                                    Text("Queue is empty. Tap any song to play.", color = Color(0xBBFFFFFF), fontSize = 15.sp)
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    itemsIndexed(state.queue, key = { idx, t -> "q_${t.id}_$idx" }) { idx, track ->
+                                        TrackRow(track, isCurrent = state.currentTrack?.id == track.id) {
+                                            onPlayTracks(state.queue, idx)
+                                            nowPlayingOpen = true
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -264,6 +379,41 @@ fun MochyApp(
                         )
                     }
                 }
+            }
+
+            // Account dialog
+            if (showAccountDialog) {
+                AlertDialog(
+                    onDismissRequest = { showAccountDialog = false },
+                    containerColor = Color(0xFF171923),
+                    titleContentColor = Color.White,
+                    textContentColor = Color(0xDDFFFFFF),
+                    title = { Text("YouTube Music Account") },
+                    text = {
+                        Text(
+                            if (state.ytSignedIn) {
+                                "Signed in${if (state.ytAccountName.isNotEmpty()) " as ${state.ytAccountName}" else ""}. Your playlists appear in Discover."
+                            } else {
+                                "Sign in with your YouTube Music account to see your playlists and personalized Discover feed. Cookies stay only on your device."
+                            },
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                showAccountDialog = false
+                                if (state.ytSignedIn) onSignOutYouTube() else showWebLogin = true
+                            },
+                        ) {
+                            Text(if (state.ytSignedIn) "Sign Out" else "Sign In", color = Color.White)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showAccountDialog = false }) {
+                            Text("Close", color = Color(0xBBFFFFFF))
+                        }
+                    },
+                )
             }
 
             // Full-screen Now Playing overlay
@@ -290,7 +440,296 @@ fun MochyApp(
                     )
                 }
             }
+
+            // In-app WebView YouTube Music Sign-In overlay
+            if (showWebLogin) {
+                YouTubeLoginOverlay(
+                    onCookiesReady = { cookies ->
+                        if (onWebViewCookies(cookies)) {
+                            showWebLogin = false
+                        }
+                    },
+                    onClose = { showWebLogin = false },
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun DiscoverView(
+    state: MochyUiState,
+    bottomPad: Dp,
+    onSignIn: () -> Unit,
+    onOpenPlaylist: (OnlinePlaylist) -> Unit,
+    onPlayTrack: (List<Track>, Int) -> Unit,
+) {
+    val dedupedPlaylists = remember(state.ytSignedIn, state.ytPlaylists) {
+        if (!state.ytSignedIn) return@remember emptyList()
+        var liked = OnlinePlaylist("LM", "Liked Music", "Songs you liked on YouTube Music", "")
+        val rest = mutableListOf<OnlinePlaylist>()
+        for (p in state.ytPlaylists) {
+            if (p.playlistId == "LM") liked = p else rest += p
+        }
+        listOf(liked) + rest
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = bottomPad),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Discover", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (state.ytSignedIn) {
+                            "YouTube Music • ${state.ytAccountName.ifEmpty { "Signed in" }}"
+                        } else {
+                            "YouTube Music • Anonymous"
+                        },
+                        color = Color(0xBBFFFFFF),
+                        fontSize = 12.sp,
+                    )
+                }
+                if (!state.ytSignedIn) {
+                    PillChip("Sign in", selected = true, onClick = onSignIn)
+                }
+            }
+        }
+
+        if (state.ytSignedIn) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Your Playlists",
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(dedupedPlaylists, key = { it.playlistId }) { pl ->
+                            OnlinePlaylistCard(pl) { onOpenPlaylist(pl) }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.ytHomeLoading && state.ytHomeShelves.isEmpty()) {
+            item {
+                Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Color.White)
+                }
+            }
+        }
+
+        items(state.ytHomeShelves) { shelf ->
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    shelf.title,
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+                if (shelf.playlists.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(shelf.playlists, key = { "${shelf.title}_${it.playlistId}" }) { pl ->
+                            OnlinePlaylistCard(pl) { onOpenPlaylist(pl) }
+                        }
+                    }
+                } else {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        itemsIndexed(shelf.tracks, key = { idx, t -> "${shelf.title}_${t.ytVideoId}_$idx" }) { idx, track ->
+                            OnlineTrackCard(track) { onPlayTrack(shelf.tracks, idx) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlinePlaylistCard(playlist: OnlinePlaylist, onClick: () -> Unit) {
+    val bmp by produceState<Bitmap?>(initialValue = null, playlist.artUrl) {
+        value = ArtworkLoader.load(playlist.artUrl)
+    }
+    Column(
+        modifier = Modifier
+            .width(142.dp)
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(142.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0x22FFFFFF))
+                .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(16.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bmp != null) {
+                Image(bmp!!.asImageBitmap(), contentDescription = playlist.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else {
+                Icon(Icons.Rounded.Favorite, contentDescription = null, tint = Color.White, modifier = Modifier.size(38.dp))
+            }
+        }
+        Text(playlist.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(playlist.subtitle, color = Color(0xAAFFFFFF), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun OnlineTrackCard(track: Track, onClick: () -> Unit) {
+    val bmp by produceState<Bitmap?>(initialValue = null, track.artUrl) {
+        value = ArtworkLoader.load(track.artUrl)
+    }
+    Column(
+        modifier = Modifier
+            .width(142.dp)
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ArtworkBox(bitmap = bmp, size = 142.dp, corner = 16.dp)
+        Text(track.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(track.artist, color = Color(0xAAFFFFFF), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun PlaylistDetailView(
+    playlist: OnlinePlaylist,
+    tracks: List<Track>,
+    loading: Boolean,
+    currentTrackId: Long?,
+    bottomPad: Dp,
+    onBack: () -> Unit,
+    onPlay: (Int) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(playlist.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${tracks.size} tracks", color = Color(0xBBFFFFFF), fontSize = 12.sp)
+            }
+        }
+        if (loading) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color.White)
+            }
+        } else if (tracks.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                Text("No tracks found in this playlist.", color = Color(0xBBFFFFFF), fontSize = 14.sp)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(tracks, key = { idx, t -> "pl_${t.ytVideoId}_$idx" }) { idx, track ->
+                    TrackRow(track, isCurrent = currentTrackId == track.id) { onPlay(idx) }
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun YouTubeLoginOverlay(
+    onCookiesReady: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    var captured by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0C0D12))
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Sign in to YouTube Music",
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 8.dp),
+            )
+            IconButton(onClick = onClose) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
+            }
+        }
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    webViewClient = object : WebViewClient() {
+                        private fun checkCookies() {
+                            if (captured) return
+                            val c = CookieManager.getInstance().getCookie(YouTubeAuthManager.ORIGIN).orEmpty()
+                            val parsed = YouTubeAuthManager.parseCookieHeader(c)
+                            val hasSap = parsed.containsKey("SAPISID") || parsed.containsKey("__Secure-3PAPISID")
+                            val hasSid = parsed.containsKey("SID") || parsed.containsKey("__Secure-3PSID")
+                            if (hasSap && hasSid) {
+                                captured = true
+                                onCookiesReady(c)
+                            }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            checkCookies()
+                        }
+
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            checkCookies()
+                            return false
+                        }
+                    }
+                    loadUrl(YouTubeAuthManager.ORIGIN)
+                }
+            },
+        )
     }
 }
 
@@ -349,6 +788,9 @@ private fun PermissionCard(onRequestPermission: () -> Unit, onPickFile: () -> Un
 @Composable
 private fun TrackRow(track: Track, isCurrent: Boolean, onClick: () -> Unit) {
     val bg = if (isCurrent) Color(0x2AFFFFFF) else Color(0x14FFFFFF)
+    val onlineArt by produceState<Bitmap?>(initialValue = null, track.artUrl) {
+        value = if (track.isOnline && track.artUrl.isNotEmpty()) ArtworkLoader.load(track.artUrl) else null
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -359,15 +801,7 @@ private fun TrackRow(track: Track, isCurrent: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0x26FFFFFF)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White)
-        }
+        ArtworkBox(bitmap = onlineArt, size = 46.dp, corner = 10.dp)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -379,7 +813,7 @@ private fun TrackRow(track: Track, isCurrent: Boolean, onClick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "${track.artist} • ${FormatBadge.codecLabel(track.mimeType, track.filePath)}",
+                text = "${track.artist} • ${if (track.isOnline) "YouTube Music" else FormatBadge.codecLabel(track.mimeType, track.filePath)}",
                 color = Color(0xBBFFFFFF),
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -388,7 +822,7 @@ private fun TrackRow(track: Track, isCurrent: Boolean, onClick: () -> Unit) {
         }
         Spacer(Modifier.width(8.dp))
         Text(
-            text = FormatBadge.formatDuration(track.durationMs),
+            text = if (track.durationMs > 0L) FormatBadge.formatDuration(track.durationMs) else "",
             color = Color(0xAAFFFFFF),
             fontSize = 12.sp,
         )
@@ -422,46 +856,33 @@ private fun MiniPlayerBar(
             ArtworkBox(bitmap = state.artwork, size = 44.dp, corner = 10.dp)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
+                Text(track.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    text = track.title,
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = track.artist,
+                    if (state.isResolvingStream) "Loading stream…" else track.artist,
                     color = Color(0xBBFFFFFF),
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(onClick = onPlayPause) {
-                Icon(
-                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (state.isPlaying) "Pause" else "Play",
-                    tint = Color.White,
-                    modifier = Modifier.size(28.dp),
-                )
+            if (state.isResolvingStream) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(22.dp).padding(end = 6.dp))
+            } else {
+                IconButton(onClick = onPlayPause) {
+                    Icon(
+                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (state.isPlaying) "Pause" else "Play",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
             }
             IconButton(onClick = onNext) {
                 Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White)
             }
         }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(3.dp)
-                .background(Color(0x28FFFFFF)),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(progress)
-                    .height(3.dp)
-                    .background(Color.White),
-            )
+        Box(modifier = Modifier.fillMaxWidth().height(3.dp).background(Color(0x28FFFFFF))) {
+            Box(modifier = Modifier.fillMaxWidth(progress).height(3.dp).background(Color.White))
         }
     }
 }
@@ -476,12 +897,7 @@ private fun ArtworkBox(bitmap: Bitmap?, size: Dp, corner: Dp, modifier: Modifier
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = "Album artwork",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
+            Image(bitmap.asImageBitmap(), contentDescription = "Album artwork", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         } else {
             Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color(0xCCFFFFFF))
         }
@@ -544,14 +960,7 @@ private fun NowPlayingScreen(
         }
 
         if (showLyrics) {
-            LyricsPanel(
-                state = state,
-                onSeek = onSeek,
-                onRefetch = onRefetchLyrics,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            )
+            LyricsPanel(state = state, onSeek = onSeek, onRefetch = onRefetchLyrics, modifier = Modifier.weight(1f).fillMaxWidth())
         } else {
             Spacer(Modifier.weight(0.5f))
             Box(
@@ -565,36 +974,18 @@ private fun NowPlayingScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 if (state.artwork != null) {
-                    Image(
-                        bitmap = state.artwork.asImageBitmap(),
-                        contentDescription = "Album artwork",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    Image(state.artwork.asImageBitmap(), contentDescription = "Album artwork", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 } else {
-                    Icon(
-                        Icons.Rounded.MusicNote,
-                        contentDescription = null,
-                        tint = Color(0xCCFFFFFF),
-                        modifier = Modifier.size(72.dp),
-                    )
+                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color(0xCCFFFFFF), modifier = Modifier.size(72.dp))
                 }
             }
             Spacer(Modifier.weight(0.6f))
         }
 
-        // Title & Artist
         Column(modifier = Modifier.fillMaxWidth()) {
+            Text(track.title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                text = track.title,
-                color = Color.White,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${track.artist} • ${track.album}",
+                listOf(track.artist, track.album).filter { it.isNotEmpty() }.joinToString(" • "),
                 color = Color(0xCCFFFFFF),
                 fontSize = 15.sp,
                 maxLines = 1,
@@ -604,7 +995,6 @@ private fun NowPlayingScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // Seek bar
         val duration = state.durationMs.coerceAtLeast(1L)
         Slider(
             value = (state.positionMs.toFloat() / duration).coerceIn(0f, 1f),
@@ -617,7 +1007,6 @@ private fun NowPlayingScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        // Timestamps + live quality badge centered between them
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -631,7 +1020,7 @@ private fun NowPlayingScreen(
                     .padding(horizontal = 10.dp, vertical = 3.dp),
             ) {
                 Text(
-                    text = FormatBadge.formatAudioBadge(track),
+                    text = if (state.isResolvingStream) "Resolving…" else FormatBadge.formatAudioBadge(track),
                     color = Color.White,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -642,18 +1031,13 @@ private fun NowPlayingScreen(
 
         Spacer(Modifier.height(18.dp))
 
-        // Transport controls
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onToggleShuffle) {
-                Icon(
-                    Icons.Rounded.Shuffle,
-                    contentDescription = "Shuffle",
-                    tint = if (state.shuffleEnabled) Color.White else Color(0x77FFFFFF),
-                )
+                Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle", tint = if (state.shuffleEnabled) Color.White else Color(0x77FFFFFF))
             }
             IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
                 Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(36.dp))
@@ -666,12 +1050,16 @@ private fun NowPlayingScreen(
                     .clickable(onClick = onPlayPause),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (state.isPlaying) "Pause" else "Play",
-                    tint = Color(0xFF0C0D12),
-                    modifier = Modifier.size(40.dp),
-                )
+                if (state.isResolvingStream) {
+                    CircularProgressIndicator(color = Color(0xFF0C0D12), strokeWidth = 3.dp, modifier = Modifier.size(30.dp))
+                } else {
+                    Icon(
+                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (state.isPlaying) "Pause" else "Play",
+                        tint = Color(0xFF0C0D12),
+                        modifier = Modifier.size(40.dp),
+                    )
+                }
             }
             IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
                 Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(36.dp))
@@ -709,11 +1097,7 @@ private fun LyricsPanel(
         when {
             state.lyricsLoading -> CircularProgressIndicator(color = Color.White)
             lyrics == null || lyrics.lines.isEmpty() -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = state.lyricsMessage.ifEmpty { "No lyrics loaded." },
-                    color = Color(0xCCFFFFFF),
-                    fontSize = 15.sp,
-                )
+                Text(state.lyricsMessage.ifEmpty { "No lyrics loaded." }, color = Color(0xCCFFFFFF), fontSize = 15.sp)
                 Spacer(Modifier.height(12.dp))
                 PillChip("Retry LRCLIB", selected = true, onClick = onRefetch)
             }

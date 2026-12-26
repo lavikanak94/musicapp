@@ -16,6 +16,9 @@ data class Track(
     val bitsPerSample: Int = 0,
     val albumId: Long = 0L,
     val filePath: String = "",
+    val ytVideoId: String = "",
+    val artUrl: String = "",
+    val isOnline: Boolean = false,
 )
 
 object FormatBadge {
@@ -26,7 +29,7 @@ object FormatBadge {
             m.contains("flac") || ext == "flac" -> "FLAC"
             m.contains("alac") || ext == "alac" -> "ALAC"
             m.contains("wav") || m.contains("x-wav") || ext == "wav" -> "WAV"
-            m.contains("opus") || ext == "opus" -> "OPUS"
+            m.contains("opus") || m.contains("webm") || ext == "opus" || ext == "webm" -> "OPUS"
             m.contains("ogg") || m.contains("vorbis") || ext == "ogg" -> "OGG"
             m.contains("mp4") || m.contains("aac") || m.contains("m4a") || ext == "m4a" || ext == "aac" -> "AAC"
             m.contains("mpeg") || m.contains("mp3") || ext == "mp3" -> "MP3"
@@ -41,7 +44,7 @@ object FormatBadge {
 
     fun formatAudioBadge(track: Track): String {
         val codec = codecLabel(track.mimeType, track.filePath)
-        val lossless = isLossless(track.mimeType, track.filePath)
+        val lossless = !track.isOnline && isLossless(track.mimeType, track.filePath)
         return if (lossless && (track.bitsPerSample > 0 || track.sampleRateHz > 0)) {
             val parts = mutableListOf(codec)
             val detail = mutableListOf<String>()
@@ -60,6 +63,8 @@ object FormatBadge {
         } else if (track.bitrateBps > 0) {
             val kbps = (track.bitrateBps / 1000).coerceAtLeast(1)
             "$codec • $kbps kbps"
+        } else if (track.isOnline) {
+            "Online • $codec"
         } else {
             codec
         }

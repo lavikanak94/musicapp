@@ -3,11 +3,14 @@ package com.mochy.android
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LrcParser
+import com.mochy.android.online.YouTubeAuthManager
+import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.PreviousAction
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,6 +75,9 @@ class MochyUnitTest {
 
         val mp3 = flac.copy(mimeType = "audio/mpeg", bitrateBps = 320_000, bitsPerSample = 0, sampleRateHz = 44_100, filePath = "song.mp3")
         assertEquals("MP3 • 320 kbps", FormatBadge.formatAudioBadge(mp3))
+
+        val online = flac.copy(mimeType = "audio/webm", bitrateBps = 143_000, bitsPerSample = 0, filePath = "", isOnline = true)
+        assertEquals("OPUS • 143 kbps", FormatBadge.formatAudioBadge(online))
     }
 
     @Test
@@ -82,5 +88,52 @@ class MochyUnitTest {
         assertEquals(RepeatModeState.ALL, RepeatModeState.OFF.next())
         assertEquals(RepeatModeState.ONE, RepeatModeState.ALL.next())
         assertEquals(RepeatModeState.OFF, RepeatModeState.ONE.next())
+    }
+
+    @Test
+    fun computesSapisidHashFormat() {
+        val h = YouTubeAuthManager.sapisidHash("testsid", 1700000000L, "https://music.youtube.com")
+        assertTrue(h.startsWith("SAPISIDHASH 1700000000_"))
+        assertEquals("SAPISIDHASH 1700000000_".length + 40, h.length)
+    }
+
+    @Test
+    fun parsesAccountMenuAndLibraryPlaylists() {
+        val accJson = """
+            {"actions":[{"activeAccountHeaderRenderer":{"accountName":{"runs":[{"text":"Test User"}]},"channelHandle":{"runs":[{"text":"@test"}]}}}]}
+        """.trimIndent()
+        val acc = YouTubeMusicClient.parseAccountMenu(accJson)
+        assertTrue(acc.signedIn)
+        assertEquals("Test User", acc.name)
+
+        val libJson = """
+            {"contents":{"gridRenderer":{"items":[
+              {"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"New playlist"}]},"navigationEndpoint":{"createPlaylistEndpoint":{}}}},
+              {"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Liked Music"}]},"subtitle":{"runs":[{"text":"Auto"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VLLM"}}}},
+              {"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Album"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_123"}}}},
+              {"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Road Trip"}]},"subtitle":{"runs":[{"text":"Playlist"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VLPLroad123"}}}}
+            ]}}}
+        """.trimIndent()
+        val pls = YouTubeMusicClient.parseLibraryPlaylists(libJson)
+        assertEquals(2, pls.size)
+        assertEquals("LM", pls[0].playlistId)
+        assertEquals("PLroad123", pls[1].playlistId)
+    }
+
+    @Test
+    fun picksHighestBitrateDirectAudioStream() {
+        val json = """
+            {"playabilityStatus":{"status":"OK"},"videoDetails":{"lengthSeconds":"203"},"streamingData":{"adaptiveFormats":[
+              {"mimeType":"video/mp4; codecs=\"avc1\"","bitrate":900000,"url":"https://example.com/v"},
+              {"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":129000,"url":"https://example.com/a1"},
+              {"mimeType":"audio/webm; codecs=\"opus\"","bitrate":143000,"url":"https://example.com/a2"}
+            ]}}
+        """.trimIndent()
+        val stream = YouTubeMusicClient.parseDirectAudioStream(json, "TestUA")
+        assertNotNull(stream)
+        assertEquals("https://example.com/a2", stream!!.url)
+        assertEquals("audio/webm", stream.mimeType)
+        assertEquals(143_000, stream.bitrateBps)
+        assertEquals(203_000L, stream.durationMs)
     }
 }

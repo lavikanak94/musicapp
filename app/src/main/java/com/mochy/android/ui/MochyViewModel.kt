@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -20,6 +21,11 @@ import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LrclibClient
 import com.mochy.android.lyrics.ParsedLyrics
+import com.mochy.android.online.ArtworkLoader
+import com.mochy.android.online.OnlinePlaylist
+import com.mochy.android.online.OnlineShelf
+import com.mochy.android.online.YouTubeAuthManager
+import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.MochyPlaybackService
 import com.mochy.android.playback.PreviousAction
 import com.mochy.android.playback.QueueLogic
@@ -60,10 +66,25 @@ data class MochyUiState(
     val lyricsMessage: String = "",
     val searchQuery: String = "",
     val statusError: String = "",
+    // Signed-in YouTube Music state
+    val ytSignedIn: Boolean = false,
+    val ytAccountName: String = "",
+    val ytAuthBusy: Boolean = false,
+    val ytPlaylists: List<OnlinePlaylist> = emptyList(),
+    val ytHomeShelves: List<OnlineShelf> = emptyList(),
+    val ytHomeLoading: Boolean = false,
+    val ytSearchResults: List<Track> = emptyList(),
+    val ytSearchLoading: Boolean = false,
+    val openPlaylist: OnlinePlaylist? = null,
+    val openPlaylistTracks: List<Track> = emptyList(),
+    val openPlaylistLoading: Boolean = false,
+    val isResolvingStream: Boolean = false,
 )
 
 class MochyViewModel(application: Application) : AndroidViewModel(application) {
-    private val _state = MutableStateFlow(MochyUiState())
+    private val auth = YouTubeAuthManager(application)
+
+    private val _state = MutableStateFlow(MochyUiState(ytSignedIn = auth.isSignedIn()))
     val state: StateFlow<MochyUiState> = _state.asStateFlow()
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -71,6 +92,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var progressJob: Job? = null
     private var enrichJob: Job? = null
     private var lyricsJob: Job? = null
+    private var streamJob: Job? = null
     private var pendingAutoPlayTrack: Track? = null
     private val trackById = mutableMapOf<String, Track>()
 
@@ -94,6 +116,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             Log.i(TAG, "playbackState=$label pos=${controller?.currentPosition ?: 0} dur=${controller?.duration ?: 0}")
         }
 
+        override fun onPlayerError(error: PlaybackException) {
+            Log.e(TAG, "Playback error: ${error.errorCodeName} ${error.message}")
+            _state.update { it.copy(statusError = "Playback error: ${error.errorCodeName}") }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val id = mediaItem?.mediaId ?: return
             val track = trackById[id] ?: return
@@ -104,6 +131,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     init {
         connectController()
         startProgressTicker()
+        refreshYouTube(verifyAccount = auth.isSignedIn())
     }
 
     private fun connectController() {
@@ -154,6 +182,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---- Local Library ----
+
     fun scanLibrary() {
         if (_state.value.isScanning) return
         _state.update { it.copy(isScanning = true, statusError = "") }
@@ -185,11 +215,108 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---- YouTube Music Auth & Discovery ----
+
+    fun onWebViewCookiesCaptured(rawCookies: String): Boolean {
+        if (!auth.saveCookieString(rawCookies)) return false
+        Log.i(TAG, "YouTube session saved from WebView (cookies redacted)")
+        refreshYouTube(verifyAccount = true)
+        return true
+    }
+
+    fun signOutYouTube() {
+        auth.signOut()
+        _state.update {
+            it.copy(
+                ytSignedIn = false,
+                ytAccountName = "",
+                ytPlaylists = emptyList(),
+                openPlaylist = null,
+                openPlaylistTracks = emptyList(),
+            )
+        }
+        Log.i(TAG, "Signed out of YouTube Music")
+        refreshYouTube(verifyAccount = false)
+    }
+
+    fun refreshYouTube(verifyAccount: Boolean = auth.isSignedIn()) {
+        viewModelScope.launch {
+            _state.update { it.copy(ytHomeLoading = true, ytAuthBusy = verifyAccount) }
+            val headers = auth.authHeaders()
+            if (verifyAccount && headers.isNotEmpty()) {
+                val info = YouTubeMusicClient.fetchAccountMenu(headers)
+                _state.update {
+                    it.copy(
+                        ytSignedIn = info.signedIn,
+                        ytAccountName = info.name,
+                        ytAuthBusy = false,
+                    )
+                }
+                Log.i(TAG, "YT account menu signedIn=${info.signedIn} hasName=${info.name.isNotEmpty()}")
+                if (info.signedIn) {
+                    val pls = YouTubeMusicClient.fetchLibraryPlaylists(headers)
+                    Log.i(TAG, "YT library playlists count=${pls.size}")
+                    _state.update { it.copy(ytPlaylists = pls) }
+                } else {
+                    _state.update { it.copy(ytPlaylists = emptyList()) }
+                }
+            } else {
+                _state.update { it.copy(ytAuthBusy = false) }
+            }
+
+            val shelves = YouTubeMusicClient.fetchHomeShelves(auth.authHeaders())
+            Log.i(TAG, "YT home shelves count=${shelves.size}")
+            _state.update { it.copy(ytHomeShelves = shelves, ytHomeLoading = false) }
+        }
+    }
+
+    fun searchYouTube(query: String) {
+        val q = query.trim()
+        _state.update { it.copy(searchQuery = query) }
+        if (q.length < 2) {
+            _state.update { it.copy(ytSearchResults = emptyList(), ytSearchLoading = false) }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(ytSearchLoading = true) }
+            val results = YouTubeMusicClient.searchSongs(q, auth.authHeaders())
+            Log.i(TAG, "YT search len=${q.length} results=${results.size}")
+            if (_state.value.searchQuery.trim() == q) {
+                _state.update { it.copy(ytSearchResults = results, ytSearchLoading = false) }
+            }
+        }
+    }
+
+    fun openOnlinePlaylist(playlist: OnlinePlaylist) {
+        _state.update { it.copy(openPlaylist = playlist, openPlaylistTracks = emptyList(), openPlaylistLoading = true) }
+        viewModelScope.launch {
+            val tracks = YouTubeMusicClient.fetchPlaylistTracks(playlist.playlistId, auth.authHeaders())
+            Log.i(TAG, "YT playlist opened id=${playlist.playlistId.take(6)} tracks=${tracks.size}")
+            _state.update { cur ->
+                if (cur.openPlaylist?.playlistId == playlist.playlistId) {
+                    cur.copy(openPlaylistTracks = tracks, openPlaylistLoading = false)
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
+    fun closeOnlinePlaylist() {
+        _state.update { it.copy(openPlaylist = null, openPlaylistTracks = emptyList(), openPlaylistLoading = false) }
+    }
+
+    // ---- Playback ----
+
     fun playTracks(tracks: List<Track>, startIndex: Int) {
         if (tracks.isEmpty()) return
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
-        tracks.forEach { trackById[it.id.toString()] = it }
         val target = tracks[safeIndex]
+        if (target.isOnline && target.ytVideoId.isNotEmpty() && target.uriString.isEmpty()) {
+            playOnlineTrack(target, tracks)
+            return
+        }
+        tracks.forEach { trackById[it.id.toString()] = it }
 
         val c = controller
         if (c == null) {
@@ -212,12 +339,74 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 .build()
         }
 
-        _state.update { it.copy(queue = tracks, isEnded = false, statusError = "") }
+        _state.update { it.copy(queue = tracks, isEnded = false, isResolvingStream = false, statusError = "") }
         c.setMediaItems(items, safeIndex, 0L)
         c.prepare()
         c.play()
         activateTrackMetadata(target)
-        Log.i(TAG, "playTracks title=\"${target.title}\" durMs=${target.durationMs} count=${tracks.size}")
+        Log.i(TAG, "playLocal title=\"${target.title}\" durMs=${target.durationMs}")
+    }
+
+    fun playOnlineTrack(track: Track, contextList: List<Track> = listOf(track)) {
+        streamJob?.cancel()
+        _state.update {
+            it.copy(
+                currentTrack = track,
+                queue = contextList,
+                isResolvingStream = true,
+                isEnded = false,
+                statusError = "",
+            )
+        }
+        activateTrackMetadata(track)
+        streamJob = viewModelScope.launch {
+            val stream = YouTubeMusicClient.resolveAudioStream(track.ytVideoId)
+            if (stream == null) {
+                Log.w(TAG, "Failed to resolve audio stream vid=${track.ytVideoId}")
+                _state.update {
+                    it.copy(
+                        isResolvingStream = false,
+                        statusError = "Couldn't resolve audio stream for \"${track.title}\".",
+                    )
+                }
+                return@launch
+            }
+            val resolved = track.copy(
+                uriString = stream.url,
+                mimeType = stream.mimeType,
+                bitrateBps = stream.bitrateBps,
+                durationMs = if (track.durationMs > 0L) track.durationMs else stream.durationMs,
+                isOnline = true,
+            )
+            trackById[resolved.id.toString()] = resolved
+            val c = controller ?: run {
+                _state.update { it.copy(isResolvingStream = false, statusError = "Playback service unavailable.") }
+                return@launch
+            }
+            val item = MediaItem.Builder()
+                .setMediaId(resolved.id.toString())
+                .setUri(Uri.parse(stream.url))
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(resolved.title)
+                        .setArtist(resolved.artist)
+                        .setAlbumTitle(resolved.album)
+                        .build(),
+                )
+                .build()
+            _state.update {
+                it.copy(
+                    currentTrack = resolved,
+                    durationMs = resolved.durationMs,
+                    isResolvingStream = false,
+                    statusError = "",
+                )
+            }
+            c.setMediaItem(item)
+            c.prepare()
+            c.play()
+            Log.i(TAG, "playOnline vid=${resolved.ytVideoId} title=\"${resolved.title}\" mime=${resolved.mimeType} kbps=${resolved.bitrateBps / 1000} durMs=${resolved.durationMs}")
+        }
     }
 
     fun playPause() {
@@ -291,9 +480,13 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
         enrichJob?.cancel()
         enrichJob = viewModelScope.launch {
-            val enriched = MediaScanner.enrichTrackFormat(getApplication(), track)
+            val enriched = if (track.isOnline) track else MediaScanner.enrichTrackFormat(getApplication(), track)
             trackById[enriched.id.toString()] = enriched
-            val art = MediaScanner.loadArtwork(getApplication(), enriched)
+            val art = if (track.isOnline) {
+                ArtworkLoader.load(track.artUrl)
+            } else {
+                MediaScanner.loadArtwork(getApplication(), enriched)
+            }
             val stops = extractPalette(art)
             _state.update { cur ->
                 if (cur.currentTrack?.id == enriched.id) {
@@ -340,19 +533,18 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private fun darken(color: Color, factor: Float): Color {
-        return Color(
-            red = (color.red * factor).coerceIn(0f, 1f),
-            green = (color.green * factor).coerceIn(0f, 1f),
-            blue = (color.blue * factor).coerceIn(0f, 1f),
-            alpha = 1f,
-        )
-    }
+    private fun darken(color: Color, factor: Float): Color = Color(
+        red = (color.red * factor).coerceIn(0f, 1f),
+        green = (color.green * factor).coerceIn(0f, 1f),
+        blue = (color.blue * factor).coerceIn(0f, 1f),
+        alpha = 1f,
+    )
 
     override fun onCleared() {
         progressJob?.cancel()
         enrichJob?.cancel()
         lyricsJob?.cancel()
+        streamJob?.cancel()
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         super.onCleared()
