@@ -34,7 +34,7 @@ Android companion port of the native desktop player (`mochy-omarchy`), built in 
 
 ## Download & Install
 
-- **Prebuilt APK:** Download the latest `.apk` from [GitHub Releases](https://github.com/lavikanak94/musicapp/releases/latest) (`mochy-android-v0.1.0-debug.apk`) and install it on Android 8.0+ (API 26+).
+- **Prebuilt APK:** Download the latest `.apk` from [GitHub Releases](https://github.com/lavikanak94/musicapp/releases/latest) (`mochy-android-v0.2.0-debug.apk`) and install it on Android 8.0+ (API 26+).
 - **Local build output path:** `app/build/outputs/apk/debug/app-debug.apk`
 
 ---
