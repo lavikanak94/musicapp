@@ -108,17 +108,17 @@ half4 main(float2 fragCoord) {
     float wsum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
     float3 lab = (l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3 + l4 * w4 + l5 * w5 + l6 * w6 + l7 * w7) / max(wsum, 0.0001);
 
-    float coreR = 0.24 + 0.06 * uBeat;
+    float coreR = 0.22 + 0.06 * uBeat;
     float glow = exp(-dmin / (coreR * coreR));
-    lab.x *= 0.74 + 0.38 * glow;
-    float valley = smoothstep(0.22, 0.62, sqrt(dmin));
-    lab = mix(lab, float3(max(0.11, uDeepLab.x * 0.80), uDeepLab.y, uDeepLab.z), valley * 0.42);
+    lab.x *= 0.70 + 0.38 * glow;
+    float valley = smoothstep(0.18, 0.55, sqrt(dmin));
+    lab = mix(lab, float3(max(0.06, uDeepLab.x * 0.65), uDeepLab.y, uDeepLab.z), valley * 0.55);
     lab.x *= 0.92 + 0.14 * uLevel + 0.10 * uBeat;
     lab.yz *= 0.96 + 0.22 * uLevel + 0.08 * uBrightness;
-    lab.x = min(lab.x, 0.82);
+    lab.x = min(lab.x, 0.80);
 
     float3 rgb = oklabToSrgb(lab);
-    float vig = 1.0 - 0.26 * smoothstep(0.36, 1.0, length((uv - 0.5) * float2(1.06, 0.98)));
+    float vig = 1.0 - 0.30 * smoothstep(0.34, 0.98, length((uv - 0.5) * float2(1.08, 1.00)));
     rgb *= vig;
     rgb = mix(rgb, uScrimRgb * 0.16, clamp(uScrim * 0.68, 0.0, 0.52));
 

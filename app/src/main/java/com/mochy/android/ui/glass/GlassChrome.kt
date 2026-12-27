@@ -7,8 +7,8 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -38,14 +38,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,15 +73,6 @@ fun LiquidGlassSurface(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(
-            Color.White.copy(alpha = (borderAlpha * 1.45f).coerceIn(0f, 0.92f)),
-            Color.White.copy(alpha = (borderAlpha * 0.22f).coerceIn(0f, 0.92f)),
-            Color.White.copy(alpha = (borderAlpha * 0.90f).coerceIn(0f, 0.92f)),
-        ),
-        start = Offset.Zero,
-        end = Offset(900f, 600f),
-    )
 
     Box(
         modifier = modifier
@@ -98,20 +92,22 @@ fun LiquidGlassSurface(
                     start = Offset.Zero,
                     end = Offset(size.width * 0.72f, size.height * 0.85f),
                 )
-                val innerBevel = Brush.verticalGradient(
+                val rimStrokeBrush = Brush.linearGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = borderAlpha * 0.35f),
-                        Color.Transparent,
+                        Color.White.copy(alpha = (borderAlpha * 1.45f).coerceIn(0f, 0.92f)),
+                        Color.White.copy(alpha = (borderAlpha * 0.22f).coerceIn(0f, 0.92f)),
+                        Color.White.copy(alpha = (borderAlpha * 0.90f).coerceIn(0f, 0.92f)),
                     ),
-                    endY = minOf(size.height * 0.45f, 44f),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
                 )
+                val rimWidth = 1.dp.toPx()
                 onDrawBehind {
                     drawRoundRect(brush = glassBg, cornerRadius = cr)
                     drawRoundRect(brush = sheen, cornerRadius = cr)
-                    drawRoundRect(brush = innerBevel, cornerRadius = cr, style = Stroke(width = 1.5.dp.toPx()))
+                    drawRoundRect(brush = rimStrokeBrush, cornerRadius = cr, style = Stroke(width = rimWidth))
                 }
-            }
-            .border(width = 1.dp, brush = rimBrush, shape = shape),
+            },
         content = content,
     )
 }
@@ -140,15 +136,15 @@ fun GlassPillBar(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 6.dp, vertical = 5.dp),
+                .padding(horizontal = 4.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             items.forEachIndexed { idx, item ->
                 val selected = idx == selectedIndex
                 val bgColor by animateColorAsState(
                     if (selected) Color.White.copy(alpha = 0.22f) else Color.Transparent,
-                    tween(200),
+                    tween(220),
                     label = "tabBg",
                 )
                 val fgColor by animateColorAsState(
@@ -156,10 +152,16 @@ fun GlassPillBar(
                     tween(200),
                     label = "tabFg",
                 )
+                val tabScale by animateFloatAsState(
+                    targetValue = if (selected) 1.03f else 1.0f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
+                    label = "tabScale",
+                )
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .scale(tabScale)
                         .clip(RoundedCornerShape(26.dp))
                         .background(bgColor)
                         .clickable(
@@ -173,15 +175,17 @@ fun GlassPillBar(
                         painter = painterResource(item.iconRes),
                         contentDescription = item.label,
                         tint = fgColor,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(19.dp),
                     )
                     Text(
                         text = item.label,
                         color = fgColor,
                         fontFamily = InterFontFamily,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 10.sp,
+                        fontSize = 9.5.sp,
                         maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip,
                     )
                 }
             }
@@ -243,20 +247,20 @@ fun AppleScrubber(
             },
         contentAlignment = Alignment.Center,
     ) {
-        Box(
+        Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(trackHeight)
-                .clip(RoundedCornerShape(50))
-                .background(Color.White.copy(alpha = 0.24f)),
+                .clip(RoundedCornerShape(50)),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(shownFraction.coerceIn(0f, 1f))
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(50))
-                    .background(Color.White.copy(alpha = fillAlpha)),
-            )
+            drawRect(color = Color.White.copy(alpha = 0.24f))
+            val fillW = (size.width * shownFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+            if (fillW > 0.5f) {
+                drawRect(
+                    color = Color.White.copy(alpha = fillAlpha),
+                    size = Size(fillW, size.height),
+                )
+            }
         }
     }
 }

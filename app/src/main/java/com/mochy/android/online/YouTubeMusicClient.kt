@@ -307,7 +307,7 @@ object YouTubeMusicClient {
     }
 
     /**
-     * Anonymous direct player fallback — only returns streams that PASS the past-1MB Range probe
+     * Anonymous direct player fallback — only returns streams that PASS strict un-ranged GET + open-Range verification
      * with their exact matching client User-Agent (never hands ExoPlayer a known-403 URL!).
      */
     suspend fun resolveVerifiedAudioStreams(videoId: String): List<ResolvedStream> = withContext(Dispatchers.IO) {
@@ -333,8 +333,8 @@ object YouTubeMusicClient {
             ?.let { parseDirectAudioStreams(it, ANDROID_PLAYER_UA) }
             ?.forEach { candidate ->
                 val headers = StreamHttpHeaders(userAgent = ANDROID_PLAYER_UA)
-                val code = NewPipeStreamResolver.probeRangeCode(candidate.url, headers)
-                if (code == 206 || code == 200 || code == 416) {
+                val code = NewPipeStreamResolver.probePlayableCode(candidate.url, headers)
+                if (code == 200 || code == 206) {
                     StreamHeadersRegistry.register(candidate.url, headers)
                     verified += candidate
                 }
@@ -360,8 +360,8 @@ object YouTubeMusicClient {
             ?.let { parseDirectAudioStreams(it, IOS_PLAYER_UA) }
             ?.forEach { candidate ->
                 val headers = StreamHttpHeaders(userAgent = IOS_PLAYER_UA)
-                val code = NewPipeStreamResolver.probeRangeCode(candidate.url, headers)
-                if (code == 206 || code == 200 || code == 416) {
+                val code = NewPipeStreamResolver.probePlayableCode(candidate.url, headers)
+                if (code == 200 || code == 206) {
                     StreamHeadersRegistry.register(candidate.url, headers)
                     verified += candidate
                 }
@@ -615,22 +615,36 @@ object YouTubeMusicClient {
         if (status != "OK") return emptyList()
         val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return emptyList()
         val durationMs = root.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L
-        val out = mutableListOf<ResolvedStream>()
+        val out = mutableListOf<Pair<Int, ResolvedStream>>()
         for (i in 0 until formats.length()) {
             val f = formats.optJSONObject(i) ?: continue
             val mime = f.optString("mimeType")
             if (!mime.startsWith("audio/")) continue
+            val xtags = f.optString("xtags").lowercase()
+            val track = f.optJSONObject("audioTrack")
+            val trackId = track?.optString("id").orEmpty().lowercase()
+            if (xtags.contains("drc") || trackId.contains("drc")) continue
+            if (track != null && track.has("audioIsDefault") && !track.optBoolean("audioIsDefault", true)) continue
             val url = f.optString("url")
             if (url.isEmpty()) continue
-            out += ResolvedStream(
+            val itag = f.optInt("itag", 0)
+            val bps = f.optInt("averageBitrate", f.optInt("bitrate", 0)).coerceAtLeast(0)
+            val pref = when {
+                itag == 774 -> 6000
+                itag == 251 -> 5000
+                itag == 140 -> 4500
+                mime.contains("opus") || mime.contains("webm") -> 1200
+                else -> 900
+            }
+            out += (bps / 100 + pref) to ResolvedStream(
                 url = url,
                 mimeType = mime.substringBefore(';'),
-                bitrateBps = f.optInt("bitrate", 0),
+                bitrateBps = bps,
                 userAgent = userAgent,
                 durationMs = durationMs,
             )
         }
-        return out.sortedByDescending { it.bitrateBps }
+        return out.sortedByDescending { it.first }.map { it.second }
     }
 
     fun parseDirectAudioStream(json: String, userAgent: String): ResolvedStream? =

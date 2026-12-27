@@ -7,12 +7,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 data class MochySettings(
-    val backdropScrim: Float = 0.18f, // Desktop default: 18%
+    val backdropScrim: Float = 0.14f, // Desktop default: 14%
     val glassQuality: String = "Balanced", // High | Balanced | Reduced
     val ambientMotion: String = "On", // On | Paused | Static
     val autoHideLyricsControls: Boolean = true,
     val preferLocalLosslessMatch: Boolean = true,
     val officialVersionsOnly: Boolean = false,
+    val allowLowBandwidthFallback: Boolean = false,
     val onlineDiscoveryEnabled: Boolean = true,
     val lyricsOnlineEnabled: Boolean = true,
     val upNextAutoplay: Boolean = true,
@@ -29,12 +30,13 @@ class SettingsStore(context: Context) {
     val settings: StateFlow<MochySettings> = _settings.asStateFlow()
 
     private fun load(): MochySettings = MochySettings(
-        backdropScrim = prefs.getFloat("backdropScrim", 0.18f).coerceIn(0f, 0.60f),
+        backdropScrim = prefs.getFloat("backdropScrim", 0.14f).coerceIn(0f, 0.60f),
         glassQuality = prefs.getString("glassQuality", "Balanced") ?: "Balanced",
         ambientMotion = prefs.getString("ambientMotion", "On") ?: "On",
         autoHideLyricsControls = prefs.getBoolean("autoHideLyricsControls", true),
         preferLocalLosslessMatch = prefs.getBoolean("preferLocalLosslessMatch", true),
         officialVersionsOnly = prefs.getBoolean("officialVersionsOnly", false),
+        allowLowBandwidthFallback = prefs.getBoolean("allowLowBandwidthFallback", false),
         onlineDiscoveryEnabled = prefs.getBoolean("onlineDiscoveryEnabled", true),
         lyricsOnlineEnabled = prefs.getBoolean("lyricsOnlineEnabled", true),
         upNextAutoplay = prefs.getBoolean("upNextAutoplay", true),
@@ -55,6 +57,7 @@ class SettingsStore(context: Context) {
             .putBoolean("autoHideLyricsControls", next.autoHideLyricsControls)
             .putBoolean("preferLocalLosslessMatch", next.preferLocalLosslessMatch)
             .putBoolean("officialVersionsOnly", next.officialVersionsOnly)
+            .putBoolean("allowLowBandwidthFallback", next.allowLowBandwidthFallback)
             .putBoolean("onlineDiscoveryEnabled", next.onlineDiscoveryEnabled)
             .putBoolean("lyricsOnlineEnabled", next.lyricsOnlineEnabled)
             .putBoolean("upNextAutoplay", next.upNextAutoplay)

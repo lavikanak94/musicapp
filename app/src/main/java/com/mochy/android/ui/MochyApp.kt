@@ -1,11 +1,17 @@
 package com.mochy.android.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
@@ -15,15 +21,21 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -82,6 +94,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -107,6 +120,7 @@ import com.mochy.android.playback.RepeatModeState
 import com.mochy.android.ui.components.AudioQualityBadge
 import com.mochy.android.ui.components.AudioQualityDialog
 import com.mochy.android.ui.components.CreatePlaylistDialog
+import com.mochy.android.ui.components.QueueContentPanel
 import com.mochy.android.ui.components.TrackContextSheet
 import com.mochy.android.ui.components.WordSweepLyricsPanel
 import com.mochy.android.ui.glass.AppleScrubber
@@ -123,6 +137,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 private val HeroEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+private val ControlsFadeOutEase = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)
+private val NowPlayingPagePadX = 24.dp
 
 private val MOOD_CHIPS = listOf(
     "Podcasts", "Relax", "Romance", "Feel good", "Party",
@@ -130,6 +146,12 @@ private val MOOD_CHIPS = listOf(
 )
 
 private fun lerpFloat(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @Composable
 fun MochyApp(
@@ -142,7 +164,7 @@ fun MochyApp(
 ) {
     var nowPlayingOpen by remember { mutableStateOf(false) }
     var npPage by remember { mutableStateOf("artwork") } // "artwork" | "lyrics" | "queue"
-    var activeTab by remember { mutableIntStateOf(0) } // 0=Home, 1=Search, 2=Library, 3=Settings (NO Queue tab!)
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Home, 1=Search, 2=Library, 3=Queue, 4=Settings
     var showWebLogin by remember { mutableStateOf(false) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
     var contextSheetTrack by remember { mutableStateOf<Track?>(null) }
@@ -152,15 +174,21 @@ fun MochyApp(
     // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover!)
     var miniArtRect by remember { mutableStateOf<Rect?>(null) }
     var npArtRect by remember { mutableStateOf<Rect?>(null) }
+    var rootSizePx by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     val heroProgress by animateFloatAsState(
         targetValue = if (nowPlayingOpen && state.currentTrack != null) 1f else 0f,
         animationSpec = tween(durationMillis = 360, easing = HeroEase),
         label = "heroProgress",
     )
-    val homeReveal = ((0.72f - heroProgress) / 0.72f).coerceIn(0f, 1f)
+    // Strictly disjoint ranges: Home fades out cleanly by 0.56; Now Playing stage fades in after 0.62 -> zero ghost overlap.
+    val homeReveal = ((0.56f - heroProgress) / 0.56f).coerceIn(0f, 1f)
+    val useHeroCoverFlight = npPage == "artwork" && state.artwork != null && miniArtRect != null &&
+        (npArtRect != null || (rootSizePx.width > 0 && rootSizePx.height > 0))
+    val heroFlyActive = useHeroCoverFlight && heroProgress in 0.005f..0.995f
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val hostActivity = LocalContext.current.findActivity()
     LaunchedEffect(nowPlayingOpen) {
         if (nowPlayingOpen) {
             focusManager.clearFocus(force = true)
@@ -168,12 +196,57 @@ fun MochyApp(
         }
     }
 
-    // 4 clean bottom tabs (NO Queue tab on Home — Queue + Infinite Automix live inside Now Playing!)
+    BackHandler(enabled = true) {
+        val action = resolveBackAction(
+            BackNavSnapshot(
+                showCreatePlaylist = showCreatePlaylist,
+                showWebLogin = showWebLogin,
+                qualityDialogOpen = qualityDialogOpen,
+                contextMenuOpen = contextSheetTrack != null,
+                nowPlayingOpen = nowPlayingOpen && state.currentTrack != null,
+                nowPlayingPage = npPage,
+                hasOpenOnlinePlaylist = state.openPlaylist != null,
+                hasOpenLocalPlaylist = state.openLocalPlaylist != null,
+                activeTab = activeTab,
+                searchQuery = state.searchQuery,
+            ),
+        )
+        Log.i(
+            "MochyBack",
+            "action=$action tab=$activeTab npOpen=$nowPlayingOpen npPage=$npPage",
+        )
+        when (action) {
+            BackAction.CLOSE_CREATE_PLAYLIST -> showCreatePlaylist = false
+            BackAction.CLOSE_WEB_LOGIN -> showWebLogin = false
+            BackAction.CLOSE_QUALITY_DIALOG -> qualityDialogOpen = false
+            BackAction.CLOSE_CONTEXT_MENU -> contextSheetTrack = null
+            BackAction.CLOSE_NP_SUBPAGE -> npPage = "artwork"
+            BackAction.CLOSE_NOW_PLAYING -> nowPlayingOpen = false
+            BackAction.CLOSE_ONLINE_PLAYLIST -> viewModel.closeOnlinePlaylist()
+            BackAction.CLOSE_LOCAL_PLAYLIST -> viewModel.closeLocalPlaylist()
+            BackAction.CLEAR_SEARCH_QUERY -> {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                viewModel.setSearchQuery("")
+            }
+            BackAction.SWITCH_TO_HOME -> {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                activeTab = 0
+            }
+            BackAction.MOVE_TO_BACKGROUND -> {
+                hostActivity?.moveTaskToBack(true)
+            }
+        }
+    }
+
+    // 5 clean bottom tabs matching desktop sidebar/dock parity (Home, Search, Library, Queue, Settings)
     val navItems = remember {
         listOf(
             NavTabItem("Home", R.drawable.ic_home),
             NavTabItem("Search", R.drawable.ic_search),
             NavTabItem("Library", R.drawable.ic_library),
+            NavTabItem("Queue", R.drawable.ic_queue),
             NavTabItem("Settings", R.drawable.ic_settings),
         )
     }
@@ -192,7 +265,11 @@ fun MochyApp(
         colorScheme = darkColorScheme(primary = Color.White, background = Color(0xFF0A0B10)),
         typography = MochyTypography,
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { rootSizePx = it },
+        ) {
             // Single shared draw-phase GPU OKLab Voronoi mosaic backdrop (zero sibling recompositions!)
             MeshBackdrop(
                 palette = state.palette,
@@ -233,6 +310,7 @@ fun MochyApp(
                                     0 -> "Home"
                                     1 -> "Search"
                                     2 -> "Library"
+                                    3 -> "Queue"
                                     else -> "Settings"
                                 },
                                 color = Color.White,
@@ -250,143 +328,174 @@ fun MochyApp(
                                     Icon(painterResource(R.drawable.ic_plus), contentDescription = "New Playlist", tint = Color.White, modifier = Modifier.size(22.dp))
                                 }
                             }
+                            if (activeTab == 3) {
+                                val upNextCount = (state.queue.size - (state.queueIndex + 1).coerceAtLeast(0)).coerceAtLeast(0)
+                                if (upNextCount > 0) {
+                                    Text(
+                                        text = "$upNextCount up next",
+                                        color = Color.White.copy(alpha = 0.68f),
+                                        fontFamily = InterFontFamily,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
                         }
                     }
 
                     val hasMini = state.currentTrack != null
                     val bottomContentPad = if (hasMini) 196.dp else 112.dp
-                    val fadeStart = if (hasMini) 0.72f else 0.82f
-                    val fadeEnd = if (hasMini) 0.82f else 0.91f
-                    // Fade scroll content cleanly ABOVE the translucent Liquid Glass dock (prevents any text clash).
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                            .drawWithContent {
-                                drawContent()
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        0.0f to Color.White,
-                                        fadeStart to Color.White,
-                                        fadeEnd to Color.Transparent,
-                                        1.0f to Color.Transparent,
-                                    ),
-                                    blendMode = BlendMode.DstIn,
-                                )
+                    val screenKey = when {
+                        state.openPlaylist != null -> "pl_online_${state.openPlaylist.playlistId}"
+                        state.openLocalPlaylist != null -> "pl_local_${state.openLocalPlaylist.id}"
+                        else -> "tab_$activeTab"
+                    }
+                    // Direct hardware layer scroll viewport with smooth tab/detail AnimatedContent transition.
+                    Box(modifier = Modifier.weight(1f)) {
+                        AnimatedContent(
+                            targetState = screenKey,
+                            transitionSpec = {
+                                (fadeIn(tween(220, easing = HeroEase)) +
+                                    scaleIn(initialScale = 0.985f, animationSpec = tween(220, easing = HeroEase)))
+                                    .togetherWith(fadeOut(tween(150)))
                             },
-                    ) {
-                        when {
-                            state.openPlaylist != null -> {
-                                PlaylistDetailView(
-                                    title = state.openPlaylist.title,
-                                    subtitle = "${state.openPlaylistTracks.size} tracks",
-                                    tracks = state.openPlaylistTracks,
-                                    loading = state.openPlaylistLoading,
-                                    currentTrackId = state.currentTrack?.id,
-                                    bottomPad = bottomContentPad,
-                                    onBack = viewModel::closeOnlinePlaylist,
-                                    onPlay = { idx ->
-                                        viewModel.playTracks(state.openPlaylistTracks, idx)
-                                        nowPlayingOpen = true
-                                    },
-                                    onMore = { contextSheetTrack = it },
-                                )
-                            }
-                            state.openLocalPlaylist != null -> {
-                                PlaylistDetailView(
-                                    title = state.openLocalPlaylist.name,
-                                    subtitle = "${state.openLocalPlaylistTracks.size} tracks",
-                                    tracks = state.openLocalPlaylistTracks,
-                                    loading = false,
-                                    currentTrackId = state.currentTrack?.id,
-                                    bottomPad = bottomContentPad,
-                                    onBack = viewModel::closeLocalPlaylist,
-                                    onPlay = { idx ->
-                                        viewModel.playTracks(state.openLocalPlaylistTracks, idx)
-                                        nowPlayingOpen = true
-                                    },
-                                    onMore = { contextSheetTrack = it },
-                                )
-                            }
-                            activeTab == 0 -> {
-                                HomeScreen(
-                                    state = state,
-                                    bottomPad = bottomContentPad,
-                                    onRefresh = {
-                                        if (hasAudioPermission) viewModel.scanLibrary()
-                                        viewModel.refreshYouTube()
-                                    },
-                                    onSignIn = { showWebLogin = true },
-                                    onMoodToggle = viewModel::setMoodFilter,
-                                    onOpenPlaylist = viewModel::openOnlinePlaylist,
-                                    onPlayTrack = { list, idx ->
-                                        viewModel.playTracks(list, idx)
-                                        nowPlayingOpen = true
-                                    },
-                                    onMore = { contextSheetTrack = it },
-                                )
-                            }
-                            activeTab == 1 -> {
-                                SearchScreen(
-                                    state = state,
-                                    filteredLocal = filteredLocal,
-                                    bottomPad = bottomContentPad,
-                                    onQueryChange = {
-                                        viewModel.setSearchQuery(it)
-                                        viewModel.searchYouTube(it)
-                                    },
-                                    onClearRecents = viewModel::clearRecentSearches,
-                                    onRemoveRecent = viewModel::removeRecentSearch,
-                                    onTapRecent = { q ->
-                                        viewModel.setSearchQuery(q)
-                                        viewModel.searchYouTube(q)
-                                    },
-                                    onPlayTrack = { list, idx ->
-                                        viewModel.playTracks(list, idx)
-                                        nowPlayingOpen = true
-                                    },
-                                    onMore = { contextSheetTrack = it },
-                                )
-                            }
-                            activeTab == 2 -> {
-                                LibraryScreen(
-                                    state = state,
-                                    hasAudioPermission = hasAudioPermission,
-                                    selectedFilter = libraryFilter,
-                                    bottomPad = bottomContentPad,
-                                    onSelectFilter = { libraryFilter = it },
-                                    onRequestPermission = onRequestPermission,
-                                    onPickFile = onPickFile,
-                                    onCreatePlaylist = { showCreatePlaylist = true },
-                                    onOpenLocalPlaylist = viewModel::openLocalPlaylist,
-                                    onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
-                                    onPlayTracks = { list, idx ->
-                                        viewModel.playTracks(list, idx)
-                                        nowPlayingOpen = true
-                                    },
-                                    onMore = { contextSheetTrack = it },
-                                )
-                            }
-                            else -> {
-                                SettingsScreen(
-                                    state = state,
-                                    bottomPad = bottomContentPad,
-                                    onUpdateSettings = viewModel::updateSettings,
-                                    onSignIn = { showWebLogin = true },
-                                    onSignOut = viewModel::signOutYouTube,
-                                    onSelectAccountProfile = viewModel::selectAccountProfile,
-                                    onClearArtworkCache = viewModel::clearOnlineArtworkCache,
-                                    onClearLyricsCache = viewModel::clearAllLyricsCache,
-                                    onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
-                                    onPickFile = onPickFile,
-                                )
+                            label = "mainTabTransition",
+                        ) { targetKey ->
+                            when {
+                                targetKey.startsWith("pl_online_") && state.openPlaylist != null -> {
+                                    PlaylistDetailView(
+                                        title = state.openPlaylist.title,
+                                        subtitle = "${state.openPlaylistTracks.size} tracks",
+                                        tracks = state.openPlaylistTracks,
+                                        loading = state.openPlaylistLoading,
+                                        currentTrackId = state.currentTrack?.id,
+                                        bottomPad = bottomContentPad,
+                                        onBack = viewModel::closeOnlinePlaylist,
+                                        onPlay = { idx ->
+                                            viewModel.playTracks(state.openPlaylistTracks, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                    )
+                                }
+                                targetKey.startsWith("pl_local_") && state.openLocalPlaylist != null -> {
+                                    PlaylistDetailView(
+                                        title = state.openLocalPlaylist.name,
+                                        subtitle = "${state.openLocalPlaylistTracks.size} tracks",
+                                        tracks = state.openLocalPlaylistTracks,
+                                        loading = false,
+                                        currentTrackId = state.currentTrack?.id,
+                                        bottomPad = bottomContentPad,
+                                        onBack = viewModel::closeLocalPlaylist,
+                                        onPlay = { idx ->
+                                            viewModel.playTracks(state.openLocalPlaylistTracks, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                    )
+                                }
+                                targetKey == "tab_0" -> {
+                                    HomeScreen(
+                                        state = state,
+                                        bottomPad = bottomContentPad,
+                                        onRefresh = {
+                                            if (hasAudioPermission) viewModel.scanLibrary()
+                                            viewModel.refreshYouTube()
+                                        },
+                                        onSignIn = { showWebLogin = true },
+                                        onMoodToggle = viewModel::setMoodFilter,
+                                        onOpenPlaylist = viewModel::openOnlinePlaylist,
+                                        onPlayTrack = { list, idx ->
+                                            viewModel.playTracks(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                    )
+                                }
+                                targetKey == "tab_1" -> {
+                                    SearchScreen(
+                                        state = state,
+                                        filteredLocal = filteredLocal,
+                                        bottomPad = bottomContentPad,
+                                        onQueryChange = {
+                                            viewModel.setSearchQuery(it)
+                                            viewModel.searchYouTube(it)
+                                        },
+                                        onClearRecents = viewModel::clearRecentSearches,
+                                        onRemoveRecent = viewModel::removeRecentSearch,
+                                        onTapRecent = { q ->
+                                            viewModel.setSearchQuery(q)
+                                            viewModel.searchYouTube(q)
+                                        },
+                                        onPlayTrack = { list, idx ->
+                                            viewModel.playTracks(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                    )
+                                }
+                                targetKey == "tab_2" -> {
+                                    LibraryScreen(
+                                        state = state,
+                                        hasAudioPermission = hasAudioPermission,
+                                        selectedFilter = libraryFilter,
+                                        bottomPad = bottomContentPad,
+                                        onSelectFilter = { libraryFilter = it },
+                                        onRequestPermission = onRequestPermission,
+                                        onPickFile = onPickFile,
+                                        onCreatePlaylist = { showCreatePlaylist = true },
+                                        onOpenLocalPlaylist = viewModel::openLocalPlaylist,
+                                        onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
+                                        onPlayTracks = { list, idx ->
+                                            viewModel.playTracks(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                    )
+                                }
+                                targetKey == "tab_3" -> {
+                                    QueueContentPanel(
+                                        state = state,
+                                        bottomPad = bottomContentPad,
+                                        showNowPlayingCard = true,
+                                        onOpenNowPlaying = {
+                                            npPage = "artwork"
+                                            nowPlayingOpen = true
+                                        },
+                                        onToggleShuffle = viewModel::toggleShuffle,
+                                        onCycleRepeat = viewModel::cycleRepeatMode,
+                                        onToggleAutomix = { viewModel.updateSettings { it.copy(upNextAutoplay = !it.upNextAutoplay) } },
+                                        onClearQueue = viewModel::clearQueue,
+                                        onClearHistory = viewModel::clearHistory,
+                                        onPlayQueueIndex = { idx -> viewModel.playTracks(state.queue, idx) },
+                                        onRemoveQueueIndex = viewModel::removeFromQueue,
+                                        onMoveQueueItem = viewModel::moveQueueItem,
+                                        onPlayAutomixIndex = viewModel::playAutomixIndex,
+                                        onPlayHistory = { list, idx -> viewModel.playTracks(list, idx) },
+                                        onMoreTrack = { contextSheetTrack = it },
+                                    )
+                                }
+                                else -> {
+                                    SettingsScreen(
+                                        state = state,
+                                        bottomPad = bottomContentPad,
+                                        onUpdateSettings = viewModel::updateSettings,
+                                        onSignIn = { showWebLogin = true },
+                                        onSignOut = viewModel::signOutYouTube,
+                                        onSelectAccountProfile = viewModel::selectAccountProfile,
+                                        onClearArtworkCache = viewModel::clearOnlineArtworkCache,
+                                        onClearLyricsCache = viewModel::clearAllLyricsCache,
+                                        onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
+                                        onPickFile = onPickFile,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Dismissible Liquid Glass error toast
+            // Dismissible Liquid Glass error toast (clears NowPlaying header cleanly when open).
             AnimatedVisibility(
                 visible = state.statusError.isNotEmpty(),
                 enter = fadeIn(tween(180)),
@@ -394,13 +503,13 @@ fun MochyApp(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = if (nowPlayingOpen) 68.dp else 10.dp, bottom = 10.dp),
             ) {
                 LiquidGlassSurface(
                     cornerRadius = 16.dp,
                     tintColor = Color(0xFF3A1218),
-                    tintAlpha = 0.78f,
-                    borderAlpha = 0.42f,
+                    tintAlpha = 0.92f,
+                    borderAlpha = 0.48f,
                 ) {
                     Row(
                         modifier = Modifier
@@ -438,7 +547,7 @@ fun MochyApp(
                         MiniPlayerBar(
                             state = state,
                             positionMsFlow = positionMsFlow,
-                            hideThumbForHero = heroProgress > 0.01f && miniArtRect != null && npArtRect != null,
+                            hideThumbForHero = useHeroCoverFlight && heroProgress > 0.005f,
                             onArtPositioned = { miniArtRect = it },
                             onOpen = { nowPlayingOpen = true },
                             onPlayPause = viewModel::playPause,
@@ -473,7 +582,7 @@ fun MochyApp(
                     positionMsFlow = positionMsFlow,
                     activePage = npPage,
                     heroProgress = heroProgress,
-                    heroFlyActive = heroProgress in 0.01f..0.99f && miniArtRect != null && npArtRect != null,
+                    heroFlyActive = heroFlyActive,
                     isLiked = isLiked,
                     onArtPositioned = { npArtRect = it },
                     onPageChange = { npPage = it },
@@ -496,22 +605,30 @@ fun MochyApp(
                     onRefetchLyrics = viewModel::refetchLyrics,
                     onPlayQueueIndex = { idx -> viewModel.playTracks(state.queue, idx) },
                     onRemoveQueueIndex = viewModel::removeFromQueue,
+                    onMoveQueueItem = viewModel::moveQueueItem,
                     onPlayAutomixIndex = viewModel::playAutomixIndex,
                     onMoreTrack = { contextSheetTrack = it },
                 )
             }
 
-            // Shared-element Flying Hero Cover Overlay (port of Main.qml:636-655)
+            // Shared-element Flying Hero Cover Overlay (only in Artwork mode, with deterministic fallback rect on frame 1 -> zero snap/double art).
+            val density = LocalDensity.current
+            val padXPx = with(density) { NowPlayingPagePadX.toPx() }
+            val fallbackDstRect = if (rootSizePx.width > 0 && rootSizePx.height > 0) {
+                val cardW = (rootSizePx.width - 2f * padXPx).coerceAtLeast(120f)
+                val stageCenterY = rootSizePx.height * 0.36f
+                Rect(padXPx, stageCenterY - cardW * 0.5f, padXPx + cardW, stageCenterY + cardW * 0.5f)
+            } else {
+                null
+            }
             val src = miniArtRect
-            val dst = npArtRect
-            if (heroProgress in 0.01f..0.99f && src != null && dst != null && state.artwork != null) {
-                val density = LocalDensity.current
+            val dst = npArtRect ?: fallbackDstRect
+            if (heroFlyActive && src != null && dst != null && state.artwork != null) {
                 val x = lerpFloat(src.left, dst.left, heroProgress)
                 val y = lerpFloat(src.top, dst.top, heroProgress)
                 val w = lerpFloat(src.width, dst.width, heroProgress).coerceAtLeast(1f)
                 val h = lerpFloat(src.height, dst.height, heroProgress).coerceAtLeast(1f)
-                val dstRadDp = if (npPage == "artwork") 0f else 10f
-                val radDp = lerpFloat(12f, dstRadDp, heroProgress)
+                val radDp = lerpFloat(12f, 14f, heroProgress)
                 Image(
                     bitmap = state.artwork.asImageBitmap(),
                     contentDescription = null,
@@ -528,7 +645,7 @@ fun MochyApp(
                 track = state.currentTrack,
                 onOpenSettings = {
                     nowPlayingOpen = false
-                    activeTab = 3
+                    activeTab = 4
                 },
                 onDismiss = { qualityDialogOpen = false },
             )
@@ -776,8 +893,8 @@ private fun SearchScreen(
                         }
                     }
                     items(state.recentSearches, key = { it.query }) { entry ->
-                        val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(entry.artUrl), entry.artUrl) {
-                            if (value == null && entry.artUrl.isNotEmpty()) value = ArtworkLoader.load(entry.artUrl)
+                        val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(entry.artUrl, 192), entry.artUrl) {
+                            if (value == null && entry.artUrl.isNotEmpty()) value = ArtworkLoader.load(entry.artUrl, maxDimPx = 192)
                         }
                         LiquidGlassSurface(
                             modifier = Modifier.fillMaxWidth().clickable { onTapRecent(entry.query) },
@@ -944,8 +1061,8 @@ private fun LibraryScreen(
                     }
                 }
                 items(state.ytPlaylists, key = { "ypl_${it.playlistId}" }) { pl ->
-                    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(pl.artUrl), pl.artUrl) {
-                        if (value == null && pl.artUrl.isNotEmpty()) value = ArtworkLoader.load(pl.artUrl)
+                    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(pl.artUrl, 192), pl.artUrl) {
+                        if (value == null && pl.artUrl.isNotEmpty()) value = ArtworkLoader.load(pl.artUrl, maxDimPx = 192)
                     }
                     LiquidGlassSurface(
                         modifier = Modifier.fillMaxWidth().clickable { onOpenOnlinePlaylist(pl) },
@@ -1050,12 +1167,12 @@ private fun LocalTrackCard(track: Track, onClick: () -> Unit) {
 private fun HomeTrackSquareCard(track: Track, onClick: () -> Unit) {
     val ctx = LocalContext.current
     val bmp by produceState<Bitmap?>(
-        initialValue = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl) else MediaScanner.getCachedArtwork(track),
+        initialValue = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl, 320) else MediaScanner.getCachedArtwork(track),
         track.uriString,
         track.artUrl,
     ) {
         if (value == null) {
-            value = if (track.isOnline && track.artUrl.isNotEmpty()) ArtworkLoader.load(track.artUrl)
+            value = if (track.isOnline && track.artUrl.isNotEmpty()) ArtworkLoader.load(track.artUrl, maxDimPx = 320)
             else if (!track.isOnline) MediaScanner.loadArtwork(ctx, track, maxDimPx = 320)
             else null
         }
@@ -1072,8 +1189,8 @@ private fun HomeTrackSquareCard(track: Track, onClick: () -> Unit) {
 
 @Composable
 private fun OnlinePlaylistCard(playlist: OnlinePlaylist, onClick: () -> Unit) {
-    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(playlist.artUrl), playlist.artUrl) {
-        if (value == null) value = ArtworkLoader.load(playlist.artUrl)
+    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(playlist.artUrl, 320), playlist.artUrl) {
+        if (value == null) value = ArtworkLoader.load(playlist.artUrl, maxDimPx = 320)
     }
     Column(
         modifier = Modifier.width(142.dp).clickable(onClick = onClick),
@@ -1100,8 +1217,8 @@ private fun OnlinePlaylistCard(playlist: OnlinePlaylist, onClick: () -> Unit) {
 
 @Composable
 private fun OnlineTrackCard(track: Track, onClick: () -> Unit) {
-    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(track.artUrl), track.artUrl) {
-        if (value == null) value = ArtworkLoader.load(track.artUrl)
+    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(track.artUrl, 320), track.artUrl) {
+        if (value == null) value = ArtworkLoader.load(track.artUrl, maxDimPx = 320)
     }
     Column(
         modifier = Modifier.width(142.dp).clickable(onClick = onClick),
@@ -1154,15 +1271,15 @@ private fun PlaylistDetailView(
 }
 
 @Composable
-private fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onClick: () -> Unit) {
+internal fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onClick: () -> Unit) {
     val ctx = LocalContext.current
     val art by produceState<Bitmap?>(
-        initialValue = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl) else MediaScanner.getCachedArtwork(track),
+        initialValue = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl, 192) else MediaScanner.getCachedArtwork(track),
         track.uriString,
         track.artUrl,
     ) {
         if (value == null) {
-            value = if (track.isOnline && track.artUrl.isNotEmpty()) ArtworkLoader.load(track.artUrl)
+            value = if (track.isOnline && track.artUrl.isNotEmpty()) ArtworkLoader.load(track.artUrl, maxDimPx = 192)
             else if (!track.isOnline) MediaScanner.loadArtwork(ctx, track, maxDimPx = 192)
             else null
         }
@@ -1216,15 +1333,18 @@ private fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onCli
 private fun MiniPlayerProgressBar(positionMsFlow: StateFlow<Long>, durationMs: Long, modifier: Modifier = Modifier) {
     val positionMs by positionMsFlow.collectAsState()
     val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-    Box(
+    androidx.compose.foundation.Canvas(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 28.dp, vertical = 2.dp)
             .height(2.dp)
-            .clip(RoundedCornerShape(1.dp))
-            .background(Color.White.copy(alpha = 0.16f)),
+            .clip(RoundedCornerShape(1.dp)),
     ) {
-        Box(modifier = Modifier.fillMaxWidth(progress).fillMaxHeight().background(Color.White.copy(alpha = 0.88f)))
+        drawRect(color = Color.White.copy(alpha = 0.16f))
+        val fillW = size.width * progress
+        if (fillW > 0.5f) {
+            drawRect(color = Color.White.copy(alpha = 0.88f), size = androidx.compose.ui.geometry.Size(fillW, size.height))
+        }
     }
 }
 
@@ -1237,16 +1357,34 @@ private fun TimeLabelsRow(
     onQualityClick: () -> Unit,
 ) {
     val positionMs by positionMsFlow.collectAsState()
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(FormatBadge.formatDuration(positionMs), color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+    ) {
+        Text(
+            text = FormatBadge.formatDuration(positionMs),
+            color = Color.White.copy(alpha = 0.72f),
+            fontFamily = InterFontFamily,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.align(Alignment.CenterStart),
+        )
+        Box(modifier = Modifier.align(Alignment.Center)) {
             if (isResolvingStream) {
                 Text("Resolving…", color = Color.White.copy(alpha = 0.76f), fontFamily = InterFontFamily, fontSize = 11.sp)
             } else {
                 AudioQualityBadge(track = track, onClick = onQualityClick)
             }
         }
-        Text(FormatBadge.formatRemaining(positionMs, durationMs), color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Text(
+            text = FormatBadge.formatRemaining(positionMs, durationMs),
+            color = Color.White.copy(alpha = 0.72f),
+            fontFamily = InterFontFamily,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.align(Alignment.CenterEnd),
+        )
     }
 }
 
@@ -1346,6 +1484,7 @@ private fun NowPlayingScreen(
     onRefetchLyrics: () -> Unit,
     onPlayQueueIndex: (Int) -> Unit,
     onRemoveQueueIndex: (Int) -> Unit,
+    onMoveQueueItem: (Int, Int) -> Unit,
     onPlayAutomixIndex: (Int) -> Unit,
     onMoreTrack: (Track) -> Unit,
 ) {
@@ -1360,7 +1499,16 @@ private fun NowPlayingScreen(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
         label = "artScale",
     )
-    val stageFade = ((heroProgress - 0.62f) / 0.38f).coerceIn(0f, 1f)
+    val stageFade = if (morphedCompact) {
+        ((heroProgress - 0.28f) / 0.68f).coerceIn(0f, 1f)
+    } else {
+        ((heroProgress - 0.62f) / 0.38f).coerceIn(0f, 1f)
+    }
+    val sheetSlideYPx = if (morphedCompact) {
+        with(LocalDensity.current) { ((1f - heroProgress) * 44.dp.toPx()).roundToInt() }
+    } else {
+        0
+    }
 
     var controlsVisible by remember(activePage, state.settings.autoHideLyricsControls) { mutableStateOf(true) }
     var controlsPokeCount by remember { mutableIntStateOf(0) }
@@ -1377,7 +1525,7 @@ private fun NowPlayingScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .offset { IntOffset(0, animatedDragY.roundToInt().coerceAtLeast(0)) }
+            .offset { IntOffset(0, (animatedDragY.roundToInt().coerceAtLeast(0)) + sheetSlideYPx) }
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragEnd = {
@@ -1391,281 +1539,241 @@ private fun NowPlayingScreen(
                 )
             },
     ) {
-        // Full-bleed feathered cover (matches desktop compactHero frosted mask; hidden mid-hero flight so only flying cover shows!)
-        if (morphProgress < 0.995f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.56f)
-                    .onGloballyPositioned { if (activePage == "artwork") onArtPositioned(it.boundsInRoot()) }
-                    .alpha(if (heroFlyActive && activePage == "artwork") 0f else ((heroProgress - 0.35f) / 0.65f).coerceIn(0f, 1f) * (1f - morphProgress))
-                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0.0f to Color.White,
-                                0.48f to Color.White,
-                                0.80f to Color.White.copy(alpha = 0.48f),
-                                1.0f to Color.Transparent,
-                            ),
-                            blendMode = BlendMode.DstIn,
-                        )
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (state.artwork != null) {
-                    Image(
-                        bitmap = state.artwork.asImageBitmap(),
-                        contentDescription = track.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().scale(artScale),
-                    )
-                } else {
-                    Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.25f), modifier = Modifier.size(86.dp))
-                }
-            }
-        }
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer { alpha = stageFade }
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                .statusBarsPadding(),
         ) {
             AnimatedVisibility(
                 visible = morphedCompact,
-                enter = fadeIn(tween(240)) + expandVertically(tween(300, easing = HeroEase)),
-                exit = fadeOut(tween(180)) + shrinkVertically(tween(240, easing = HeroEase)),
+                enter = if (heroProgress >= 0.96f) {
+                    fadeIn(tween(260, easing = HeroEase)) + expandVertically(tween(320, easing = HeroEase))
+                } else {
+                    fadeIn(tween(180))
+                },
+                exit = if (heroProgress >= 0.96f) {
+                    fadeOut(tween(180)) + shrinkVertically(tween(240, easing = HeroEase))
+                } else {
+                    fadeOut(tween(160))
+                },
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = NowPlayingPagePadX, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
                         modifier = Modifier
-                            .onGloballyPositioned { if (morphedCompact) onArtPositioned(it.boundsInRoot()) }
-                            .alpha(if (heroFlyActive && morphedCompact) 0f else 1f)
-                            .clickable { onPageChange("artwork") },
+                            .clickable { onPageChange("artwork") }
+                            .shadow(10.dp, RoundedCornerShape(11.dp), clip = false),
                     ) {
-                        ArtworkBox(bitmap = state.artwork, size = 48.dp, corner = 10.dp)
+                        ArtworkBox(bitmap = state.artwork, size = 58.dp, corner = 11.dp)
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f).clickable { onPageChange("artwork") }) {
                         Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(track.artist, color = Color.White.copy(alpha = 0.74f), fontFamily = InterFontFamily, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(onClick = { onPageChange(if (activePage == "queue") "lyrics" else "queue") }) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable(onClick = onToggleLike),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(
-                            painterResource(R.drawable.ic_queue),
-                            contentDescription = "Queue & Automix",
-                            tint = if (activePage == "queue") Color.White else Color.White.copy(alpha = 0.80f),
-                            modifier = Modifier.size(20.dp),
+                            painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart),
+                            contentDescription = "Like",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    IconButton(onClick = onToggleLike) {
-                        Icon(painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart), contentDescription = "Like", tint = Color.White, modifier = Modifier.size(21.dp))
-                    }
-                    IconButton(onClick = onOpenMenu) {
-                        Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White, modifier = Modifier.size(21.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable(onClick = onOpenMenu),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_more),
+                            contentDescription = "Options",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (activePage) {
-                    "lyrics" -> {
-                        // Full-height lyrics behind the overlaid Play/Pause controls -> zero height jump or clipping!
-                        WordSweepLyricsPanel(
-                            lyrics = state.lyrics,
-                            loading = state.lyricsLoading,
-                            message = state.lyricsMessage,
-                            positionMsFlow = positionMsFlow,
-                            offsetMs = state.lyricOffsetMs,
-                            isPlaying = state.isPlaying,
-                            highQuality = state.settings.glassQuality != "Reduced",
-                            showTimingFooter = false,
-                            onTapSurface = {
-                                controlsVisible = !controlsVisible
-                                if (controlsVisible) controlsPokeCount++
-                            },
-                            onRevealControls = {
-                                controlsVisible = true
-                                controlsPokeCount++
-                            },
-                            onSeek = { pos ->
-                                onSeek(pos)
-                                controlsPokeCount++
-                            },
-                            onAdjustOffset = onAdjustLyricOffset,
-                            onResetOffset = onResetLyricOffset,
-                            onRefetch = onRefetchLyrics,
-                            modifier = Modifier.padding(horizontal = 22.dp),
-                        )
-
-                        // Pure opacity fade overlay for Lyrics Play/Pause + timing section (zero shrinkVertically slicing!).
-                        val badgeLabel = remember(state.lyrics) {
-                            val l = state.lyrics ?: return@remember ""
-                            when {
-                                l.isOfficialTtml && l.isWordSynced -> "TTML"
-                                l.isWordSynced -> "Word"
-                                l.isSynced -> "LRC"
-                                else -> "Text"
-                            }
-                        }
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = controlsVisible || !state.settings.autoHideLyricsControls,
-                            enter = fadeIn(tween(260)),
-                            exit = fadeOut(tween(300)),
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            0.0f to Color.Transparent,
-                                            0.28f to state.palette.deep.copy(alpha = 0.72f),
-                                            1.0f to state.palette.deep.copy(alpha = 0.94f),
-                                        ),
-                                    )
-                                    .padding(horizontal = 24.dp)
-                                    .padding(top = 24.dp, bottom = 12.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                if (state.lyrics != null && state.lyrics.lines.isNotEmpty()) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        if (badgeLabel.isNotEmpty()) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(50))
-                                                    .background(Color.White.copy(alpha = 0.14f))
-                                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                            ) {
-                                                Text(badgeLabel, color = Color.White.copy(alpha = 0.92f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                            }
-                                        }
-                                        Spacer(Modifier.weight(1f))
-                                        ActionPill("−", onClick = { onAdjustLyricOffset(-100L) })
-                                        ActionPill(if (state.lyricOffsetMs == 0L) "0 ms" else "${if (state.lyricOffsetMs > 0) "+" else ""}${state.lyricOffsetMs} ms", onClick = onResetLyricOffset)
-                                        ActionPill("+", onClick = { onAdjustLyricOffset(100L) })
-                                        ActionPill("", iconRes = R.drawable.ic_refresh, onClick = onRefetchLyrics)
-                                    }
-                                }
-                                NowPlayingTransportBlock(
-                                    track = track,
-                                    state = state,
-                                    positionMsFlow = positionMsFlow,
-                                    activePage = activePage,
-                                    onSeek = onSeek,
-                                    onOpenQualityDialog = onOpenQualityDialog,
-                                    onToggleShuffle = onToggleShuffle,
-                                    onPrevious = onPrevious,
-                                    onPlayPause = onPlayPause,
-                                    onNext = onNext,
-                                    onCycleRepeat = onCycleRepeat,
-                                    onPageChange = onPageChange,
-                                )
-                            }
-                        }
-                    }
-                    "queue" -> {
-                        // Separate Up Next (user queue) + Infinite Automix (∞) + History!
-                        val upNextItems = state.queue.drop((state.queueIndex + 1).coerceAtLeast(0))
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            item {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    ActionPill("Shuffle", primary = state.shuffleEnabled, iconRes = R.drawable.ic_shuffle, onClick = onToggleShuffle)
-                                    ActionPill(
-                                        when (state.repeatMode) {
-                                            RepeatModeState.OFF -> "Repeat"
-                                            RepeatModeState.ALL -> "Repeat All"
-                                            RepeatModeState.ONE -> "Repeat 1"
-                                        },
-                                        primary = state.repeatMode != RepeatModeState.OFF,
-                                        iconRes = if (state.repeatMode == RepeatModeState.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat,
-                                        onClick = onCycleRepeat,
-                                    )
-                                    ActionPill("Automix", primary = state.settings.upNextAutoplay, iconRes = R.drawable.ic_automix_infinity, onClick = onToggleAutomix)
-                                    Spacer(Modifier.weight(1f))
-                                    if (upNextItems.isNotEmpty()) {
-                                        ActionPill("Clear", iconRes = R.drawable.ic_trash, onClick = onClearQueue)
-                                    }
-                                }
-                            }
-
-                            item {
-                                Text("Up Next (${upNextItems.size})", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
-                            }
-                            if (upNextItems.isEmpty()) {
-                                item {
-                                    Text("No songs queued. Use ••• → Play Next or Add Queue to stack tracks ahead of Automix.", color = Color.White.copy(alpha = 0.56f), fontFamily = InterFontFamily, fontSize = 12.sp)
-                                }
+                AnimatedContent(
+                    targetState = activePage,
+                    transitionSpec = {
+                        (fadeIn(tween(240, easing = HeroEase)) +
+                            scaleIn(initialScale = 0.975f, animationSpec = tween(240, easing = HeroEase)))
+                            .togetherWith(fadeOut(tween(180)))
+                    },
+                    label = "nowPlayingPageTransition",
+                ) { page ->
+                    when (page) {
+                        "lyrics" -> {
+                            val showLyricsControls = controlsVisible || !state.settings.autoHideLyricsControls
+                            val density = LocalDensity.current
+                            var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
+                            val fallbackBlockPx = with(density) { 235.dp.roundToPx() }
+                            val featherTopPx = with(density) { 30.dp.roundToPx() }
+                            val blockedBottomPx = if (controlsPanelHeightPx > 0) {
+                                (controlsPanelHeightPx - featherTopPx).coerceAtLeast(fallbackBlockPx / 2)
                             } else {
-                                itemsIndexed(upNextItems, key = { i, t -> "upn_${t.id}_$i" }) { offset, item ->
-                                    val realIdx = state.queueIndex + 1 + offset
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(Modifier.weight(1f)) {
-                                            TrackRow(item, isCurrent = false, onMore = { onMoreTrack(item) }) { onPlayQueueIndex(realIdx) }
-                                        }
-                                        IconButton(onClick = { onRemoveQueueIndex(realIdx) }) {
-                                            Icon(painterResource(R.drawable.ic_close), contentDescription = "Remove", tint = Color.White.copy(alpha = 0.55f), modifier = Modifier.size(16.dp))
-                                        }
-                                    }
-                                }
+                                fallbackBlockPx
                             }
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                // Full-height lyrics aligned strictly to NowPlayingPagePadX; soft alpha masks above controls or gesture bar.
+                                WordSweepLyricsPanel(
+                                    lyrics = state.lyrics,
+                                    loading = state.lyricsLoading,
+                                    message = state.lyricsMessage,
+                                    positionMsFlow = positionMsFlow,
+                                    offsetMs = state.lyricOffsetMs,
+                                    isPlaying = state.isPlaying,
+                                    highQuality = state.settings.glassQuality != "Reduced",
+                                    controlsVisible = showLyricsControls,
+                                    showTimingFooter = false,
+                                    onTapSurface = {
+                                        controlsVisible = !controlsVisible
+                                        if (controlsVisible) controlsPokeCount++
+                                    },
+                                    onRevealControls = {
+                                        controlsVisible = true
+                                        controlsPokeCount++
+                                    },
+                                    onSeek = { pos ->
+                                        onSeek(pos)
+                                        controlsPokeCount++
+                                    },
+                                    onRefetch = onRefetchLyrics,
+                                    modifier = Modifier.fillMaxSize(),
+                                    pagePadX = NowPlayingPagePadX,
+                                    blockedBottomPx = blockedBottomPx,
+                                )
 
-                            item {
-                                Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Icon(painterResource(R.drawable.ic_automix_infinity), contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                    Column {
-                                        Text(
-                                            if (state.settings.upNextAutoplay) "Automix • Playing similar music endlessly" else "Automix • Paused",
-                                            color = Color.White,
-                                            fontFamily = InterFontFamily,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold,
+                                // Bottom-anchored slow auto-fading controls + seamless gradient scrim (380ms reveal, 820ms hide).
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = showLyricsControls,
+                                    enter = fadeIn(tween(380, easing = HeroEase)),
+                                    exit = fadeOut(tween(820, easing = ControlsFadeOutEase)),
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .onSizeChanged { if (it.height > 0) controlsPanelHeightPx = it.height }
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    0.0f to Color.Transparent,
+                                                    0.28f to Color(0x3606070B),
+                                                    0.64f to Color(0x8406070B),
+                                                    1.0f to Color(0xB806070B),
+                                                ),
+                                            )
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                            ) {
+                                                controlsVisible = true
+                                                controlsPokeCount++
+                                            }
+                                            .navigationBarsPadding()
+                                            .padding(horizontal = NowPlayingPagePadX)
+                                            .padding(top = 56.dp, bottom = 12.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) {
+                                        NowPlayingTransportBlock(
+                                            track = track,
+                                            state = state,
+                                            positionMsFlow = positionMsFlow,
+                                            activePage = page,
+                                            onSeek = onSeek,
+                                            onOpenQualityDialog = onOpenQualityDialog,
+                                            onToggleShuffle = onToggleShuffle,
+                                            onPrevious = onPrevious,
+                                            onPlayPause = onPlayPause,
+                                            onNext = onNext,
+                                            onCycleRepeat = onCycleRepeat,
+                                            onPageChange = onPageChange,
                                         )
                                     }
                                 }
                             }
-                            if (state.automixLoading && state.automixTracks.isEmpty()) {
-                                item { Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp) } }
-                            } else {
-                                itemsIndexed(state.automixTracks, key = { i, t -> "am_${t.ytVideoId}_$i" }) { idx, item ->
-                                    TrackRow(item, isCurrent = false, onMore = { onMoreTrack(item) }) { onPlayAutomixIndex(idx) }
-                                }
-                            }
-
-                            if (state.history.isNotEmpty()) {
-                                item {
-                                    Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Text("History", color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                        Text("Clear", color = Color.White.copy(alpha = 0.62f), fontFamily = InterFontFamily, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onClearHistory).padding(6.dp))
+                        }
+                        "queue" -> {
+                            QueueContentPanel(
+                                state = state,
+                                bottomPad = 12.dp,
+                                showNowPlayingCard = false,
+                                onOpenNowPlaying = { onPageChange("artwork") },
+                                onToggleShuffle = onToggleShuffle,
+                                onCycleRepeat = onCycleRepeat,
+                                onToggleAutomix = onToggleAutomix,
+                                onClearQueue = onClearQueue,
+                                onClearHistory = onClearHistory,
+                                onPlayQueueIndex = onPlayQueueIndex,
+                                onRemoveQueueIndex = onRemoveQueueIndex,
+                                onMoveQueueItem = onMoveQueueItem,
+                                onPlayAutomixIndex = onPlayAutomixIndex,
+                                onPlayHistory = onPlayHistory,
+                                onMoreTrack = onMoreTrack,
+                            )
+                        }
+                        else -> {
+                            BoxWithConstraints(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = NowPlayingPagePadX),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                val cardSize = minOf(maxWidth, (maxHeight - 20.dp).coerceAtLeast(160.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(cardSize)
+                                        .onGloballyPositioned { if (activePage == "artwork" && !heroFlyActive) onArtPositioned(it.boundsInRoot()) }
+                                        .alpha(if (heroFlyActive && activePage == "artwork") 0f else 1f)
+                                        .scale(artScale)
+                                        .shadow(22.dp, RoundedCornerShape(14.dp), clip = false)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0x44181C2C)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (state.artwork != null) {
+                                        Image(
+                                            bitmap = state.artwork.asImageBitmap(),
+                                            contentDescription = track.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.25f), modifier = Modifier.size(86.dp))
                                     }
-                                }
-                                itemsIndexed(state.history.take(10), key = { i, t -> "qh_${t.id}_$i" }) { idx, item ->
-                                    TrackRow(item, isCurrent = false, onMore = { onMoreTrack(item) }) { onPlayHistory(state.history, idx) }
                                 }
                             }
                         }
                     }
-                    else -> Spacer(Modifier.fillMaxSize())
                 }
             }
 
             if (activePage != "lyrics") {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = NowPlayingPagePadX)
+                        .padding(bottom = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (activePage == "artwork") {
@@ -1677,14 +1785,30 @@ private fun NowPlayingScreen(
                                     .joinToString(" • ")
                                 Text(sub, color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            IconButton(onClick = onToggleLike) {
-                                Icon(painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart), contentDescription = "Like", tint = Color.White, modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .clickable(onClick = onToggleLike),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart), contentDescription = "Like", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
-                            IconButton(onClick = onOpenMenu) {
-                                Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White, modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .clickable(onClick = onOpenMenu),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White, modifier = Modifier.size(18.dp))
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(14.dp))
                     }
 
                     NowPlayingTransportBlock(
@@ -1724,72 +1848,170 @@ private fun NowPlayingTransportBlock(
 ) {
     AppleScrubber(positionMsFlow = positionMsFlow, durationMs = state.durationMs, onSeek = onSeek)
     TimeLabelsRow(track = track, isResolvingStream = state.isResolvingStream, positionMsFlow = positionMsFlow, durationMs = state.durationMs, onQualityClick = onOpenQualityDialog)
-    Spacer(Modifier.height(14.dp))
+    Spacer(Modifier.height(16.dp))
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onToggleShuffle) {
-            Icon(painterResource(R.drawable.ic_shuffle), contentDescription = "Shuffle", tint = if (state.shuffleEnabled) Color.White else Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
+        TransportGlyphButton(
+            onClick = onToggleShuffle,
+            size = 40.dp,
+            contentDescription = "Shuffle",
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_shuffle),
+                contentDescription = "Shuffle",
+                tint = if (state.shuffleEnabled) Color.White else Color.White.copy(alpha = 0.48f),
+                modifier = Modifier.size(19.dp),
+            )
         }
-        IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-            Icon(painterResource(R.drawable.ic_prev), contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(30.dp))
+        TransportGlyphButton(
+            onClick = onPrevious,
+            size = 52.dp,
+            contentDescription = "Previous",
+        ) {
+            Icon(painterResource(R.drawable.ic_prev), contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(32.dp))
         }
-        Box(
-            modifier = Modifier
-                .size(66.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.16f))
-                .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
-                .clickable(onClick = onPlayPause),
-            contentAlignment = Alignment.Center,
+        TransportGlyphButton(
+            onClick = onPlayPause,
+            size = 64.dp,
+            contentDescription = "Play/Pause",
         ) {
             if (state.isResolvingStream) {
-                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
             } else {
                 Icon(
                     painterResource(if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
                     contentDescription = "Play/Pause",
                     tint = Color.White,
-                    modifier = Modifier.size(30.dp),
+                    modifier = Modifier.size(36.dp),
                 )
             }
         }
-        IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-            Icon(painterResource(R.drawable.ic_next), contentDescription = "Next", tint = Color.White, modifier = Modifier.size(30.dp))
+        TransportGlyphButton(
+            onClick = onNext,
+            size = 52.dp,
+            contentDescription = "Next",
+        ) {
+            Icon(painterResource(R.drawable.ic_next), contentDescription = "Next", tint = Color.White, modifier = Modifier.size(32.dp))
         }
-        IconButton(onClick = onCycleRepeat) {
+        TransportGlyphButton(
+            onClick = onCycleRepeat,
+            size = 40.dp,
+            contentDescription = "Repeat",
+        ) {
             Icon(
                 painterResource(if (state.repeatMode == RepeatModeState.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
                 contentDescription = "Repeat",
-                tint = if (state.repeatMode != RepeatModeState.OFF) Color.White else Color.White.copy(alpha = 0.45f),
-                modifier = Modifier.size(20.dp),
+                tint = if (state.repeatMode != RepeatModeState.OFF) Color.White else Color.White.copy(alpha = 0.48f),
+                modifier = Modifier.size(19.dp),
             )
         }
     }
-    Spacer(Modifier.height(10.dp))
-    Row(
+    Spacer(Modifier.height(14.dp))
+    Box(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") }) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .size(width = 38.dp, height = 34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (activePage == "lyrics") Color.White.copy(alpha = 0.20f) else Color.Transparent)
+                .clickable { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") },
+            contentAlignment = Alignment.Center,
+        ) {
             Icon(
                 painterResource(R.drawable.ic_lyrics),
                 contentDescription = "Lyrics",
                 tint = if (activePage == "lyrics") Color.White else Color.White.copy(alpha = 0.56f),
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
-        IconButton(onClick = { onPageChange(if (activePage == "queue") "artwork" else "queue") }) {
+
+        // Single non-duplicate borderless glass lyrics badge ("TTML" / "Word" / "LRC" / "Text") dead-center on utility row.
+        val lyricsFormatLabel = when {
+            activePage != "lyrics" || state.lyrics == null -> ""
+            state.lyrics.formatTag.isNotEmpty() -> state.lyrics.formatTag
+            state.lyrics.isOfficialTtml && state.lyrics.isWordSynced -> "TTML"
+            state.lyrics.isWordSynced -> "Word"
+            state.lyrics.isSynced -> "LRC"
+            else -> "Text"
+        }
+        if (lyricsFormatLabel.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.14f))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = lyricsFormatLabel,
+                    color = Color.White.copy(alpha = 0.94f),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .size(width = 38.dp, height = 34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (activePage == "queue") Color.White.copy(alpha = 0.20f) else Color.Transparent)
+                .clickable { onPageChange(if (activePage == "queue") "artwork" else "queue") },
+            contentAlignment = Alignment.Center,
+        ) {
             Icon(
                 painterResource(R.drawable.ic_queue),
                 contentDescription = "Queue & Automix",
                 tint = if (activePage == "queue") Color.White else Color.White.copy(alpha = 0.56f),
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun TransportGlyphButton(
+    onClick: () -> Unit,
+    size: Dp,
+    @Suppress("UNUSED_PARAMETER") contentDescription: String,
+    content: @Composable () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.88f else 1.0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.72f),
+        label = "transportPressScale",
+    )
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (pressed) 0.18f else 0.0f,
+        animationSpec = tween(durationMillis = if (pressed) 80 else 180),
+        label = "transportPressBg",
+    )
+    Box(
+        modifier = Modifier
+            .size(size)
+            .scale(pressScale)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = pressAlpha))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
     }
 }
 
@@ -1865,7 +2087,7 @@ private fun PermissionCard(onRequestPermission: () -> Unit, onPickFile: () -> Un
 }
 
 @Composable
-private fun ArtworkBox(bitmap: Bitmap?, size: Dp, corner: Dp) {
+internal fun ArtworkBox(bitmap: Bitmap?, size: Dp, corner: Dp) {
     Box(
         modifier = Modifier
             .size(size)

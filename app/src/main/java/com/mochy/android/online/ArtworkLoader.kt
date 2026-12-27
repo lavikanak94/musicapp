@@ -12,9 +12,10 @@ import java.net.URL
 import java.security.MessageDigest
 
 object ArtworkLoader {
-    private val cache = object : LruCache<String, Bitmap>(28 * 1024) {
+    private val cache = object : LruCache<String, Bitmap>(32 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
+
     @Volatile
     private var diskDir: File? = null
 
@@ -24,7 +25,13 @@ object ArtworkLoader {
         }
     }
 
-    fun getMemoryCached(url: String): Bitmap? = if (url.isBlank()) null else cache.get(url)
+    private fun cacheKey(url: String, maxDimPx: Int): String = "$maxDimPx|$url"
+
+    fun getMemoryCached(url: String, maxDimPx: Int = 544): Bitmap? {
+        if (url.isBlank()) return null
+        return cache.get(cacheKey(url, maxDimPx))
+            ?: if (maxDimPx < 544) cache.get(cacheKey(url, 544)) else null
+    }
 
     fun cacheSizeBytes(): Long = diskDir?.listFiles()?.sumOf { it.length() } ?: 0L
 
@@ -33,16 +40,16 @@ object ArtworkLoader {
         diskDir?.listFiles()?.forEach { runCatching { it.delete() } }
     }
 
-    suspend fun load(url: String): Bitmap? {
+    suspend fun load(url: String, maxDimPx: Int = 544): Bitmap? {
         if (url.isBlank()) return null
-        cache.get(url)?.let { return it }
+        getMemoryCached(url, maxDimPx)?.let { return it }
         return withContext(Dispatchers.IO) {
             val file = diskFile(url)
             if (file != null && file.exists() && file.length() > 0L) {
                 runCatching {
-                    val bmp = BitmapFactory.decodeFile(file.absolutePath)
+                    val bmp = decodeDownscaled(file.readBytes(), maxDimPx)
                     if (bmp != null) {
-                        cache.put(url, bmp)
+                        cache.put(cacheKey(url, maxDimPx), bmp)
                         return@withContext bmp
                     }
                 }
@@ -55,11 +62,11 @@ object ArtworkLoader {
                 }
                 if (conn.responseCode !in 200..299) return@withContext null
                 val bytes = conn.inputStream.use { it.readBytes() }
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
-                cache.put(url, bmp)
                 if (file != null) {
                     runCatching { file.writeBytes(bytes) }
                 }
+                val bmp = decodeDownscaled(bytes, maxDimPx) ?: return@withContext null
+                cache.put(cacheKey(url, maxDimPx), bmp)
                 bmp
             } catch (_: Throwable) {
                 null
@@ -67,6 +74,19 @@ object ArtworkLoader {
                 conn?.disconnect()
             }
         }
+    }
+
+    private fun decodeDownscaled(bytes: ByteArray, maxDimPx: Int): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxSide > 0 && maxSide / sample > maxDimPx * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
     private fun diskFile(url: String): File? {

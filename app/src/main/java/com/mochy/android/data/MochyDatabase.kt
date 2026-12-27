@@ -325,8 +325,17 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
                 return null
             }
             val parsed = if (found && payload.isNotEmpty()) {
-                if (fmt == "lyricsplus") LrcParser.parseLyricsPlusJson(payload, source = source)
-                else LrcParser.parse(payload, source = source)
+                val (cleanSource, curator, songId, curatorId) = decodeSourceMeta(source)
+                val base = if (fmt == "lyricsplus") {
+                    LrcParser.parseLyricsPlusJson(payload, source = cleanSource)
+                } else {
+                    LrcParser.parse(payload, source = cleanSource)
+                }
+                base.copy(
+                    curator = curator.ifEmpty { base.curator },
+                    unisonSongId = songId.ifEmpty { base.unisonSongId },
+                    unisonCuratorId = curatorId.ifEmpty { base.unisonCuratorId },
+                )
             } else null
             return CachedLyricsEntry(found = found, lyrics = parsed, offsetMs = offset, expiresAtMs = expires)
         }
@@ -362,15 +371,25 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         }
     }
 
-    fun saveLyricsCache(cacheKey: String, found: Boolean, rawFormat: String, source: String, rawPayload: String) {
+    fun saveLyricsCache(
+        cacheKey: String,
+        found: Boolean,
+        rawFormat: String,
+        source: String,
+        rawPayload: String,
+        curator: String = "",
+        unisonSongId: String = "",
+        unisonCuratorId: String = "",
+    ) {
         val existingOffset = getLyricOffset(cacheKey)
         val now = System.currentTimeMillis()
         val expires = if (found) now + 30L * 24 * 60 * 60 * 1000 else now + 7L * 24 * 60 * 60 * 1000
+        val storedSource = encodeSourceMeta(source, curator, unisonSongId, unisonCuratorId)
         val cv = ContentValues().apply {
             put("cache_key", cacheKey)
             put("found", if (found) 1 else 0)
             put("raw_format", rawFormat)
-            put("source", source)
+            put("source", storedSource)
             put("raw_payload", rawPayload)
             put("offset_ms", existingOffset)
             put("fetched_at", now)
@@ -390,6 +409,34 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
     }
 
     companion object {
+        private data class DecodedSourceMeta(
+            val source: String,
+            val curator: String,
+            val songId: String,
+            val curatorId: String,
+        )
+
+        private fun encodeSourceMeta(source: String, curator: String, songId: String, curatorId: String): String {
+            if (curator.isEmpty() && songId.isEmpty() && curatorId.isEmpty()) return source
+            return JSONObject().apply {
+                put("s", source)
+                if (curator.isNotEmpty()) put("c", curator)
+                if (songId.isNotEmpty()) put("id", songId)
+                if (curatorId.isNotEmpty()) put("cid", curatorId)
+            }.toString()
+        }
+
+        private fun decodeSourceMeta(raw: String): DecodedSourceMeta {
+            if (!raw.startsWith("{")) return DecodedSourceMeta(raw, "", "", "")
+            val o = runCatching { JSONObject(raw) }.getOrNull() ?: return DecodedSourceMeta(raw, "", "", "")
+            return DecodedSourceMeta(
+                source = o.optString("s", raw),
+                curator = o.optString("c"),
+                songId = o.optString("id"),
+                curatorId = o.optString("cid"),
+            )
+        }
+
         fun trackKey(t: Track): String =
             if (t.isOnline && t.ytVideoId.isNotEmpty()) "yt:${t.ytVideoId}"
             else "loc:${t.uriString}"

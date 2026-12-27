@@ -47,8 +47,6 @@ object LrcParser {
         val arr = root.optJSONArray("lyrics")
             ?: return ParsedLyrics(emptyList(), isSynced = false, isWordSynced = false, source = source)
 
-        // Lock first appearing singer to left, second singer to right (consistent duet alignment).
-        var primarySinger = ""
         val lines = mutableListOf<LyricLine>()
         var anyWords = false
 
@@ -62,8 +60,6 @@ object LrcParser {
 
             val el = obj.optJSONObject("element")
             val singer = el?.optString("singer").orEmpty().ifEmpty { el?.optString("agent").orEmpty() }
-            if (singer.isNotEmpty() && primarySinger.isEmpty()) primarySinger = singer
-            val isRight = singer.isNotEmpty() && singer != primarySinger && singer != "v1"
             val isBgLine = el?.optBoolean("isBackground", false) == true
 
             val words = mutableListOf<LyricWord>()
@@ -100,20 +96,21 @@ object LrcParser {
                     endMs = lineEnd,
                     text = fullText,
                     words = words,
-                    isDuetRight = isRight,
+                    agent = singer,
                     backgroundText = bgText,
                     backgroundWords = bgWords,
                 )
             }
         }
 
-        val sorted = extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs })
+        val sorted = assignSecondaryAgents(extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs }))
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
             isWordSynced = anyWords && (isWordType || sorted.any { it.words.size > 1 || it.backgroundWords.size > 1 }),
             isOfficialTtml = officialApple && anyWords,
             source = if (officialApple) "LyricsPlus • Apple" else source,
+            formatTag = if (anyWords && (isWordType || sorted.any { it.words.size > 1 })) "Word" else "LRC",
             songWriters = writers,
         )
     }
@@ -127,21 +124,53 @@ object LrcParser {
             factory.newDocumentBuilder().parse(InputSource(StringReader(xml)))
         }.getOrNull() ?: return parseTtmlFallbackRegex(xml, source)
 
-        var primaryAgent = ""
+        val agentTypes = mutableMapOf<String, String>()
+        val agentNodes = doc.getElementsByTagName("ttm:agent")
+        for (aIdx in 0 until agentNodes.length) {
+            val el = agentNodes.item(aIdx) as? Element ?: continue
+            val id = el.getAttribute("xml:id").ifEmpty { el.getAttribute("id") }.trim().lowercase()
+            val type = el.getAttribute("type").trim().lowercase()
+            if (id.isNotEmpty() && type.isNotEmpty()) agentTypes[id] = type
+        }
+
+        val songWriters = mutableListOf<String>()
+        fun addWriters(raw: String) {
+            for (part in raw.split(",", "&", ";")) {
+                val clean = part.trim()
+                if (clean.isNotEmpty() && !songWriters.any { it.equals(clean, ignoreCase = true) }) {
+                    songWriters += clean
+                }
+            }
+        }
+        for (tagName in listOf("songwriter", "writer")) {
+            val wNodes = doc.getElementsByTagName(tagName)
+            for (wi in 0 until wNodes.length) {
+                addWriters(wNodes.item(wi)?.textContent.orEmpty())
+            }
+        }
+
+        val hasAppleNs = xml.contains("music.apple.com/lyric-ttml-internal", ignoreCase = true) ||
+            xml.contains("composer.betterlyrics.org/ttml", ignoreCase = true)
         val lines = mutableListOf<LyricLine>()
         var anyWords = false
 
         val pNodes = doc.getElementsByTagName("p")
         for (i in 0 until pNodes.length) {
             val pEl = pNodes.item(i) as? Element ?: continue
-            val pStart = parseTtmlTime(pEl.getAttribute("begin")) ?: continue
+            val pBeginAttr = pEl.getAttribute("begin")
+            val pStart = parseTtmlTime(pBeginAttr)
+            if (pStart == null) {
+                val plainCredit = pEl.textContent.orEmpty().trim()
+                val cm = Regex("""^(?:written\s+by|songwriters?|credits)\s*:\s*(.+)$""", RegexOption.IGNORE_CASE)
+                    .matchEntire(plainCredit)
+                if (cm != null) addWriters(cm.groupValues[1])
+                continue
+            }
             val pEnd = parseTtmlTime(pEl.getAttribute("end")) ?: (pStart + 3_000L)
-            val agent = pEl.getAttribute("ttm:agent").ifEmpty { pEl.getAttribute("agent") }
+            val agent = pEl.getAttribute("ttm:agent").ifEmpty { pEl.getAttribute("agent") }.trim()
             val pRole = pEl.getAttribute("ttm:role").ifEmpty { pEl.getAttribute("role") }.lowercase()
             if (pRole == "x-translation" || pRole == "x-roman") continue
 
-            if (agent.isNotEmpty() && agent != "v1000" && primaryAgent.isEmpty()) primaryAgent = agent
-            val isRight = agent.isNotEmpty() && agent != "v1000" && agent != primaryAgent && agent != "v1"
             val pBg = pRole == "x-bg"
 
             val leadWords = mutableListOf<LyricWord>()
@@ -208,15 +237,15 @@ object LrcParser {
 
             fun stripBgParens(words: List<LyricWord>): List<LyricWord> {
                 if (words.isEmpty()) return words
-                val out = words.toMutableList()
-                val first = out.first()
-                if (first.text.startsWith("(")) out[0] = first.copy(text = first.text.removePrefix("("))
-                val lastIdx = out.lastIndex
-                val last = out[lastIdx]
-                val trailing = if (last.text.endsWith(" ")) " " else ""
-                val core = last.text.trimEnd()
-                if (core.endsWith(")")) out[lastIdx] = last.copy(text = core.removeSuffix(")") + trailing)
-                return out.filter { it.text.isNotEmpty() }
+                // Strip parenthetical wrappers cleanly per-token matching Desktop stripBracketsFromWords,
+                // so multi-group spans like "(C'mon!) (All night)" become "C'mon! All night".
+                return words.mapNotNull { w ->
+                    val trail = if (w.text.endsWith(" ")) " " else ""
+                    val core = w.text.trimEnd()
+                        .replace(Regex("^[\\(\\)（）\\[\\]]+"), "")
+                        .replace(Regex("[\\(\\)（）\\[\\]]+$"), "")
+                    if (core.isEmpty()) null else w.copy(text = core + trail)
+                }
             }
 
             val cleanBgWords = stripBgParens(bgWords)
@@ -242,20 +271,22 @@ object LrcParser {
                     endMs = pEnd,
                     text = fullText,
                     words = leadWords,
-                    isDuetRight = isRight,
+                    agent = agent,
                     backgroundText = bgText,
                     backgroundWords = cleanBgWords,
                 )
             }
         }
 
-        val sorted = extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs })
+        val sorted = assignSecondaryAgents(extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs }), agentTypes)
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
             isWordSynced = anyWords,
-            isOfficialTtml = anyWords,
+            isOfficialTtml = anyWords && (hasAppleNs || sorted.any { it.words.size > 1 || it.backgroundWords.isNotEmpty() }),
             source = source,
+            formatTag = if (anyWords) "TTML" else "LRC",
+            songWriters = songWriters,
         )
     }
 
@@ -264,7 +295,6 @@ object LrcParser {
         val spanRegex = Regex("""<span\b([^>]*)>(.*?)</span>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val attrRegex = Regex("""([\w:-]+)="([^"]*)"""")
 
-        var primaryAgent = ""
         val lines = mutableListOf<LyricLine>()
         var anyWords = false
 
@@ -273,9 +303,7 @@ object LrcParser {
             val inner = pm.groupValues[2]
             val pStart = parseTtmlTime(attrs["begin"].orEmpty()) ?: continue
             val pEnd = parseTtmlTime(attrs["end"].orEmpty()) ?: (pStart + 3000L)
-            val agent = attrs["ttm:agent"].orEmpty().ifEmpty { attrs["agent"].orEmpty() }
-            if (agent.isNotEmpty() && primaryAgent.isEmpty()) primaryAgent = agent
-            val isRight = agent.isNotEmpty() && agent != primaryAgent && agent != "v1"
+            val agent = attrs["ttm:agent"].orEmpty().ifEmpty { attrs["agent"].orEmpty() }.trim()
 
             val mainWords = mutableListOf<LyricWord>()
             val bgWords = mutableListOf<LyricWord>()
@@ -313,13 +341,13 @@ object LrcParser {
                 endMs = pEnd,
                 text = fullText,
                 words = mainWords,
-                isDuetRight = isRight,
+                agent = agent,
                 backgroundText = bgText,
                 backgroundWords = bgWords,
             )
         }
 
-        val sorted = extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs })
+        val sorted = assignSecondaryAgents(extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs }))
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
@@ -385,7 +413,13 @@ object LrcParser {
                 }
             }
             val finalized = extractParenthesizedBackgroundVocals(sorted)
-            return ParsedLyrics(finalized, isSynced = true, isWordSynced = anyWordTiming, source = source)
+            return ParsedLyrics(
+                finalized,
+                isSynced = true,
+                isWordSynced = anyWordTiming,
+                source = source,
+                formatTag = if (anyWordTiming) "Word" else "LRC",
+            )
         }
 
         return ParsedLyrics(
@@ -393,6 +427,7 @@ object LrcParser {
             isSynced = false,
             isWordSynced = false,
             source = source,
+            formatTag = "Text",
         )
     }
 
@@ -505,6 +540,47 @@ object LrcParser {
             }
             line.copy(text = lead, backgroundText = backingClean)
         }
+    }
+
+    /**
+     * Exact port of desktop LyricsParser.cpp assignSecondaryAgents() (handles v1000 group, v2/other,
+     * v2-opens-first, and 85%+ solo-mistagged mirror back to left).
+     */
+    private fun assignSecondaryAgents(
+        lines: List<LyricLine>,
+        agentTypes: Map<String, String> = emptyMap(),
+    ): List<LyricLine> {
+        var firstPersonAgent = ""
+        var placed = 0
+        var rightCount = 0
+        val mapped = lines.map { line ->
+            if (line.agent.isEmpty()) return@map line
+            val key = line.agent.lowercase()
+            val type = agentTypes[key] ?: when {
+                key == "v1000" || key.contains("group") -> "group"
+                key == "v2000" || key == "v2" || key.endsWith("2") -> "other"
+                else -> "person"
+            }
+            if (type == "group") {
+                placed++
+                return@map line.copy(isDuetRight = false)
+            }
+            val isRight = if (type == "other" || key == "v2000") {
+                true
+            } else {
+                if (firstPersonAgent.isEmpty()) firstPersonAgent = line.agent
+                !line.agent.equals(firstPersonAgent, ignoreCase = true)
+            }
+            placed++
+            if (isRight) rightCount++
+            line.copy(isDuetRight = isRight)
+        }
+        if (placed >= 3 && rightCount * 100 >= placed * 85) {
+            return mapped.map { line ->
+                if (line.agent.isEmpty()) line else line.copy(isDuetRight = !line.isDuetRight)
+            }
+        }
+        return mapped
     }
 
     fun activeLineIndex(lyrics: ParsedLyrics?, positionMs: Long): Int {

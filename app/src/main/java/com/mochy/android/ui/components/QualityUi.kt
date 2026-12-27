@@ -62,9 +62,9 @@ fun AudioQualityBadge(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(50))
-            .background(Color.White.copy(alpha = if (compact) 0.12f else 0.13f))
+            .background(Color.White.copy(alpha = if (compact) 0.12f else 0.14f))
             .clickable(onClick = onClick)
-            .padding(horizontal = if (compact) 7.dp else 10.dp, vertical = if (compact) 2.dp else 4.dp),
+            .padding(horizontal = if (compact) 7.dp else 10.dp, vertical = if (compact) 2.dp else 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
     ) {
@@ -83,7 +83,7 @@ fun AudioQualityBadge(
             color = Color.White.copy(alpha = 0.95f),
             fontFamily = InterFontFamily,
             fontWeight = FontWeight.SemiBold,
-            fontSize = if (compact) 10.sp else 11.sp,
+            fontSize = if (compact) 10.sp else 10.5.sp,
             maxLines = 1,
         )
     }

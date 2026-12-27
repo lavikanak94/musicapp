@@ -5,6 +5,7 @@ import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LyricLine
 import com.mochy.android.lyrics.LyricWord
 import com.mochy.android.lyrics.ParsedLyrics
+import com.mochy.android.lyrics.computeFrameSnapshot
 import com.mochy.android.lyrics.computeInterludes
 import com.mochy.android.lyrics.groupLexicalWords
 import com.mochy.android.lyrics.interludeStateAt
@@ -141,15 +142,16 @@ class ParityFixesTest {
         )
         val gaps = lyrics.computeInterludes()
         assertEquals(1, gaps.size)
-        // Intro dots active before firstMs - 340
+        // Intro dots scale steadily over intro duration and clear BEFORE line 0 enters (firstMs - 560)
         val intro = lyrics.interludeStateAt(5_000L, gaps)
         assertTrue(intro.active && intro.isIntro)
-        assertEquals(0.5f, intro.progress, 0.01f)
-        assertFalse(lyrics.interludeStateAt(9_800L, gaps).active)
-        // Mid-gap dots active and aligned to upcoming right speaker
-        val mid = lyrics.interludeStateAt(16_500L, gaps)
+        assertTrue(intro.progress in 0.45f..0.56f)
+        assertFalse(lyrics.interludeStateAt(9_500L, gaps).active)
+        // Mid-gap dots active, aligned to upcoming right speaker, and clear cleanly before next line
+        val mid = lyrics.interludeStateAt(16_200L, gaps)
         assertTrue(mid.active && !mid.isIntro && mid.nextIsSecondary)
-        assertEquals(0.5f, mid.progress, 0.01f)
+        assertTrue(mid.progress in 0.40f..0.60f)
+        assertFalse(lyrics.interludeStateAt(19_500L, gaps).active)
         // Short 1s pause never triggers dots
         assertFalse(lyrics.interludeStateAt(23_500L, gaps).active)
     }
@@ -210,9 +212,36 @@ class ParityFixesTest {
     }
 
     @Test
-    fun activeLyricAnchorsNearTopBelowHeader() {
+    fun activeLyricAnchorsNearDesktopFocalRatio() {
+        // Matches Desktop NowPlayingView.qml activeAnchorRatio = 0.34 (~34% down the lyrics viewport)
         val offset = computeLyricsTargetOffsetPx(1800)
-        assertTrue(offset in 280..360)
+        assertEquals(612, offset)
+    }
+
+    @Test
+    fun duetAlignmentHandlesV2BeforeV1() {
+        val lpJson = """
+            {
+              "type": "Word",
+              "metadata": {"source": "Apple Music"},
+              "lyrics": [
+                {
+                  "time": 1000, "duration": 1500, "text": "Secondary sings first",
+                  "element": {"singer": "v2"},
+                  "syllabus": [{"time": 1000, "duration": 1500, "text": "Secondary sings first"}]
+                },
+                {
+                  "time": 3000, "duration": 1500, "text": "Lead sings next",
+                  "element": {"singer": "v1"},
+                  "syllabus": [{"time": 3000, "duration": 1500, "text": "Lead sings next"}]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(lpJson)
+        assertEquals(2, parsed.lines.size)
+        assertTrue(parsed.lines[0].isDuetRight)
+        assertFalse(parsed.lines[1].isDuetRight)
     }
 
     @Test
@@ -281,5 +310,287 @@ class ParityFixesTest {
         assertEquals("Yeah, yeah, yeah", parsed.lines[1].text)
         assertEquals("let me hear you", parsed.lines[1].backgroundText)
         assertEquals(3, parsed.lines[1].backgroundWords.size)
+    }
+
+    @Test
+    fun streamClientHeadersMatchUrlOrigin() {
+        val vision = com.mochy.android.online.NewPipeStreamResolver.headersForUrlClient(
+            "https://rr3---sn.googlevideo.com/videoplayback?c=VISIONOS&itag=139",
+        )
+        assertTrue(vision.userAgent.contains("RealityDevice"))
+        assertEquals("", vision.origin)
+
+        val tv = com.mochy.android.online.NewPipeStreamResolver.headersForUrlClient(
+            "https://rr3---sn.googlevideo.com/videoplayback?c=TVHTML5&itag=251",
+        )
+        assertEquals(com.mochy.android.online.NewPipeStreamResolver.TV_SAMSUNG_UA, tv.userAgent)
+
+        val android = com.mochy.android.online.NewPipeStreamResolver.headersForUrlClient(
+            "https://rr3---sn.googlevideo.com/videoplayback?c=ANDROID&itag=140",
+        )
+        assertEquals(com.mochy.android.online.YouTubeMusicClient.ANDROID_PLAYER_UA, android.userAgent)
+    }
+
+    @Test
+    fun desktopFrameSnapshotSupportsLeadInAwakeningAndDualActiveDuetOverlap() {
+        val ttml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="0:10.000" end="0:14.000" ttm:agent="v1">
+                  <span begin="0:10.000" end="0:14.000">First line</span>
+                </p>
+                <p begin="0:12.500" end="0:15.500" ttm:agent="v2">
+                  <span begin="0:12.500" end="0:15.500">Overlapping reply</span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = com.mochy.android.lyrics.LrcParser.parseTtml(ttml, "TTML")
+        val gaps = parsed.computeInterludes()
+
+        // Pre-line awakening within 200 ms before enterMs (9700 - 200 .. 9700)
+        val snapAwake = parsed.computeFrameSnapshot(9600.0, "high", gaps, -1, false)
+        assertFalse(snapAwake.states[0].active)
+        assertTrue(snapAwake.states[0].awakening > 0.1f)
+
+        // At 12800 ms, BOTH overlapping duet lines stay active simultaneously (dual-active!)
+        val snapOverlap = parsed.computeFrameSnapshot(12800.0, "high", gaps, 0, false)
+        assertTrue(snapOverlap.states[0].active)
+        assertTrue(snapOverlap.states[1].active)
+        assertEquals(1, snapOverlap.anchorIndex)
+    }
+
+    @Test
+    fun soloistMistaggedAsV2MirrorsBackLeft() {
+        val lpJson = """
+            {
+              "type": "Word",
+              "metadata": {"source": "Apple Music"},
+              "lyrics": [
+                {"time": 1000, "duration": 1000, "text": "Line 1", "element": {"singer": "v2"}, "syllabus": [{"time": 1000, "duration": 1000, "text": "Line 1"}]},
+                {"time": 2000, "duration": 1000, "text": "Line 2", "element": {"singer": "v2"}, "syllabus": [{"time": 2000, "duration": 1000, "text": "Line 2"}]},
+                {"time": 3000, "duration": 1000, "text": "Line 3", "element": {"singer": "v2"}, "syllabus": [{"time": 3000, "duration": 1000, "text": "Line 3"}]}
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(lpJson)
+        assertEquals(3, parsed.lines.size)
+        assertTrue(parsed.lines.all { !it.isDuetRight })
+    }
+
+    @Test
+    fun ttmlParsesSongwritersMultiGroupBgAndUnisonBeatsVariant() {
+        val unisonTtml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+              <head><metadata>
+                <ttm:agent xml:id="v1" type="person"/>
+                <ttm:agent xml:id="v2000" type="other"/>
+                <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+                  <songwriters><songwriter>Dua Lipa</songwriter><songwriter>Sarah Hudson</songwriter></songwriters>
+                </iTunesMetadata>
+              </metadata></head>
+              <body><div>
+                <p begin="2:38.269" end="2:41.785" ttm:agent="v2000">
+                  <span begin="2:38.269" end="2:38.768">I</span> <span begin="2:38.768" end="2:40.605">need</span>
+                  <span ttm:role="x-bg"><span begin="2:39.124" end="2:39.895">(C'mon!)</span> <span begin="2:40.522" end="2:41.785">(All night)</span></span>
+                </p>
+                <p begin="3:11.268" end="3:14.860" ttm:agent="v2000">
+                  <span begin="3:11.268" end="3:11.813">You,</span> <span begin="3:12.460" end="3:13.338">moonlight</span>
+                  <span ttm:role="x-bg"><span begin="3:13.044" end="3:13.561">(You</span> <span begin="3:13.561" end="3:14.860">the moonlight)</span></span>
+                </p>
+                <p begin="3:19.881" end="3:20.777" ttm:agent="v1">
+                  <span begin="3:19.881" end="3:20.777">I'm levitating</span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = com.mochy.android.lyrics.LrcParser.parseTtml(unisonTtml, "Unison")
+            .copy(curator = "MenCodeGhost", unisonSongId = "26473", unisonCuratorId = "MenCodeGhost")
+        assertEquals("TTML", parsed.formatTag)
+        assertEquals(listOf("Dua Lipa", "Sarah Hudson"), parsed.songWriters)
+        assertEquals("C'mon! All night", parsed.lines[0].backgroundText)
+        assertEquals("You the moonlight", parsed.lines[1].backgroundText)
+        assertTrue(parsed.lines[0].isDuetRight)
+        assertTrue(parsed.lines[1].isDuetRight)
+        assertFalse(parsed.lines[2].isDuetRight)
+
+        val betterVariant = com.mochy.android.lyrics.LrcParser.parseTtml(
+            unisonTtml.replace("v2000", "v1").replace("<songwriter>Dua Lipa</songwriter>", ""),
+            "BetterLyrics • Apple",
+        )
+        assertTrue(
+            com.mochy.android.lyrics.LyricsRepository.rankScore(parsed) >
+                com.mochy.android.lyrics.LyricsRepository.rankScore(betterVariant),
+        )
+    }
+
+    @Test
+    fun directStreamParserExcludesDrcAndRanksOpusHighest() {
+        val playerJson = """
+            {
+              "playabilityStatus": {"status": "OK"},
+              "videoDetails": {"lengthSeconds": "203"},
+              "streamingData": {
+                "adaptiveFormats": [
+                  {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "averageBitrate": 132000, "xtags": "drc=1", "url": "https://example.com/drc"},
+                  {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "averageBitrate": 129000, "url": "https://example.com/aac"},
+                  {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "averageBitrate": 135000, "url": "https://example.com/opus"}
+                ]
+              }
+            }
+        """.trimIndent()
+        val streams = YouTubeMusicClient.parseDirectAudioStreams(playerJson, "UA")
+        assertEquals(2, streams.size)
+        assertEquals("https://example.com/opus", streams[0].url)
+        assertEquals("audio/webm", streams[0].mimeType)
+    }
+
+    @Test
+    fun queueReorderAdjustsCurrentIndexAndPreservesItems() {
+        val tracks = (0..4).map { i ->
+            com.mochy.android.data.Track(
+                id = i.toLong() + 1L,
+                uriString = "file:///music/track_$i.flac",
+                title = "Track $i",
+                artist = "Artist",
+                album = "Album",
+                durationMs = 180_000L,
+                mimeType = "audio/flac",
+                sizeBytes = 10_000_000L,
+            )
+        }
+        // Moving track after current index past another upcoming track leaves currentIndex intact.
+        val (q1, cur1) = com.mochy.android.playback.QueueLogic.moveItem(tracks, currentIndex = 0, fromIndex = 1, toIndex = 3)
+        assertEquals(0, cur1)
+        assertEquals(listOf("Track 0", "Track 2", "Track 3", "Track 1", "Track 4"), q1.map { it.title })
+
+        // Moving an item from after currentIndex to before currentIndex shifts currentIndex +1.
+        val (q2, cur2) = com.mochy.android.playback.QueueLogic.moveItem(tracks, currentIndex = 2, fromIndex = 4, toIndex = 1)
+        assertEquals(3, cur2)
+        assertEquals("Track 2", q2[cur2].title)
+
+        // Moving current track updates currentIndex directly to target.
+        val (q3, cur3) = com.mochy.android.playback.QueueLogic.moveItem(tracks, currentIndex = 2, fromIndex = 2, toIndex = 4)
+        assertEquals(4, cur3)
+        assertEquals("Track 2", q3[cur3].title)
+    }
+
+    @Test
+    fun backNavigationRoutesThroughOverlaysNowPlayingTabsBeforeBackground() {
+        // 1. Overlays / dialogs close first
+        assertEquals(
+            com.mochy.android.ui.BackAction.CLOSE_QUALITY_DIALOG,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(qualityDialogOpen = true, nowPlayingOpen = true, nowPlayingPage = "lyrics", activeTab = 1),
+            ),
+        )
+        // 2. Now Playing Lyrics -> Now Playing Artwork -> underlying tab
+        assertEquals(
+            com.mochy.android.ui.BackAction.CLOSE_NP_SUBPAGE,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(nowPlayingOpen = true, nowPlayingPage = "lyrics", activeTab = 1),
+            ),
+        )
+        assertEquals(
+            com.mochy.android.ui.BackAction.CLOSE_NOW_PLAYING,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(nowPlayingOpen = true, nowPlayingPage = "artwork", activeTab = 1),
+            ),
+        )
+        // 3. Playlist detail -> Search query -> non-Home tab -> Home -> background
+        assertEquals(
+            com.mochy.android.ui.BackAction.CLOSE_ONLINE_PLAYLIST,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(hasOpenOnlinePlaylist = true, activeTab = 2),
+            ),
+        )
+        assertEquals(
+            com.mochy.android.ui.BackAction.CLEAR_SEARCH_QUERY,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(activeTab = 1, searchQuery = "sao paulo"),
+            ),
+        )
+        assertEquals(
+            com.mochy.android.ui.BackAction.SWITCH_TO_HOME,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(activeTab = 1, searchQuery = ""),
+            ),
+        )
+        assertEquals(
+            com.mochy.android.ui.BackAction.MOVE_TO_BACKGROUND,
+            com.mochy.android.ui.resolveBackAction(
+                com.mochy.android.ui.BackNavSnapshot(activeTab = 0),
+            ),
+        )
+    }
+
+    @Test
+    fun streamRecoveryPreservesPositionAndBlocksLowBitrateCollapse() {
+        val raw = listOf(
+            com.mochy.android.online.ResolvedStream("https://example.com/251", "audio/webm", 139_000, "UA", 302_000L),
+            com.mochy.android.online.ResolvedStream("https://example.com/140", "audio/mp4", 129_000, "UA", 302_000L),
+            com.mochy.android.online.ResolvedStream("https://example.com/250", "audio/webm", 52_000, "UA", 302_000L),
+            com.mochy.android.online.ResolvedStream("https://example.com/249", "audio/webm", 35_000, "UA", 302_000L),
+            com.mochy.android.online.ResolvedStream("https://example.com/599", "audio/mp4", 30_000, "UA", 302_000L),
+        )
+        // Default mode drops sub-80 kbps junk streams cleanly
+        val usable = com.mochy.android.online.StreamRecovery.selectUsableStreams(raw, allowLowBandwidthFallback = false)
+        assertEquals(listOf(139_000, 129_000), usable.map { it.bitrateBps })
+
+        // Re-resolved recovery picks same peak codec (Opus) cleanly
+        val picked = com.mochy.android.online.StreamRecovery.pickRecoveryStream(raw, preferredMime = "audio/webm")
+        assertEquals(139_000, picked?.bitrateBps)
+
+        // Low-only list is refused unless low-bandwidth mode is explicitly enabled
+        val lowOnly = raw.filter { it.bitrateBps < 80_000 }
+        assertEquals(0, com.mochy.android.online.StreamRecovery.selectUsableStreams(lowOnly, allowLowBandwidthFallback = false).size)
+        assertEquals(3, com.mochy.android.online.StreamRecovery.selectUsableStreams(lowOnly, allowLowBandwidthFallback = true).size)
+
+        // Saved pre-error position is preserved even if ExoPlayer resets currentPosition to 0 at error time
+        assertEquals(
+            77_400L,
+            com.mochy.android.online.StreamRecovery.computeRecoveryPositionMs(reportedPosMs = 0L, lastValidPosMs = 77_400L, durationMs = 302_000L),
+        )
+        assertTrue(com.mochy.android.online.StreamRecovery.shouldRecoverPrematureEnd(77_400L, 302_000L, isOnline = true, retryCount = 0))
+        assertFalse(com.mochy.android.online.StreamRecovery.shouldRecoverPrematureEnd(299_000L, 302_000L, isOnline = true, retryCount = 0))
+    }
+
+    @Test
+    fun orphanGroupPairingKeepsShortTrailingWordWithPrecedingWord() {
+        val groups = listOf("I ", "love ", "it ", "when ", "you ", "turn ", "me ", "on")
+            .mapIndexed { idx, txt ->
+                com.mochy.android.lyrics.WordGroup(
+                    listOf(com.mochy.android.lyrics.LyricWord(txt, idx * 200L, (idx + 1) * 200L)),
+                )
+            }
+        val clusters = com.mochy.android.lyrics.pairTrailingOrphanGroups(groups)
+        assertEquals(7, clusters.size)
+        assertEquals("me on", clusters.last().joinToString("") { it.syllables.joinToString("") { s -> s.text } })
+        assertEquals(
+            "So now I gotta turn it\u00A0on",
+            com.mochy.android.lyrics.preventTrailingOrphanText("So now I gotta turn it on"),
+        )
+        assertEquals(
+            "I love it when you turn me\u00A0on?",
+            com.mochy.android.lyrics.preventTrailingOrphanText("I love it when you turn me on?"),
+        )
+    }
+
+    @Test
+    fun lyricsCacheKeyUsesV5AndPreservesV4LegacyFallback() {
+        val track = Track(
+            id = 1001L,
+            uriString = "",
+            title = "São Paulo (feat. Anitta)",
+            artist = "The Weeknd, Anitta",
+            album = "Hurry Up Tomorrow",
+            durationMs = 302_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = "test_sao_paulo",
+            isOnline = true,
+        )
+        assertEquals("v5|the weeknd|são paulo|302", com.mochy.android.lyrics.LyricsRepository.cacheKey(track))
+        assertEquals("v4|the weeknd|são paulo|302", com.mochy.android.lyrics.LyricsRepository.legacyCacheKey(track))
     }
 }

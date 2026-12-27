@@ -31,6 +31,7 @@ import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.OnlineShelf
 import com.mochy.android.online.ResolvedStream
+import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.AudioDspBridge
@@ -135,6 +136,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var streamCandidates: List<ResolvedStream> = emptyList()
     private var streamAttemptIndex: Int = 0
     private var triedInnerTubeFallback: Boolean = false
+    private var streamRetryCount: Int = 0
+    private var lastValidPositionMs: Long = 0L
     private var lastQueueSaveMs: Long = 0L
     private var automixContinuation: String = ""
     private var automixSeedVideoId: String = ""
@@ -164,37 +167,39 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 else -> playbackState.toString()
             }
             Log.i(TAG, "playbackState=$label pos=${controller?.currentPosition ?: 0} dur=${controller?.duration ?: 0}")
-            if (ended) handleTrackEnded()
+            if (ended) {
+                val curTrack = _state.value.currentTrack
+                val savedPos = StreamRecovery.computeRecoveryPositionMs(
+                    reportedPosMs = controller?.currentPosition ?: 0L,
+                    lastValidPosMs = lastValidPositionMs,
+                    durationMs = curTrack?.durationMs ?: 0L,
+                )
+                if (curTrack != null && StreamRecovery.shouldRecoverPrematureEnd(
+                        positionMs = savedPos,
+                        durationMs = curTrack.durationMs,
+                        isOnline = curTrack.isOnline,
+                        retryCount = streamRetryCount,
+                    )
+                ) {
+                    recoverOnlineStreamAtPosition(curTrack, reason = "PREMATURE_EOF", savedPos = savedPos)
+                } else {
+                    handleTrackEnded()
+                }
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
             Log.e(TAG, "Playback error: ${error.errorCodeName} ${error.message}")
             val curTrack = _state.value.currentTrack
-            if (curTrack != null && curTrack.isOnline && streamAttemptIndex + 1 < streamCandidates.size) {
-                streamAttemptIndex++
-                val nextStream = streamCandidates[streamAttemptIndex]
-                Log.w(TAG, "Retrying backup stream #${streamAttemptIndex + 1}/${streamCandidates.size} mime=${nextStream.mimeType} kbps=${nextStream.bitrateBps / 1000}")
-                startResolvedStream(curTrack, nextStream)
-                return
-            }
-            if (curTrack != null && curTrack.isOnline && !triedInnerTubeFallback) {
-                triedInnerTubeFallback = true
-                Log.w(TAG, "Falling back to direct InnerTube player resolution for vid=${curTrack.ytVideoId}")
-                streamJob?.cancel()
-                streamJob = viewModelScope.launch {
-                    _state.update { it.copy(isResolvingStream = true) }
-                    val fallback = YouTubeMusicClient.resolveVerifiedAudioStreams(curTrack.ytVideoId)
-                    if (trackKey(_state.value.currentTrack) != trackKey(curTrack)) return@launch
-                    if (fallback.isNotEmpty()) {
-                        streamCandidates = fallback
-                        streamAttemptIndex = 0
-                        startResolvedStream(curTrack, fallback.first())
-                    } else {
-                        _state.update { it.copy(isResolvingStream = false) }
-                        showTransientError("Playback failed (${error.errorCodeName.replace("ERROR_CODE_", "")}). Tap Retry or pick another track.")
-                    }
+            if (curTrack != null && curTrack.isOnline) {
+                val savedPos = StreamRecovery.computeRecoveryPositionMs(
+                    reportedPosMs = controller?.currentPosition ?: 0L,
+                    lastValidPosMs = lastValidPositionMs,
+                    durationMs = curTrack.durationMs,
+                )
+                if (recoverOnlineStreamAtPosition(curTrack, reason = error.errorCodeName, savedPos = savedPos)) {
+                    return
                 }
-                return
             }
             showTransientError("Playback failed (${error.errorCodeName.replace("ERROR_CODE_", "")}). Tap Retry or pick another track.")
         }
@@ -205,6 +210,35 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             val idx = _state.value.queue.indexOfFirst { it.id == track.id }.takeIf { it >= 0 } ?: _state.value.queueIndex
             _state.update { it.copy(queueIndex = idx) }
             activateTrackMetadata(track)
+        }
+
+        override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+            val cur = _state.value.currentTrack ?: return
+            for (group in tracks.groups) {
+                if (!group.isSelected || group.type != androidx.media3.common.C.TRACK_TYPE_AUDIO) continue
+                for (i in 0 until group.length) {
+                    if (!group.isTrackSelected(i)) continue
+                    val fmt = group.getTrackFormat(i)
+                    val realBps = when {
+                        fmt.averageBitrate > 0 -> fmt.averageBitrate
+                        fmt.bitrate > 0 -> fmt.bitrate
+                        else -> 0
+                    }
+                    val realHz = fmt.sampleRate.takeIf { it > 0 } ?: cur.sampleRateHz
+                    val realMime = fmt.sampleMimeType?.takeIf { it.isNotEmpty() } ?: cur.mimeType
+                    if (realBps > 0 && (cur.bitrateBps <= 0 || cur.isOnline)) {
+                        val updated = cur.copy(
+                            bitrateBps = if (realBps > 0) realBps else cur.bitrateBps,
+                            sampleRateHz = realHz,
+                            mimeType = realMime,
+                        )
+                        _state.update { stateNow ->
+                            if (trackKey(stateNow.currentTrack) == trackKey(cur)) stateNow.copy(currentTrack = updated) else stateNow
+                        }
+                    }
+                    return
+                }
+            }
         }
     }
 
@@ -374,6 +408,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 val c = controller
                 if (c != null && c.currentMediaItem != null) {
                     val pos = c.currentPosition.coerceAtLeast(0L)
+                    if (pos > 0L && c.playbackState == Player.STATE_READY) {
+                        lastValidPositionMs = pos
+                    }
                     val dur = c.duration.takeIf { it > 0L } ?: _state.value.currentTrack?.durationMs ?: 0L
                     _positionMs.value = pos
                     val cur = _state.value
@@ -543,6 +580,34 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 else -> cur.queueIndex.coerceAtMost(q.lastIndex)
             }
             cur.copy(queue = q, queueIndex = newIdx)
+        }
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val before = _state.value
+        if (fromIndex !in before.queue.indices || toIndex !in before.queue.indices || fromIndex == toIndex) return
+        val movedTrack = before.queue[fromIndex]
+        val (updatedQueue, updatedIdx) = QueueLogic.moveItem(before.queue, before.queueIndex, fromIndex, toIndex)
+
+        _state.update { cur ->
+            val (q, idx) = QueueLogic.moveItem(cur.queue, cur.queueIndex, fromIndex, toIndex)
+            cur.copy(queue = q, queueIndex = idx)
+        }
+
+        val c = controller
+        val curTrack = before.currentTrack
+        if (c != null && curTrack != null && !curTrack.isOnline &&
+            c.mediaItemCount == before.queue.size &&
+            fromIndex < c.mediaItemCount && toIndex < c.mediaItemCount &&
+            c.getMediaItemAt(fromIndex).mediaId == movedTrack.id.toString()
+        ) {
+            c.moveMediaItem(fromIndex, toIndex)
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            if (updatedQueue.isNotEmpty()) {
+                db.saveQueueState(updatedQueue, updatedIdx, _positionMs.value)
+            }
         }
     }
 
@@ -726,6 +791,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
         dismissError()
         _positionMs.value = 0L
+        lastValidPositionMs = 0L
+        streamRetryCount = 0
         _state.update { it.copy(queue = tracks, queueIndex = safeIndex, isEnded = false, isResolvingStream = false) }
         c.setMediaItems(items, safeIndex, 0L)
         c.prepare()
@@ -739,6 +806,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         streamCandidates = emptyList()
         streamAttemptIndex = 0
         triedInnerTubeFallback = false
+        streamRetryCount = 0
+        lastValidPositionMs = 0L
         dismissError()
         _positionMs.value = 0L
         _state.update {
@@ -751,26 +820,87 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         activateTrackMetadata(track)
+        val allowLowBw = settingsStore.settings.value.allowLowBandwidthFallback
         streamJob = viewModelScope.launch {
-            val primary = NewPipeStreamResolver.resolveAudioStreams(track.ytVideoId)
+            val primaryRaw = NewPipeStreamResolver.resolveAudioStreams(track.ytVideoId)
+            val primary = StreamRecovery.selectUsableStreams(primaryRaw, allowLowBw)
             val candidates = if (primary.isNotEmpty()) {
                 primary
             } else {
                 triedInnerTubeFallback = true
-                YouTubeMusicClient.resolveVerifiedAudioStreams(track.ytVideoId)
+                StreamRecovery.selectUsableStreams(
+                    YouTubeMusicClient.resolveVerifiedAudioStreams(track.ytVideoId),
+                    allowLowBw,
+                )
             }
+            if (trackKey(_state.value.currentTrack) != trackKey(track)) return@launch
             if (candidates.isEmpty()) {
                 _state.update { it.copy(isResolvingStream = false) }
-                showTransientError("No playable stream found for \"${track.title}\".")
+                showTransientError("No high-quality stream found for \"${track.title}\".")
                 return@launch
             }
             streamCandidates = candidates
             streamAttemptIndex = 0
-            startResolvedStream(track, candidates.first())
+            startResolvedStream(track, candidates.first(), resumePositionMs = 0L)
         }
     }
 
-    private fun startResolvedStream(track: Track, stream: ResolvedStream) {
+    private fun recoverOnlineStreamAtPosition(
+        curTrack: Track,
+        reason: String,
+        savedPos: Long,
+    ): Boolean {
+        if (streamRetryCount >= StreamRecovery.MAX_STREAM_RETRIES) {
+            Log.w(TAG, "[stream-guard] exhausted vid=${curTrack.ytVideoId} savedPosMs=$savedPos reason=$reason")
+            return false
+        }
+        streamRetryCount++
+        val attempt = streamRetryCount
+        val allowLowBw = settingsStore.settings.value.allowLowBandwidthFallback
+        Log.w(TAG, "[stream-guard] trigger=$reason vid=${curTrack.ytVideoId} savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES}")
+
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch {
+            _state.update { it.copy(isResolvingStream = true, isEnded = false) }
+            // Always re-resolve fresh peak-quality URLs first instead of stepping down to low-bitrate backups.
+            val freshPrimary = NewPipeStreamResolver.resolveAudioStreams(curTrack.ytVideoId)
+            val freshList = if (StreamRecovery.selectUsableStreams(freshPrimary, allowLowBw).isNotEmpty()) {
+                freshPrimary
+            } else {
+                YouTubeMusicClient.resolveVerifiedAudioStreams(curTrack.ytVideoId)
+            }
+            if (trackKey(_state.value.currentTrack) != trackKey(curTrack)) return@launch
+
+            val freshChosen = StreamRecovery.pickRecoveryStream(freshList, curTrack.mimeType, allowLowBw)
+            if (freshChosen != null) {
+                streamCandidates = StreamRecovery.selectUsableStreams(freshList, allowLowBw)
+                streamAttemptIndex = streamCandidates.indexOf(freshChosen).coerceAtLeast(0)
+                startResolvedStream(curTrack, freshChosen, resumePositionMs = savedPos)
+                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${freshChosen.mimeType} kbps=${freshChosen.bitrateBps / 1000} source=fresh")
+                return@launch
+            }
+
+            // Otherwise step only to another verified >= 80 kbps candidate — never collapse to 30-52 kbps.
+            val usableRemaining = StreamRecovery.selectUsableStreams(
+                streamCandidates.drop(streamAttemptIndex + 1),
+                allowLowBw,
+            )
+            val backup = usableRemaining.firstOrNull()
+            if (backup != null) {
+                streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
+                startResolvedStream(curTrack, backup, resumePositionMs = savedPos)
+                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${backup.mimeType} kbps=${backup.bitrateBps / 1000} source=backup")
+                return@launch
+            }
+
+            _state.update { it.copy(isResolvingStream = false) }
+            showTransientError("Stream interrupted at ${savedPos / 1000}s ($reason) without downgrading quality.")
+        }
+        return true
+    }
+
+    private fun startResolvedStream(track: Track, stream: ResolvedStream, resumePositionMs: Long = 0L) {
+        val safePos = resumePositionMs.coerceAtLeast(0L)
         val resolved = track.copy(
             uriString = stream.url,
             mimeType = stream.mimeType,
@@ -795,15 +925,25 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     .build(),
             )
             .build()
-        _state.update { it.copy(currentTrack = resolved, durationMs = resolved.durationMs, isResolvingStream = false) }
-        c.setMediaItem(item)
+        _positionMs.value = safePos
+        _state.update { it.copy(currentTrack = resolved, durationMs = resolved.durationMs, isResolvingStream = false, isEnded = false) }
+        c.setMediaItem(item, safePos)
         c.prepare()
         c.play()
-        Log.i(TAG, "playOnline vid=${resolved.ytVideoId} title=\"${resolved.title}\" mime=${resolved.mimeType} kbps=${resolved.bitrateBps / 1000} durMs=${resolved.durationMs}")
+        Log.i(TAG, "playOnline vid=${resolved.ytVideoId} title=\"${resolved.title}\" mime=${resolved.mimeType} kbps=${resolved.bitrateBps / 1000} startMs=$safePos durMs=${resolved.durationMs}")
     }
 
     fun playPause() {
         val c = controller ?: return
+        if (c.currentMediaItem == null) {
+            val cur = _state.value
+            if (cur.queue.isNotEmpty() && cur.queueIndex in cur.queue.indices) {
+                playTracks(cur.queue, cur.queueIndex)
+            } else {
+                cur.currentTrack?.let { playTracks(listOf(it), 0) }
+            }
+            return
+        }
         if (c.playbackState == Player.STATE_ENDED) {
             c.seekTo(0L)
             c.play()
@@ -817,6 +957,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     fun seekTo(positionMs: Long) {
         val c = controller ?: return
         val clamped = positionMs.coerceAtLeast(0L)
+        lastValidPositionMs = clamped
         c.seekTo(clamped)
         _positionMs.value = clamped
         _state.update { it.copy(isEnded = false) }
@@ -891,7 +1032,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         val key = trackKey(track)
         val sameTrack = key.isNotEmpty() && key == lastActivatedKey
         lastActivatedKey = key
-        val savedOffset = LyricsRepository.getSavedOffset(track)
         val instantArt = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl) else null
         val instantPalette = instantArt?.let { ArtworkPaletteExtractor.extract(it) }
 
@@ -904,13 +1044,17 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 lyrics = if (sameTrack) it.lyrics else null,
                 lyricsLoading = if (sameTrack) it.lyricsLoading else true,
                 lyricsMessage = if (sameTrack) it.lyricsMessage else "",
-                lyricOffsetMs = savedOffset,
             )
         }
         if (!sameTrack) {
             viewModelScope.launch(Dispatchers.IO) {
+                val savedOffset = LyricsRepository.getSavedOffset(track)
                 db.recordPlay(track)
-                _state.update { it.copy(history = db.getHistory(40)) }
+                val hist = db.getHistory(40)
+                _state.update { cur ->
+                    if (trackKey(cur.currentTrack) == key) cur.copy(lyricOffsetMs = savedOffset, history = hist)
+                    else cur.copy(history = hist)
+                }
             }
             if (_state.value.settings.upNextAutoplay) {
                 refillAutomixIfNeeded(track)

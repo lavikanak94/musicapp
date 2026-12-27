@@ -1,5 +1,10 @@
 package com.mochy.android.lyrics
 
+import kotlin.math.abs
+
+const val LYRIC_LINE_LEAD_IN_MS = 300L
+const val INTERLUDE_MIN_GAP_MS = 4_500L
+
 data class LyricWord(
     val text: String,
     val startMs: Long,
@@ -20,13 +25,18 @@ data class LyricLine(
     val endMs: Long = 0L,
     val text: String,
     val words: List<LyricWord> = emptyList(),
+    val agent: String = "",
     val isDuetRight: Boolean = false,
     val isBackground: Boolean = false,
     val backgroundText: String = "",
     val backgroundWords: List<LyricWord> = emptyList(),
 ) {
     val wordGroups: List<WordGroup> by lazy { groupLexicalWords(words) }
+    val displayText: String by lazy { preventTrailingOrphanText(text) }
+    val displayBackgroundText: String by lazy { preventTrailingOrphanText(backgroundText) }
+    val displayWordClusters: List<List<WordGroup>> by lazy { pairTrailingOrphanGroups(wordGroups) }
     val backgroundWordGroups: List<WordGroup> by lazy { groupLexicalWords(backgroundWords) }
+    val displayBackgroundClusters: List<List<WordGroup>> by lazy { pairTrailingOrphanGroups(backgroundWordGroups) }
 }
 
 data class ParsedLyrics(
@@ -35,9 +45,13 @@ data class ParsedLyrics(
     val isWordSynced: Boolean,
     val isOfficialTtml: Boolean = false,
     val source: String = "Unknown",
+    val formatTag: String = "",
     val songWriters: List<String> = emptyList(),
+    val curator: String = "",
+    val unisonSongId: String = "",
+    val unisonCuratorId: String = "",
 ) {
-    /** Base quality tier matching desktop LyricsParser (1000 word TTML > 800 word LRC > 400 synced > 100 plain). */
+    /** Base quality tier (1000 word TTML > 800 word LRC > 400 synced > 100 plain). */
     val qualityScore: Int
         get() = when {
             isWordSynced && isOfficialTtml -> 1000
@@ -64,10 +78,45 @@ data class InterludeState(
     val gapMs: Long = 0L,
 )
 
-const val INTERLUDE_MIN_GAP_MS = 3_800L
+data class LineFrameState(
+    val active: Boolean = false,
+    val awakening: Float = 0f,
+    val dist: Int = 0,
+    val blurDp: Float = 0f,
+    val opacity: Float = 1f,
+)
+
+data class LyricsFrameSnapshot(
+    val anchorIndex: Int = -1,
+    val states: List<LineFrameState> = emptyList(),
+)
 
 /**
- * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp interludeStateAt().
+ * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp lineEffectiveEndMs().
+ */
+fun ParsedLyrics.lineEffectiveEndMs(index: Int): Long {
+    val l = lines.getOrNull(index) ?: return 0L
+    var endMs = maxOf(l.startMs, l.endMs)
+    if (l.words.isNotEmpty()) endMs = maxOf(endMs, l.words.last().endMs)
+    if (l.backgroundWords.isNotEmpty()) endMs = maxOf(endMs, l.backgroundWords.last().endMs)
+    return endMs
+}
+
+/**
+ * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp lineHasGenuineOverlapWithNext().
+ */
+fun ParsedLyrics.lineHasGenuineOverlapWithNext(index: Int): Boolean {
+    if (index !in 0 until lines.lastIndex) return false
+    val cur = lines[index]
+    val nxt = lines[index + 1]
+    val endMs = lineEffectiveEndMs(index)
+    val diffAgent = cur.agent.isNotEmpty() && nxt.agent.isNotEmpty() &&
+        !cur.agent.equals(nxt.agent, ignoreCase = true)
+    return if (diffAgent) endMs > nxt.startMs + 80L else endMs > nxt.startMs + 260L
+}
+
+/**
+ * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp computeInterludes() (4500 ms threshold).
  */
 fun ParsedLyrics.computeInterludes(): List<InterludeGap> {
     if (!isSynced || lines.size < 2) return emptyList()
@@ -75,9 +124,7 @@ fun ParsedLyrics.computeInterludes(): List<InterludeGap> {
     var runningMaxEnd = 0L
     for (i in 0 until lines.lastIndex) {
         val l = lines[i]
-        var endI = l.endMs
-        if (l.words.isNotEmpty()) endI = maxOf(endI, l.words.last().endMs)
-        if (l.backgroundWords.isNotEmpty()) endI = maxOf(endI, l.backgroundWords.last().endMs)
+        val endI = lineEffectiveEndMs(i)
         runningMaxEnd = maxOf(runningMaxEnd, endI)
         val next = lines[i + 1]
         if (next.startMs - runningMaxEnd >= INTERLUDE_MIN_GAP_MS && runningMaxEnd > l.startMs) {
@@ -92,23 +139,38 @@ fun ParsedLyrics.computeInterludes(): List<InterludeGap> {
     return gaps
 }
 
+fun ParsedLyrics.hasInterludeAfter(index: Int, cachedGaps: List<InterludeGap> = computeInterludes()): Boolean =
+    cachedGaps.any { it.afterLineIndex == index }
+
+fun ParsedLyrics.gapAfterLineForPosition(effMs: Double, cachedGaps: List<InterludeGap>): Int {
+    for (g in cachedGaps) {
+        if (effMs >= (g.startMs - 80).toDouble() && effMs < (g.endMs - 620).toDouble()) {
+            return g.afterLineIndex
+        }
+    }
+    return -2
+}
+
 fun ParsedLyrics.interludeStateAt(effectiveMs: Long, cachedGaps: List<InterludeGap> = computeInterludes()): InterludeState {
     if (!isSynced || lines.isEmpty()) return InterludeState()
     val firstMs = lines.first().startMs
     val introSec = lines.first().isDuetRight
-    if (firstMs >= 2_000L && effectiveMs >= 0L && effectiveMs < firstMs - 340L) {
+    // Scale progress evenly over [0 .. firstMs - 560ms] so 3rd dot fills cleanly right before fade-out before line 0.
+    val introExitMs = (firstMs - 560L).coerceAtLeast(1L)
+    if (firstMs >= 2_000L && effectiveMs >= 0L && effectiveMs < introExitMs) {
         return InterludeState(
             active = true,
             isIntro = true,
             afterLineIndex = -1,
             nextIsSecondary = introSec,
-            progress = (effectiveMs.toFloat() / firstMs.toFloat()).coerceIn(0f, 1f),
+            progress = (effectiveMs.toFloat() / introExitMs.toFloat()).coerceIn(0f, 1f),
             gapMs = firstMs,
         )
     }
     for (g in cachedGaps) {
-        if (effectiveMs >= g.startMs - 80L && effectiveMs < g.endMs - 360L) {
-            val span = (g.endMs - g.startMs).coerceAtLeast(1L).toFloat()
+        val gapEndExitMs = (g.endMs - 620L).coerceAtLeast(g.startMs + 1L)
+        if (effectiveMs >= g.startMs - 80L && effectiveMs < gapEndExitMs) {
+            val span = (gapEndExitMs - g.startMs).coerceAtLeast(1L).toFloat()
             return InterludeState(
                 active = true,
                 isIntro = false,
@@ -120,6 +182,200 @@ fun ParsedLyrics.interludeStateAt(effectiveMs: Long, cachedGaps: List<InterludeG
         }
     }
     return InterludeState()
+}
+
+/**
+ * Exact port of desktop LyricsModel::isLineActiveAt() — supports dual-active overlapping duets
+ * and holds gaps < 4500 ms lit until next vocal enters.
+ */
+fun ParsedLyrics.isLineActiveAt(
+    index: Int,
+    effectiveMs: Double,
+    cachedGaps: List<InterludeGap> = computeInterludes(),
+): Boolean {
+    if (!isSynced || index !in lines.indices) return false
+    val line = lines[index]
+    val enterMs = (line.startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
+    if (effectiveMs < enterMs) return false
+
+    val endMs = lineEffectiveEndMs(index)
+    val exitMs = endMs.toDouble() + 120.0
+    if (effectiveMs <= exitMs) {
+        if (index + 1 < lines.size) {
+            val nextEnterMs = (lines[index + 1].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
+            if (effectiveMs >= nextEnterMs && !lineHasGenuineOverlapWithNext(index)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    if (!hasInterludeAfter(index, cachedGaps) && index + 1 < lines.size) {
+        val nextEnterMs = (lines[index + 1].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
+        if (effectiveMs < nextEnterMs) return true
+    }
+    return false
+}
+
+fun ParsedLyrics.lineAwakeningAt(
+    index: Int,
+    effectiveMs: Double,
+    cachedGaps: List<InterludeGap> = computeInterludes(),
+): Float {
+    if (!isSynced || index !in lines.indices) return 0f
+    if (isLineActiveAt(index, effectiveMs, cachedGaps)) return 1f
+    val enterMs = (lines[index].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
+    val awakenWindowMs = 200.0
+    if (effectiveMs >= enterMs - awakenWindowMs && effectiveMs < enterMs) {
+        val u = ((effectiveMs - (enterMs - awakenWindowMs)) / awakenWindowMs).coerceIn(0.0, 1.0).toFloat()
+        return u * u * (3f - 2f * u)
+    }
+    return 0f
+}
+
+fun ParsedLyrics.lineExitTailAt(
+    index: Int,
+    effectiveMs: Double,
+    cachedGaps: List<InterludeGap> = computeInterludes(),
+): Float {
+    if (!isSynced || index !in lines.indices) return 0f
+    if (isLineActiveAt(index, effectiveMs, cachedGaps)) return 0f
+    if (index + 1 < lines.size && !lineHasGenuineOverlapWithNext(index)) {
+        val nextEnterMs = (lines[index + 1].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
+        if (effectiveMs >= nextEnterMs) return 0f
+    }
+    val exitMs = lineEffectiveEndMs(index).toDouble() + 120.0
+    val fadeTailMs = 220.0
+    if (effectiveMs > exitMs && effectiveMs < exitMs + fadeTailMs) {
+        val u = ((effectiveMs - exitMs) / fadeTailMs).coerceIn(0.0, 1.0).toFloat()
+        return 1f - (u * u * (3f - 2f * u))
+    }
+    return 0f
+}
+
+fun desktopLineBlurRadius(distance: Int, glassQuality: String): Float {
+    val d = abs(distance)
+    if (d == 0) return 0f
+    val q = glassQuality.trim().lowercase()
+    if (q == "reduced") return 0f
+    val r = when (d) {
+        1 -> 1.6f
+        2 -> 3.5f
+        3 -> 4.9f
+        else -> 5.6f
+    }
+    return if (q == "balanced") minOf(r * 0.72f, 3.8f) else r
+}
+
+fun desktopLineTargetOpacity(distance: Int, isPast: Boolean, isBackground: Boolean, isSynced: Boolean): Float {
+    if (!isSynced) return if (isBackground) 0.65f else 0.90f
+    val d = abs(distance)
+    if (d == 0) return if (isBackground) 0.84f else 1.0f
+    val base = when (d) {
+        1 -> if (isPast) 0.30f else 0.42f
+        2 -> if (isPast) 0.15f else 0.22f
+        else -> if (isPast) 0.08f else 0.12f
+    }
+    return if (isBackground) base * 0.78f else base
+}
+
+fun desktopManualScrollBlurRadius(distanceFromFocus: Int, glassQuality: String): Float {
+    val d = abs(distanceFromFocus)
+    val q = glassQuality.trim().lowercase()
+    if (q == "reduced" || d == 0) return 0f
+    val r = when (d) {
+        1 -> 0.8f
+        2 -> 2.0f
+        else -> 3.4f
+    }
+    return if (q == "balanced") minOf(r * 0.65f, 2.2f) else r
+}
+
+fun desktopManualScrollTargetOpacity(distanceFromFocus: Int, isBackground: Boolean): Float {
+    val d = abs(distanceFromFocus)
+    val base = when (d) {
+        0 -> 0.92f
+        1 -> 0.62f
+        2 -> 0.38f
+        else -> 0.22f
+    }
+    return if (isBackground) base * 0.78f else base
+}
+
+/**
+ * Computes desktop-exact active set, distance, awakening, blur, opacity, and monotonic scroll anchor
+ * in a single O(N) pass per frame.
+ */
+fun ParsedLyrics.computeFrameSnapshot(
+    effectiveMs: Double,
+    glassQuality: String,
+    cachedGaps: List<InterludeGap>,
+    prevAnchor: Int,
+    soughtBackward: Boolean,
+): LyricsFrameSnapshot {
+    val n = lines.size
+    if (n == 0) return LyricsFrameSnapshot(-1, emptyList())
+    if (!isSynced) {
+        return LyricsFrameSnapshot(
+            anchorIndex = -1,
+            states = lines.map { l ->
+                LineFrameState(dist = 0, opacity = if (l.isBackground) 0.65f else 0.90f)
+            },
+        )
+    }
+
+    val activeFlags = BooleanArray(n)
+    val activeIndices = ArrayList<Int>(4)
+    for (i in 0 until n) {
+        val act = isLineActiveAt(i, effectiveMs, cachedGaps)
+        activeFlags[i] = act
+        if (act) activeIndices.add(i)
+    }
+
+    val firstMs = lines.first().startMs
+    val gapAfter = gapAfterLineForPosition(effectiveMs, cachedGaps)
+    val rawAnchor = when {
+        firstMs >= 2_000L && effectiveMs < (firstMs - LYRIC_LINE_LEAD_IN_MS).toDouble() -> -1
+        gapAfter >= 0 -> if (!soughtBackward && prevAnchor > gapAfter) prevAnchor else gapAfter
+        activeIndices.isNotEmpty() -> {
+            val latest = activeIndices.last()
+            if (!soughtBackward && prevAnchor > latest) prevAnchor else latest
+        }
+        else -> {
+            var fb = -1
+            val lead = effectiveMs + LYRIC_LINE_LEAD_IN_MS.toDouble()
+            for (i in 0 until n) {
+                if (lines[i].startMs.toDouble() <= lead) fb = i else break
+            }
+            if (!soughtBackward && fb >= 0 && prevAnchor > fb) prevAnchor else fb
+        }
+    }
+
+    val states = ArrayList<LineFrameState>(n)
+    for (i in 0 until n) {
+        val act = activeFlags[i]
+        val dist = when {
+            act -> 0
+            activeIndices.isNotEmpty() -> {
+                var best = Int.MAX_VALUE
+                for (a in activeIndices) best = minOf(best, abs(i - a))
+                best
+            }
+            gapAfter >= 0 -> if (i <= gapAfter) (gapAfter - i + 1) else (i - gapAfter)
+            effectiveMs < (firstMs - LYRIC_LINE_LEAD_IN_MS).toDouble() -> i + 1
+            rawAnchor >= 0 -> maxOf(1, abs(i - rawAnchor))
+            else -> i + 1
+        }
+        val awakening = if (act) 1f else lineAwakeningAt(i, effectiveMs, cachedGaps)
+        val wake = maxOf(awakening, if (act) 0f else lineExitTailAt(i, effectiveMs, cachedGaps))
+        val blur = if (wake >= 0.999f) 0f else desktopLineBlurRadius(dist, glassQuality) * (1f - wake)
+        val baseOp = desktopLineTargetOpacity(dist, isPast = i < rawAnchor, isBackground = lines[i].isBackground, isSynced = true)
+        val activeOp = if (lines[i].isBackground) 0.84f else 1.0f
+        val op = baseOp + (activeOp - baseOp) * wake
+        states.add(LineFrameState(active = act, awakening = awakening, dist = dist, blurDp = blur, opacity = op))
+    }
+
+    return LyricsFrameSnapshot(anchorIndex = rawAnchor, states = states)
 }
 
 fun groupLexicalWords(words: List<LyricWord>): List<WordGroup> {
@@ -135,4 +391,45 @@ fun groupLexicalWords(words: List<LyricWord>): List<WordGroup> {
     }
     if (current.isNotEmpty()) groups += WordGroup(current.toList())
     return groups
+}
+
+private fun cleanWordLen(txt: String): Int =
+    txt.trim().trimEnd(',', '.', '!', '?', ';', ':').length
+
+/**
+ * Prevents lonely 1-3 char orphan words (e.g. "I love it when you turn me / on" or "So now I gotta turn it / on")
+ * from stranding alone on the final line while keeping every syllable's own [startMs, endMs] timing independent.
+ */
+fun pairTrailingOrphanGroups(groups: List<WordGroup>): List<List<WordGroup>> {
+    if (groups.size < 4) return groups.map { listOf(it) }
+    val prev = groups[groups.size - 2]
+    val last = groups.last()
+    val prevLen = cleanWordLen(prev.syllables.joinToString("") { it.text })
+    val lastLen = cleanWordLen(last.syllables.joinToString("") { it.text })
+    if (lastLen in 1..3 && prevLen in 1..5) {
+        val out = ArrayList<List<WordGroup>>(groups.size - 1)
+        for (i in 0 until groups.size - 2) out += listOf(groups[i])
+        out += listOf(prev, last)
+        return out
+    }
+    return groups.map { listOf(it) }
+}
+
+/** Matches pairTrailingOrphanGroups() on non-active / manual-scroll Text lines via non-breaking space. */
+fun preventTrailingOrphanText(raw: String): String {
+    val s = raw.trimEnd()
+    val lastSpace = s.lastIndexOf(' ')
+    if (lastSpace <= 0 || lastSpace >= s.lastIndex) return raw
+    val before = s.substring(0, lastSpace)
+    val prevSpace = before.lastIndexOf(' ')
+    if (prevSpace < 0) return raw
+    val tail = s.substring(lastSpace + 1)
+    val prev = before.substring(prevSpace + 1)
+    // Require at least 4 words so short 2-3 word phrases aren't forced strangely.
+    if (before.substring(0, prevSpace).indexOf(' ') < 0) return raw
+    return if (cleanWordLen(tail) in 1..3 && cleanWordLen(prev) in 1..5) {
+        before + "\u00A0" + tail
+    } else {
+        raw
+    }
 }

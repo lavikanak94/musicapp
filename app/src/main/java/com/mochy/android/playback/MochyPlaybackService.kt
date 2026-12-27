@@ -21,6 +21,7 @@ import androidx.media3.session.MediaSessionService
 import com.mochy.android.MainActivity
 import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.StreamHeadersRegistry
+import java.io.IOException
 
 /**
  * Lightweight bridge allowing Settings DSP Lab (Equalizer presets & Loudness boost)
@@ -100,10 +101,58 @@ private class PerUrlHeadersDataSourceFactory : DataSource.Factory {
 private class PerUrlHeadersDataSource : DataSource {
     private var delegate: DefaultHttpDataSource? = null
     private val listeners = mutableListOf<TransferListener>()
+    private var baseUri: Uri? = null
+    private var httpFactory: DefaultHttpDataSource.Factory? = null
+    private var chunkedMode: Boolean = false
+    private var curPos: Long = 0L
+    private var endPos: Long = C.LENGTH_UNSET.toLong()
+    private var sliceRemaining: Long = 0L
+
+    companion object {
+        private const val CHUNK_BYTES = 512 * 1024L
+    }
 
     override fun addTransferListener(transferListener: TransferListener) {
         listeners += transferListener
         delegate?.addTransferListener(transferListener)
+    }
+
+    private fun extractTotalLength(url: String, hdrs: Map<String, List<String>>): Long {
+        val contentRange = hdrs.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+            ?.value?.firstOrNull().orEmpty()
+        val slashTotal = contentRange.substringAfter('/', "").toLongOrNull()
+        if (slashTotal != null && slashTotal > 0L) return slashTotal
+        val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        return clen ?: C.LENGTH_UNSET.toLong()
+    }
+
+    private fun openNextChunk(): Boolean {
+        try { delegate?.close() } catch (_: Throwable) {}
+        delegate = null
+        if (endPos != C.LENGTH_UNSET.toLong() && curPos >= endPos) return false
+        val factory = httpFactory ?: return false
+        val uri = baseUri ?: return false
+        val chunkLen = if (endPos != C.LENGTH_UNSET.toLong()) {
+            minOf(CHUNK_BYTES, endPos - curPos)
+        } else {
+            CHUNK_BYTES
+        }
+        if (chunkLen <= 0L) return false
+        val ds = factory.createDataSource()
+        listeners.forEach { ds.addTransferListener(it) }
+        val sliceSpec = DataSpec.Builder()
+            .setUri(uri)
+            .setPosition(curPos)
+            .setLength(chunkLen)
+            .build()
+        val opened = ds.open(sliceSpec)
+        delegate = ds
+        if (endPos == C.LENGTH_UNSET.toLong()) {
+            val total = extractTotalLength(uri.toString(), ds.responseHeaders)
+            if (total > 0L) endPos = total
+        }
+        sliceRemaining = if (opened != C.LENGTH_UNSET.toLong()) opened else chunkLen
+        return true
     }
 
     override fun open(dataSpec: DataSpec): Long {
@@ -114,26 +163,86 @@ private class PerUrlHeadersDataSource : DataSource {
             if (!reg?.origin.isNullOrEmpty()) put("Origin", reg!!.origin)
             if (!reg?.referer.isNullOrEmpty()) put("Referer", reg!!.referer)
         }
-        val ds = DefaultHttpDataSource.Factory()
+        val factory = DefaultHttpDataSource.Factory()
             .setUserAgent(ua)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(15_000)
             .setDefaultRequestProperties(headers)
-            .createDataSource()
-        listeners.forEach { ds.addTransferListener(it) }
-        delegate = ds
-        return ds.open(dataSpec)
+        httpFactory = factory
+        baseUri = dataSpec.uri
+        curPos = dataSpec.position
+
+        val urlUpper = url.uppercase()
+        chunkedMode = url.contains("googlevideo.com", ignoreCase = true) &&
+            (urlUpper.contains("C=ANDROID") || urlUpper.contains("C=IOS"))
+
+        if (!chunkedMode) {
+            val ds = factory.createDataSource()
+            listeners.forEach { ds.addTransferListener(it) }
+            delegate = ds
+            return ds.open(dataSpec)
+        }
+
+        val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        endPos = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.position + dataSpec.length
+            clen != null && clen > 0L -> clen
+            else -> C.LENGTH_UNSET.toLong()
+        }
+        if (!openNextChunk()) {
+            throw IOException("Failed to open initial stream slice at pos=$curPos")
+        }
+        return if (endPos != C.LENGTH_UNSET.toLong()) {
+            (endPos - dataSpec.position).coerceAtLeast(0L)
+        } else {
+            C.LENGTH_UNSET.toLong()
+        }
     }
 
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-        delegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (!chunkedMode) return delegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+        if (endPos != C.LENGTH_UNSET.toLong() && curPos >= endPos) return C.RESULT_END_OF_INPUT
+        var retriedChunk = false
+        while (true) {
+            val ds = delegate ?: if (!openNextChunk()) {
+                if (endPos != C.LENGTH_UNSET.toLong() && curPos < endPos) {
+                    throw IOException("Stream chunk interrupted at $curPos/$endPos")
+                }
+                return C.RESULT_END_OF_INPUT
+            } else delegate!!
+            val maxRead = if (sliceRemaining > 0L) minOf(length.toLong(), sliceRemaining).toInt() else length
+            val n = try {
+                ds.read(buffer, offset, maxRead)
+            } catch (io: IOException) {
+                if (!retriedChunk && openNextChunk()) {
+                    retriedChunk = true
+                    continue
+                }
+                throw io
+            }
+            if (n > 0) {
+                curPos += n
+                if (sliceRemaining > 0L) sliceRemaining -= n
+                return n
+            }
+            if (!openNextChunk()) {
+                if (endPos != C.LENGTH_UNSET.toLong() && curPos < endPos - 1024L) {
+                    throw IOException("Premature EOF at $curPos/$endPos")
+                }
+                return C.RESULT_END_OF_INPUT
+            }
+        }
+    }
 
-    override fun getUri(): Uri? = delegate?.uri
+    override fun getUri(): Uri? = delegate?.uri ?: baseUri
 
     override fun getResponseHeaders(): Map<String, List<String>> = delegate?.responseHeaders ?: emptyMap()
 
     override fun close() {
+        chunkedMode = false
+        sliceRemaining = 0L
         try {
             delegate?.close()
         } finally {

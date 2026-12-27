@@ -1,7 +1,5 @@
 package com.mochy.android.online
 
-import java.util.concurrent.ConcurrentHashMap
-
 data class StreamHttpHeaders(
     val userAgent: String,
     val referer: String = "",
@@ -13,12 +11,14 @@ data class StreamHttpHeaders(
  * so ExoPlayer sends matching headers and avoids YouTube HTTP 403 rejections.
  */
 object StreamHeadersRegistry {
-    private val byUrl = ConcurrentHashMap<String, StreamHttpHeaders>()
+    private val byUrl = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, StreamHttpHeaders>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamHttpHeaders>?): Boolean = size > 48
+        },
+    )
 
     fun register(url: String, headers: StreamHttpHeaders) {
         if (url.isNotBlank()) {
-            // Keep registry bounded so old expiring URLs never accumulate.
-            if (byUrl.size > 64) byUrl.clear()
             byUrl[url] = headers
         }
     }
