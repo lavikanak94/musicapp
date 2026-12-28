@@ -300,7 +300,7 @@ object YouTubeMusicClient {
             val artist = parts.firstOrNull().orEmpty().ifEmpty { "YouTube Music" }
             val album = parts.getOrNull(1).orEmpty()
             out += Track(
-                id = vid.hashCode().toLong(),
+                id = stableOnlineTrackId(vid),
                 uriString = "",
                 title = title,
                 artist = artist,
@@ -383,6 +383,16 @@ object YouTubeMusicClient {
         resolveVerifiedAudioStreams(videoId).firstOrNull()
 
     // ---- Pure parsers (unit-tested) ----
+
+    /** Deterministic 64-bit FNV-1a ID in the negative range so online IDs never collide with MediaStore IDs. */
+    internal fun stableOnlineTrackId(videoId: String): Long {
+        var hash = -0x340d631b7bdddcdbL
+        for (b in videoId.toByteArray(Charsets.UTF_8)) {
+            hash = hash xor (b.toLong() and 0xffL)
+            hash *= 0x100000001b3L
+        }
+        return hash or Long.MIN_VALUE
+    }
 
     fun parseAccountMenu(json: String): AccountInfo {
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return AccountInfo(false)
@@ -527,7 +537,7 @@ object YouTubeMusicClient {
                                 val art = extractThumb(tr.optJSONObject("thumbnailRenderer"))
                                 if (vid.isNotEmpty() && title.isNotEmpty()) {
                                     tracks += Track(
-                                        id = vid.hashCode().toLong(),
+                                        id = stableOnlineTrackId(vid),
                                         uriString = "",
                                         title = title,
                                         artist = sub.substringBefore(" • ").ifEmpty { "YouTube Music" },
@@ -582,7 +592,7 @@ object YouTubeMusicClient {
                                     !isPlayCountToken(it)
                             }.orEmpty().ifEmpty { "YouTube Music" }
                             out += Track(
-                                id = vid.hashCode().toLong(),
+                                id = stableOnlineTrackId(vid),
                                 uriString = "",
                                 title = title,
                                 artist = artist,
@@ -689,7 +699,7 @@ object YouTubeMusicClient {
         val album = if (isPlayCountToken(rawAlbum)) "" else rawAlbum
         val art = extractThumb(r.optJSONObject("thumbnail"))
         return Track(
-            id = vid.hashCode().toLong(),
+            id = stableOnlineTrackId(vid),
             uriString = "",
             title = title,
             artist = artist,

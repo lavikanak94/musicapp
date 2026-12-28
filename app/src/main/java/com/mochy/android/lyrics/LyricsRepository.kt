@@ -3,6 +3,7 @@ package com.mochy.android.lyrics
 import android.util.Log
 import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -17,6 +18,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -32,8 +35,26 @@ object LyricsRepository {
     private val diacriticsRegex = Regex("""\p{Mn}+""")
     private val nonWordRegex = Regex("""[^a-z0-9\s]""")
     private val multiSpaceRegex = Regex("""\s+""")
+    internal const val MAX_UNISON_ETAGS = 200
+
+    private data class UnisonEtagEntry(
+        val etag: String,
+        val cacheKey: String,
+    )
+
+    private sealed class HttpGetResult {
+        data class Body(val text: String) : HttpGetResult()
+        data object NotModified : HttpGetResult()
+        data object Failed : HttpGetResult()
+    }
+
     private val memoryCache = ConcurrentHashMap<String, ParsedLyrics>()
-    private val unisonEtags = ConcurrentHashMap<String, String>()
+    private val unisonEtags: MutableMap<String, UnisonEtagEntry> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, UnisonEtagEntry>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, UnisonEtagEntry>?): Boolean =
+                size > MAX_UNISON_ETAGS
+        },
+    )
     @Volatile
     private var simpBackoffUntilMs: Long = 0L
     @Volatile
@@ -57,21 +78,76 @@ object LyricsRepository {
             .orEmpty()
             .trim()
 
-    fun getSavedOffset(track: Track): Long {
-        val database = db ?: return 0L
-        for (k in cacheKeyCandidates(track)) {
-            val v = database.getLyricOffset(k)
-            if (v != 0L) return v
+    internal fun resolveSavedOffset(
+        candidates: List<String>,
+        lookup: (String) -> Long?,
+    ): Long {
+        for (k in candidates) {
+            if (!k.startsWith("v5|")) continue
+            val v = lookup(k)
+            if (v != null) return v
+        }
+        for (k in candidates) {
+            if (k.startsWith("v5|")) continue
+            val v = lookup(k)
+            if (v != null && v != 0L) return v
         }
         return 0L
     }
 
+    internal fun resolveUnisonEtagForRequest(
+        storedEtag: String?,
+        allowConditional: Boolean,
+        hasUsableCachedPayload: Boolean,
+    ): String? = if (allowConditional && hasUsableCachedPayload) storedEtag?.takeIf { it.isNotBlank() } else null
+
+    internal fun clearUnisonEtagsForKeys(cacheKeys: Collection<String>) {
+        if (cacheKeys.isEmpty()) return
+        val keySet = cacheKeys.toSet()
+        synchronized(unisonEtags) {
+            val it = unisonEtags.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value.cacheKey in keySet) it.remove()
+            }
+        }
+    }
+
+    internal fun putUnisonEtag(url: String, etag: String, cacheKey: String) {
+        val clean = etag.trim()
+        if (clean.isEmpty()) return
+        synchronized(unisonEtags) {
+            unisonEtags[url] = UnisonEtagEntry(clean, cacheKey)
+        }
+    }
+
+    internal fun getUnisonEtag(url: String): String? = synchronized(unisonEtags) {
+        unisonEtags[url]?.etag
+    }
+
+    internal fun unisonEtagCount(): Int = synchronized(unisonEtags) {
+        unisonEtags.size
+    }
+
+    fun getSavedOffset(track: Track): Long {
+        val database = db ?: return 0L
+        return resolveSavedOffset(cacheKeyCandidates(track)) { database.getLyricOffsetOrNull(it) }
+    }
+
     fun saveOffset(track: Track, offsetMs: Long) {
-        db?.saveLyricOffset(cacheKey(track), offsetMs)
+        val database = db ?: return
+        val primary = cacheKey(track)
+        database.saveLyricOffset(primary, offsetMs)
+        for (alt in cacheKeyCandidates(track)) {
+            if (alt != primary) {
+                database.clearLyricOffsetIfExists(alt)
+            }
+        }
     }
 
     fun clearCacheFor(track: Track) {
-        for (k in cacheKeyCandidates(track)) {
+        val keys = cacheKeyCandidates(track)
+        clearUnisonEtagsForKeys(keys)
+        for (k in keys) {
             memoryCache.remove(k)
             db?.deleteLyricsCache(k)
         }
@@ -79,6 +155,7 @@ object LyricsRepository {
 
     fun clearAllCache() {
         memoryCache.clear()
+        synchronized(unisonEtags) { unisonEtags.clear() }
         db?.clearAllLyricsCache()
     }
 
@@ -86,6 +163,7 @@ object LyricsRepository {
         val parsed: ParsedLyrics,
         val rawFormat: String,
         val rawPayload: String,
+        val isNotModified: Boolean = false,
     )
 
     suspend fun fetchBestLyrics(
@@ -128,12 +206,15 @@ object LyricsRepository {
         if (title.isEmpty()) return@withContext null
 
         val candidates = coroutineScope {
+            val cachedUnisonFallback = if (!bypassCache) {
+                candidatesKeys.firstNotNullOfOrNull { k -> memoryCache[k]?.takeIf { it.lines.isNotEmpty() } }
+            } else null
             // Query canonical primary endpoints in parallel; fall back to mirrors only on miss/failure
             // to keep authoritative TTML revisions consistent and avoid redundant network churn.
             listOf(
                 async {
-                    fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec)
-                        ?: fetchUnison("https://unison.boidu.dev/lyrics", title, artist, album, durSec)
+                    fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec, key, !bypassCache, cachedUnisonFallback)
+                        ?: fetchUnison("https://unison.boidu.dev/lyrics", title, artist, album, durSec, key, !bypassCache, cachedUnisonFallback)
                 },
                 async { fetchBetterLyrics(title, artist, album, durSec) },
                 async {
@@ -149,19 +230,21 @@ object LyricsRepository {
         val best = candidates.maxByOrNull { rankScore(it.parsed) }
         if (best != null) {
             memoryCache[key] = best.parsed
-            db?.saveLyricsCache(
-                cacheKey = key,
-                found = true,
-                rawFormat = best.rawFormat,
-                source = best.parsed.source,
-                rawPayload = best.rawPayload,
-                curator = best.parsed.curator,
-                unisonSongId = best.parsed.unisonSongId,
-                unisonCuratorId = best.parsed.unisonCuratorId,
-            )
+            if (!best.isNotModified) {
+                db?.saveLyricsCache(
+                    cacheKey = key,
+                    found = true,
+                    rawFormat = best.rawFormat,
+                    source = best.parsed.source,
+                    rawPayload = best.rawPayload,
+                    curator = best.parsed.curator,
+                    unisonSongId = best.parsed.unisonSongId,
+                    unisonCuratorId = best.parsed.unisonCuratorId,
+                )
+            }
             Log.i(
                 TAG,
-                "[lyrics] winner=\"${best.parsed.source}\" trackKey=\"$key\" rank=${rankScore(best.parsed)} wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} writers=${best.parsed.songWriters.size} hash=${best.rawPayload.hashCode()} candidates=${candidates.size}",
+                "[lyrics] winner=\"${best.parsed.source}\" trackKey=\"$key\" rank=${rankScore(best.parsed)} wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} writers=${best.parsed.songWriters.size} notModified=${best.isNotModified} hash=${best.rawPayload.hashCode()} candidates=${candidates.size}",
             )
             best.parsed
         } else {
@@ -248,7 +331,16 @@ object LyricsRepository {
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", raw) else null
     }
 
-    private suspend fun fetchUnison(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private suspend fun fetchUnison(
+        base: String,
+        title: String,
+        artist: String,
+        album: String,
+        durSec: Long,
+        cacheKey: String,
+        allowConditional304: Boolean,
+        cachedFallback: ParsedLyrics?,
+    ): Candidate? {
         if (artist.isEmpty()) return null
         val q = buildString {
             append("song=").append(enc(title))
@@ -257,7 +349,21 @@ object LyricsRepository {
             if (durSec > 0L) append("&duration=").append(durSec)
         }
         val url = "$base?$q"
-        val body = httpGet(url, etagKey = url) ?: return null
+        val conditionalEtag = resolveUnisonEtagForRequest(
+            storedEtag = getUnisonEtag(url),
+            allowConditional = allowConditional304,
+            hasUsableCachedPayload = cachedFallback != null && cachedFallback.lines.isNotEmpty(),
+        )
+        val body = when (val res = httpGetWithResult(url, ifNoneMatch = conditionalEtag, etagCacheKey = cacheKey)) {
+            is HttpGetResult.Body -> res.text
+            HttpGetResult.NotModified -> {
+                if (cachedFallback != null && cachedFallback.lines.isNotEmpty()) {
+                    return Candidate(cachedFallback, "raw", "", isNotModified = true)
+                }
+                return null
+            }
+            HttpGetResult.Failed -> return null
+        }
         val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
         if (obj.has("success") && !obj.optBoolean("success", true)) return null
         val data = obj.optJSONObject("data") ?: obj
@@ -410,9 +516,18 @@ object LyricsRepository {
 
     private suspend fun httpGet(
         urlStr: String,
-        etagKey: String? = null,
         isSimpMusic: Boolean = false,
-    ): String? {
+    ): String? = when (val res = httpGetWithResult(urlStr, isSimpMusic = isSimpMusic)) {
+        is HttpGetResult.Body -> res.text
+        HttpGetResult.NotModified, HttpGetResult.Failed -> null
+    }
+
+    private suspend fun httpGetWithResult(
+        urlStr: String,
+        ifNoneMatch: String? = null,
+        etagCacheKey: String? = null,
+        isSimpMusic: Boolean = false,
+    ): HttpGetResult {
         val job = currentCoroutineContext().job
         var conn: HttpURLConnection? = null
         val cancelHandle = job.invokeOnCompletion { cause ->
@@ -425,8 +540,8 @@ object LyricsRepository {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 setRequestProperty("User-Agent", USER_AGENT)
-                if (etagKey != null) {
-                    unisonEtags[etagKey]?.let { setRequestProperty("If-None-Match", it) }
+                if (!ifNoneMatch.isNullOrBlank()) {
+                    setRequestProperty("If-None-Match", ifNoneMatch)
                 }
             }
             val code = conn.responseCode
@@ -435,24 +550,27 @@ object LyricsRepository {
                     simpBackoffUntilMs = System.currentTimeMillis() + simpBackoffStepMs
                     simpBackoffStepMs = (simpBackoffStepMs * 2L).coerceAtMost(10 * 60_000L)
                     Log.w(TAG, "[lyrics] SimpMusic backoff ${simpBackoffStepMs / 1000L}s (http=$code)")
-                    return null
+                    return HttpGetResult.Failed
                 } else if (code in 200..299) {
                     simpBackoffStepMs = 60_000L
                     simpBackoffUntilMs = 0L
                 }
             }
-            if (code == HttpURLConnection.HTTP_NOT_MODIFIED || code !in 200..299) return null
-            etagKey?.let { key ->
-                conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }?.let { unisonEtags[key] = it }
-            }
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) return HttpGetResult.NotModified
+            if (code !in 200..299) return HttpGetResult.Failed
             val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             if (isCloudflareChallenge(text)) {
                 Log.w(TAG, "[lyrics] rejected Cloudflare HTML challenge from $urlStr")
-                return null
+                return HttpGetResult.Failed
             }
-            text
+            etagCacheKey?.let { key ->
+                conn.getHeaderField("ETag")?.let { putUnisonEtag(urlStr, it, key) }
+            }
+            HttpGetResult.Body(text)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
-            null
+            HttpGetResult.Failed
         } finally {
             cancelHandle.dispose()
             conn?.disconnect()

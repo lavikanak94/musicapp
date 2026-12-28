@@ -344,11 +344,22 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         }
     }
 
-    fun getLyricOffset(cacheKey: String): Long {
+    fun getLyricOffset(cacheKey: String): Long = getLyricOffsetOrNull(cacheKey) ?: 0L
+
+    fun getLyricOffsetOrNull(cacheKey: String): Long? {
         readableDatabase.rawQuery(
             "SELECT offset_ms FROM lyrics_cache WHERE cache_key = ?",
             arrayOf(cacheKey),
-        ).use { c -> return if (c.moveToFirst()) c.getLong(0) else 0L }
+        ).use { c -> return if (c.moveToFirst()) c.getLong(0) else null }
+    }
+
+    fun clearLyricOffsetIfExists(cacheKey: String) {
+        writableDatabase.update(
+            "lyrics_cache",
+            ContentValues().apply { put("offset_ms", 0L) },
+            "cache_key = ?",
+            arrayOf(cacheKey),
+        )
     }
 
     fun saveLyricOffset(cacheKey: String, offsetMs: Long) {

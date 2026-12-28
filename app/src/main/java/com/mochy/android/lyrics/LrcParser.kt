@@ -6,6 +6,7 @@ import org.w3c.dom.Node
 import org.xml.sax.InputSource
 import java.io.StringReader
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.parsers.ParserConfigurationException
 
 object LrcParser {
     private val lineTimeRegex = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
@@ -120,6 +121,18 @@ object LrcParser {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = false
                 isCoalescing = false
+                isExpandEntityReferences = false
+                isXIncludeAware = false
+                fun trySetFeature(name: String, value: Boolean) {
+                    try {
+                        setFeature(name, value)
+                    } catch (_: ParserConfigurationException) {
+                    }
+                }
+                trySetFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                trySetFeature("http://xml.org/sax/features/external-general-entities", false)
+                trySetFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                trySetFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
             }
             factory.newDocumentBuilder().parse(InputSource(StringReader(xml)))
         }.getOrNull() ?: return parseTtmlFallbackRegex(xml, source)
@@ -235,19 +248,6 @@ object LrcParser {
                 anyWords = true
             }
 
-            fun stripBgParens(words: List<LyricWord>): List<LyricWord> {
-                if (words.isEmpty()) return words
-                // Strip parenthetical wrappers cleanly per-token matching Desktop stripBracketsFromWords,
-                // so multi-group spans like "(C'mon!) (All night)" become "C'mon! All night".
-                return words.mapNotNull { w ->
-                    val trail = if (w.text.endsWith(" ")) " " else ""
-                    val core = w.text.trimEnd()
-                        .replace(Regex("^[\\(\\)（）\\[\\]]+"), "")
-                        .replace(Regex("[\\(\\)（）\\[\\]]+$"), "")
-                    if (core.isEmpty()) null else w.copy(text = core + trail)
-                }
-            }
-
             val cleanBgWords = stripBgParens(bgWords)
             val fullText = if (leadWords.isNotEmpty()) {
                 leadWords.joinToString("") { it.text }.trim()
@@ -290,9 +290,24 @@ object LrcParser {
         )
     }
 
-    private fun parseTtmlFallbackRegex(xml: String, source: String): ParsedLyrics {
+    private fun stripBgParens(words: List<LyricWord>): List<LyricWord> {
+        if (words.isEmpty()) return words
+        return words.mapNotNull { w ->
+            val trail = if (w.text.endsWith(" ")) " " else ""
+            val core = w.text.trimEnd()
+                .replace(Regex("^[\\(\\)（）\\[\\]]+"), "")
+                .replace(Regex("[\\(\\)（）\\[\\]]+$"), "")
+            if (core.isEmpty()) null else w.copy(text = core + trail)
+        }
+    }
+
+    internal fun parseTtmlFallbackRegex(xml: String, source: String = "TTML"): ParsedLyrics {
         val pRegex = Regex("""<p\b([^>]*)>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
         val spanRegex = Regex("""<span\b([^>]*)>(.*?)</span>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val excludedSpanRegex = Regex(
+            """<span\b[^>]*\b(?:ttm:)?role="(?:x-translation|x-roman)"[^>]*>.*?</span>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
         val attrRegex = Regex("""([\w:-]+)="([^"]*)"""")
 
         val lines = mutableListOf<LyricLine>()
@@ -300,7 +315,10 @@ object LrcParser {
 
         for (pm in pRegex.findAll(xml)) {
             val attrs = attrRegex.findAll(pm.groupValues[1]).associate { it.groupValues[1] to it.groupValues[2] }
-            val inner = pm.groupValues[2]
+            val pRole = attrs["ttm:role"].orEmpty().ifEmpty { attrs["role"].orEmpty() }.lowercase()
+            if (pRole == "x-translation" || pRole == "x-roman") continue
+            val pBg = pRole == "x-bg"
+            val inner = pm.groupValues[2].replace(excludedSpanRegex, "")
             val pStart = parseTtmlTime(attrs["begin"].orEmpty()) ?: continue
             val pEnd = parseTtmlTime(attrs["end"].orEmpty()) ?: (pStart + 3000L)
             val agent = attrs["ttm:agent"].orEmpty().ifEmpty { attrs["agent"].orEmpty() }.trim()
@@ -317,24 +335,26 @@ object LrcParser {
                 lastIdx = sm.range.last + 1
 
                 val sAttrs = attrRegex.findAll(sm.groupValues[1]).associate { it.groupValues[1] to it.groupValues[2] }
-                val role = sAttrs["ttm:role"].orEmpty()
+                val role = sAttrs["ttm:role"].orEmpty().ifEmpty { sAttrs["role"].orEmpty() }.lowercase()
+                if (role == "x-translation" || role == "x-roman") continue
                 val rawSpan = unescapeXml(sm.groupValues[2].replace(Regex("<[^>]+>"), ""))
                 if (rawSpan.isEmpty()) continue
                 val ws = parseTtmlTime(sAttrs["begin"].orEmpty()) ?: pStart
                 val we = parseTtmlTime(sAttrs["end"].orEmpty()) ?: (ws + 320L)
-                val isBg = role.equals("x-bg", ignoreCase = true)
+                val isBg = pBg || role == "x-bg"
                 val word = LyricWord(rawSpan, ws, maxOf(we, ws + 1L), isBg)
                 if (isBg) bgWords += word else mainWords += word
             }
 
             if (mainWords.isNotEmpty() || bgWords.isNotEmpty()) anyWords = true
+            val cleanBgWords = stripBgParens(bgWords)
             val fullText = if (mainWords.isNotEmpty()) {
                 mainWords.joinToString("") { it.text }.trim()
             } else {
                 unescapeXml(inner.replace(Regex("<[^>]+>"), "")).trim()
             }
-            if (fullText.isEmpty() && bgWords.isEmpty()) continue
-            val bgText = bgWords.joinToString("") { it.text }.trim()
+            if (fullText.isEmpty() && cleanBgWords.isEmpty()) continue
+            val bgText = cleanBgWords.joinToString("") { it.text }.trim()
 
             lines += LyricLine(
                 startMs = pStart,
@@ -343,7 +363,7 @@ object LrcParser {
                 words = mainWords,
                 agent = agent,
                 backgroundText = bgText,
-                backgroundWords = bgWords,
+                backgroundWords = cleanBgWords,
             )
         }
 
@@ -354,6 +374,7 @@ object LrcParser {
             isWordSynced = anyWords,
             isOfficialTtml = anyWords,
             source = source,
+            formatTag = "TTML",
         )
     }
 

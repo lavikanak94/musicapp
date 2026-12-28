@@ -839,4 +839,115 @@ class ParityFixesTest {
             ),
         )
     }
+
+    @Test
+    fun ttmlFallbackRegexSkipsTranslationsRomanizationAndStripsBgParens() {
+        val xml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="0:05.000" end="0:08.000" ttm:agent="v1">
+                  <span begin="0:05.000" end="0:05.500">Hello </span><span begin="0:05.500" end="0:06.200">world</span>
+                  <span ttm:role="x-bg" begin="0:06.300" end="0:07.800">(Yeah yeah)</span>
+                  <span ttm:role="x-translation" begin="0:05.000" end="0:08.000">Hola mundo</span>
+                  <span role="x-roman" begin="0:05.000" end="0:08.000">he-lo</span>
+                </p>
+                <p begin="0:08.500" end="0:10.000" ttm:role="x-translation">Should be skipped</p>
+                <p begin="0:10.500" end="0:12.000" role="x-roman">Also skipped</p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = LrcParser.parseTtmlFallbackRegex(xml, "Unison")
+        assertEquals("TTML", parsed.formatTag)
+        assertEquals(1, parsed.lines.size)
+        assertEquals("Hello world", parsed.lines[0].text)
+        assertEquals("Yeah yeah", parsed.lines[0].backgroundText)
+        assertFalse(parsed.lines[0].text.contains("Hola"))
+        assertFalse(parsed.lines[0].text.contains("he-lo"))
+    }
+
+    @Test
+    fun ttmlParserHandlesDoctypeAndEntitySafely() {
+        val xxeXml = """
+            <!DOCTYPE tt [
+              <!ENTITY secret SYSTEM "file:///etc/passwd">
+            ]>
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="0:01.000" end="0:03.000" ttm:agent="v1">
+                  <span begin="0:01.000" end="0:02.000">Safe </span><span begin="0:02.000" end="0:03.000">&secret; line</span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = LrcParser.parseTtml(xxeXml, "TTML")
+        assertEquals("TTML", parsed.formatTag)
+        assertEquals(1, parsed.lines.size)
+        assertFalse(parsed.lines[0].text.contains("root:"))
+    }
+
+    @Test
+    fun unisonEtagGatingClearingAndLruCapWork() {
+        LyricsRepository.clearAllCache()
+        assertEquals(
+            "\"etag-1\"",
+            LyricsRepository.resolveUnisonEtagForRequest("\"etag-1\"", allowConditional = true, hasUsableCachedPayload = true),
+        )
+        assertNull(
+            LyricsRepository.resolveUnisonEtagForRequest("\"etag-1\"", allowConditional = false, hasUsableCachedPayload = true),
+        )
+        assertNull(
+            LyricsRepository.resolveUnisonEtagForRequest("\"etag-1\"", allowConditional = true, hasUsableCachedPayload = false),
+        )
+
+        LyricsRepository.putUnisonEtag("https://unison.example/a", "\"e1\"", "v5|artist|song a|180")
+        LyricsRepository.putUnisonEtag("https://unison.example/b", "\"e2\"", "v5|artist|song b|200")
+        LyricsRepository.clearUnisonEtagsForKeys(listOf("v5|artist|song a|180"))
+        assertNull(LyricsRepository.getUnisonEtag("https://unison.example/a"))
+        assertEquals("\"e2\"", LyricsRepository.getUnisonEtag("https://unison.example/b"))
+
+        for (i in 0 until 230) {
+            LyricsRepository.putUnisonEtag("https://unison.example/u$i", "\"e$i\"", "v5|a|s$i|100")
+        }
+        assertTrue(LyricsRepository.unisonEtagCount() <= LyricsRepository.MAX_UNISON_ETAGS)
+        LyricsRepository.clearAllCache()
+        assertEquals(0, LyricsRepository.unisonEtagCount())
+    }
+
+    @Test
+    fun lyricOffsetResolutionDoesNotResurrectV4AfterV5ResetToZero() {
+        val candidates = listOf(
+            "v5|the weeknd|sao paulo|302",
+            "v5|the weeknd|sao paulo|301",
+            "v5|the weeknd|sao paulo|303",
+            "v4|the weeknd|são paulo|302",
+        )
+        // Explicit v5 row with 0L wins and stops before legacy v4 500L row.
+        val afterReset = mapOf(
+            "v5|the weeknd|sao paulo|302" to 0L,
+            "v4|the weeknd|são paulo|302" to 500L,
+        )
+        assertEquals(0L, LyricsRepository.resolveSavedOffset(candidates) { afterReset[it] })
+
+        // Missing v5 rows still migrate/fall back to legacy v4 non-zero offset.
+        val legacyOnly = mapOf("v4|the weeknd|são paulo|302" to 500L)
+        assertEquals(500L, LyricsRepository.resolveSavedOffset(candidates) { legacyOnly[it] })
+
+        // Explicit v5 non-zero offset is preserved.
+        val explicitV5 = mapOf(
+            "v5|the weeknd|sao paulo|302" to -250L,
+            "v4|the weeknd|são paulo|302" to 500L,
+        )
+        assertEquals(-250L, LyricsRepository.resolveSavedOffset(candidates) { explicitV5[it] })
+    }
+
+    @Test
+    fun stableOnlineTrackIdIsDeterministicAndNegative() {
+        val id1 = YouTubeMusicClient.stableOnlineTrackId("pFptt7Cargc")
+        val id2 = YouTubeMusicClient.stableOnlineTrackId("pFptt7Cargc")
+        val id3 = YouTubeMusicClient.stableOnlineTrackId("suAR1PYFNYA")
+        assertEquals(id1, id2)
+        assertTrue(id1 < 0L)
+        assertTrue(id3 < 0L)
+        assertTrue(id1 != id3)
+    }
 }
