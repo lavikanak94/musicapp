@@ -27,6 +27,7 @@ internal class PlaybackRecoveryController(
     private var streamCandidates: List<ResolvedStream> = emptyList()
     private var streamAttemptIndex: Int = 0
     private var streamRetryCount: Int = 0
+    private var recoveredAtPosMs: Long = -1L
     var lastValidPositionMs: Long = 0L
 
     fun resetForNewTrack() {
@@ -34,12 +35,18 @@ internal class PlaybackRecoveryController(
         streamCandidates = emptyList()
         streamAttemptIndex = 0
         streamRetryCount = 0
+        recoveredAtPosMs = -1L
         lastValidPositionMs = 0L
     }
 
     fun noteValidPosition(positionMs: Long) {
         if (positionMs > 0L) {
             lastValidPositionMs = positionMs
+            if (streamRetryCount > 0 && recoveredAtPosMs >= 0L && positionMs - recoveredAtPosMs >= 15_000L) {
+                Log.i(TAG, "[stream-guard] healthy playback +15s; reset retryCount=$streamRetryCount -> 0")
+                streamRetryCount = 0
+                recoveredAtPosMs = -1L
+            }
         }
     }
 
@@ -125,6 +132,7 @@ internal class PlaybackRecoveryController(
             if (freshChosen != null) {
                 streamCandidates = StreamRecovery.selectUsableStreams(freshList, allowLowBw)
                 streamAttemptIndex = streamCandidates.indexOf(freshChosen).coerceAtLeast(0)
+                recoveredAtPosMs = savedPos
                 onStartResolvedStream(curTrack, freshChosen, savedPos)
                 Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${freshChosen.mimeType} kbps=${freshChosen.bitrateBps / 1000} source=fresh")
                 return@launch
@@ -138,6 +146,7 @@ internal class PlaybackRecoveryController(
             val backup = usableRemaining.firstOrNull()
             if (backup != null) {
                 streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
+                recoveredAtPosMs = savedPos
                 onStartResolvedStream(curTrack, backup, savedPos)
                 Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${backup.mimeType} kbps=${backup.bitrateBps / 1000} source=backup")
                 return@launch

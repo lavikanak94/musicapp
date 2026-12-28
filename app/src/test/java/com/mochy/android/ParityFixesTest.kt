@@ -1498,4 +1498,18 @@ class ParityFixesTest {
         assertTrue(isBackgroundRowHot(14_800.0, 10_000L, 10_000L, bgStartMs = 10_000L, bgEndMs = 10_000L))
         assertFalse(isBackgroundRowHot(14_801.0, 10_000L, 10_000L, bgStartMs = 10_000L, bgEndMs = 10_000L))
     }
+
+    @Test
+    fun streamRecoveryFailFastAndTransientBackoffWorkCleanly() {
+        assertTrue(StreamRecovery.shouldFailFastOnHttpStatus(403))
+        assertTrue(StreamRecovery.shouldFailFastOnHttpStatus(404))
+        assertTrue(StreamRecovery.shouldFailFastOnHttpStatus(410))
+        assertFalse(StreamRecovery.shouldFailFastOnHttpStatus(500))
+        assertFalse(StreamRecovery.shouldFailFastOnHttpStatus(503))
+        assertFalse(StreamRecovery.shouldFailFastOnHttpStatus(200))
+
+        assertEquals(400L, StreamRecovery.transientRetryDelayMs(1))
+        assertEquals(1_000L, StreamRecovery.transientRetryDelayMs(2))
+        assertEquals(-1L, StreamRecovery.transientRetryDelayMs(3))
+    }
 }

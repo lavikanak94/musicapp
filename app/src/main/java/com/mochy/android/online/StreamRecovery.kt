@@ -57,4 +57,16 @@ object StreamRecovery {
         if (durationMs <= 20_000L) return false
         return positionMs in 1_000L until (durationMs - 6_000L)
     }
+
+    /** Expired/forbidden/missing stream URLs must fail fast to URL refresh instead of burning retries. */
+    fun shouldFailFastOnHttpStatus(responseCode: Int): Boolean =
+        responseCode == 403 || responseCode == 404 || responseCode == 410
+
+    /** Fast transient retry backoff (400 ms, 1000 ms); returns -1L when retries are exhausted. */
+    fun transientRetryDelayMs(errorCount: Int, maxRetries: Int = 2): Long = when {
+        errorCount <= 0 -> 400L
+        errorCount == 1 && maxRetries >= 1 -> 400L
+        errorCount == 2 && maxRetries >= 2 -> 1_000L
+        else -> -1L
+    }
 }
