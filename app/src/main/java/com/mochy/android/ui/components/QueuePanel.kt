@@ -40,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -85,6 +86,7 @@ import com.mochy.android.ui.TrackRow
 import com.mochy.android.ui.glass.LiquidGlassSurface
 import com.mochy.android.ui.screens.ActionPill
 import com.mochy.android.ui.theme.InterFontFamily
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -208,7 +210,9 @@ fun QueueContentPanel(
 
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dropIndex by remember { mutableIntStateOf(-1) }
+    var dragBaseOffset by remember { mutableIntStateOf(-1) }
     var settling by remember { mutableStateOf(false) }
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
     val dragOffsetAnim = remember { Animatable(0f) }
     var itemHeightPx by remember { mutableFloatStateOf(with(density) { 64.dp.toPx() }) }
     val rowGapPx = with(density) { 8.dp.toPx() }
@@ -219,11 +223,24 @@ fun QueueContentPanel(
     var listBottomRootY by remember { mutableFloatStateOf(0f) }
     var pointerRootY by remember { mutableFloatStateOf(-1f) }
 
+    fun cancelDrag() {
+        if (settling) return
+        dragIndex = -1
+        dropIndex = -1
+        dragBaseOffset = -1
+        dragOffsetPx = 0f
+        pointerRootY = -1f
+    }
+
     LaunchedEffect(upNextItems.size) {
         if (dragIndex >= upNextItems.size && !settling) {
-            dragIndex = -1
-            dropIndex = -1
-            dragOffsetAnim.snapTo(0f)
+            cancelDrag()
+        }
+    }
+
+    LaunchedEffect(baseQueueOffset) {
+        if (dragIndex >= 0 && !settling && baseQueueOffset != dragBaseOffset) {
+            cancelDrag()
         }
     }
 
@@ -249,9 +266,9 @@ fun QueueContentPanel(
                 }
                 if (kotlin.math.abs(delta) > 0.4f) {
                     val consumed = listState.scrollBy(delta)
-                    if (kotlin.math.abs(consumed) > 0.2f) {
-                        val nextY = dragOffsetAnim.value + consumed
-                        dragOffsetAnim.snapTo(nextY)
+                    if (kotlin.math.abs(consumed) > 0.2f && dragIndex >= 0 && !settling) {
+                        val nextY = dragOffsetPx + consumed
+                        dragOffsetPx = nextY
                         val count = upNextCountState
                         if (count > 0) {
                             dropIndex = (dragIndex + (nextY / stepPx).roundToInt()).coerceIn(0, count - 1)
@@ -263,19 +280,20 @@ fun QueueContentPanel(
     }
 
     fun startDrag(idx: Int, initialYInRoot: Float) {
-        if (settling || idx !in 0 until upNextCountState) return
+        if (dragIndex >= 0 || settling || idx !in 0 until upNextCountState) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         dragIndex = idx
         dropIndex = idx
+        dragBaseOffset = baseQueueOffsetState
+        dragOffsetPx = 0f
         pointerRootY = initialYInRoot
-        scope.launch { dragOffsetAnim.snapTo(0f) }
     }
 
     fun stepDrag(dy: Float, newYInRoot: Float) {
         if (dragIndex < 0 || settling) return
         pointerRootY = newYInRoot
-        val nextOffset = dragOffsetAnim.value + dy
-        scope.launch { dragOffsetAnim.snapTo(nextOffset) }
+        val nextOffset = dragOffsetPx + dy
+        dragOffsetPx = nextOffset
         val count = upNextCountState
         if (count > 0) {
             dropIndex = (dragIndex + (nextOffset / stepPx).roundToInt()).coerceIn(0, count - 1)
@@ -285,17 +303,22 @@ fun QueueContentPanel(
     fun finishDrag() {
         val fromLocal = dragIndex
         val toLocal = dropIndex
+        val capturedBaseOffset = dragBaseOffset
         if (fromLocal < 0 || settling) return
+        val startOffset = dragOffsetPx
         settling = true
         pointerRootY = -1f
         val targetOffset = (toLocal - fromLocal) * stepPx
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            dragOffsetAnim.snapTo(startOffset)
             dragOffsetAnim.animateTo(targetOffset, tween(durationMillis = 160, easing = QueueSlideEase))
             if (toLocal in 0 until upNextCountState && fromLocal != toLocal) {
-                onMoveQueueItem(baseQueueOffsetState + fromLocal, baseQueueOffsetState + toLocal)
+                onMoveQueueItem(capturedBaseOffset + fromLocal, capturedBaseOffset + toLocal)
             }
             dragIndex = -1
             dropIndex = -1
+            dragBaseOffset = -1
+            dragOffsetPx = 0f
             dragOffsetAnim.snapTo(0f)
             settling = false
         }
@@ -406,8 +429,12 @@ fun QueueContentPanel(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                val badge = if (currentTrack.isOnline) "YT Music" else FormatBadge.codecLabel(currentTrack.mimeType, currentTrack.filePath)
+                                val subtitle = listOf(currentTrack.artist, badge)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" • ")
                                 Text(
-                                    text = "${currentTrack.artist} • ${if (currentTrack.isOnline) "YT Music" else FormatBadge.codecLabel(currentTrack.mimeType, currentTrack.filePath)}",
+                                    text = subtitle,
                                     color = Color.White.copy(alpha = 0.72f),
                                     fontFamily = InterFontFamily,
                                     fontSize = 12.sp,
@@ -535,6 +562,15 @@ fun QueueContentPanel(
                 )
 
                 var rowRootTop by remember { mutableFloatStateOf(0f) }
+                var handleRootTop by remember { mutableFloatStateOf(0f) }
+
+                DisposableEffect(occKey) {
+                    onDispose {
+                        if (dragIndex == latestOffset && !settling) {
+                            cancelDrag()
+                        }
+                    }
+                }
 
                 // Outer non-translated container holds pointerInput + onGloballyPositioned so
                 // translationY on the lifted visual card never perturbs pointer coordinates (0 jitter!).
@@ -563,7 +599,7 @@ fun QueueContentPanel(
                                     stepDrag(dragAmount.y, rowRootTop + change.position.y)
                                 },
                                 onDragEnd = { finishDrag() },
-                                onDragCancel = { finishDrag() },
+                                onDragCancel = { cancelDrag() },
                             )
                         },
                 ) {
@@ -571,7 +607,11 @@ fun QueueContentPanel(
                         modifier = Modifier
                             .fillMaxWidth()
                             .graphicsLayer {
-                                translationY = if (isDragged) dragOffsetAnim.value else shiftPx
+                                translationY = if (isDragged) {
+                                    if (settling) dragOffsetAnim.value else dragOffsetPx
+                                } else {
+                                    shiftPx
+                                }
                                 scaleX = liftedScale
                                 scaleY = liftedScale
                                 alpha = rowAlpha
@@ -634,17 +674,20 @@ fun QueueContentPanel(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .size(width = 32.dp, height = 54.dp)
+                            .onGloballyPositioned { coords ->
+                                handleRootTop = coords.positionInRoot().y
+                            }
                             .pointerInput(occKey) {
                                 detectVerticalDragGestures(
                                     onDragStart = { startOffset ->
-                                        startDrag(latestOffset, rowRootTop + startOffset.y)
+                                        startDrag(latestOffset, handleRootTop + startOffset.y)
                                     },
                                     onVerticalDrag = { change, dragAmount ->
                                         change.consume()
-                                        stepDrag(dragAmount, rowRootTop + change.position.y)
+                                        stepDrag(dragAmount, handleRootTop + change.position.y)
                                     },
                                     onDragEnd = { finishDrag() },
-                                    onDragCancel = { finishDrag() },
+                                    onDragCancel = { cancelDrag() },
                                 )
                             },
                     )
