@@ -635,7 +635,7 @@ fun WordSweepLyricsPanel(
                     val viewportHState = rememberUpdatedState(viewportHeightPx)
                     val listRevealAlpha by animateFloatAsState(
                         targetValue = if (hasSettledInitialScroll) 1f else 0f,
-                        animationSpec = tween(durationMillis = 180, easing = OutCubicEasing),
+                        animationSpec = tween(durationMillis = 80, easing = OutCubicEasing),
                         label = "lyricsRevealAlpha",
                     )
                     LazyColumn(

@@ -1,9 +1,12 @@
 package com.mochy.android.ui
 
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -91,6 +94,8 @@ internal fun NowPlayingTransportBlock(
     state: MochyUiState,
     positionMsFlow: StateFlow<Long>,
     activePage: String,
+    isLyricsMorphedContext: Boolean,
+    morphProgressProvider: () -> Float,
     onSeek: (Long) -> Unit,
     onOpenQualityDialog: () -> Unit,
     onToggleShuffle: () -> Unit,
@@ -193,24 +198,44 @@ internal fun NowPlayingTransportBlock(
 
         // Single non-duplicate borderless glass lyrics badge ("TTML" / "Word" / "LRC" / "Text") dead-center on utility row.
         val lyricsFormatLabel = when {
-            activePage != "lyrics" || state.lyrics == null -> ""
+            state.lyrics == null -> ""
             state.lyrics.formatTag.isNotEmpty() -> state.lyrics.formatTag
             state.lyrics.isOfficialTtml && state.lyrics.isWordSynced -> "TTML"
             state.lyrics.isWordSynced -> "Word"
             state.lyrics.isSynced -> "LRC"
             else -> "Text"
         }
-        if (lyricsFormatLabel.isNotEmpty()) {
+        var lastBadgeLabel by remember { mutableStateOf("") }
+        if (lyricsFormatLabel.isNotEmpty() && lastBadgeLabel != lyricsFormatLabel) {
+            lastBadgeLabel = lyricsFormatLabel
+        }
+        // Lyrics -> Artwork: badgeSwitchAlpha holds 1f so opacity follows pure morphProgress across the full 420 ms.
+        // Queue -> Artwork: badgeSwitchAlpha holds 0f so the pill never flashes.
+        // Lyrics <-> Queue: morphProgress holds 1f and badgeSwitchAlpha runs a smooth 420 ms InOutCubic fade.
+        val badgeSwitchAlpha by animateFloatAsState(
+            targetValue = if (isLyricsMorphedContext && lyricsFormatLabel.isNotEmpty()) 1f else 0f,
+            animationSpec = tween(durationMillis = 420, easing = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)),
+            label = "lyricsBadgeAlpha",
+        )
+        if (lastBadgeLabel.isNotEmpty() && (isLyricsMorphedContext || badgeSwitchAlpha > 0.005f)) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
+                    .graphicsLayer {
+                        val m = morphProgressProvider().coerceIn(0f, 1f)
+                        val effectiveAlpha = (badgeSwitchAlpha * m).coerceIn(0f, 1f)
+                        val s = 0.92f + 0.08f * effectiveAlpha
+                        alpha = effectiveAlpha
+                        scaleX = s
+                        scaleY = s
+                    }
                     .clip(RoundedCornerShape(50))
                     .background(Color.White.copy(alpha = 0.14f))
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = lyricsFormatLabel,
+                    text = lastBadgeLabel,
                     color = Color.White.copy(alpha = 0.94f),
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.SemiBold,

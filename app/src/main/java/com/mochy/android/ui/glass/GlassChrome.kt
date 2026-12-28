@@ -2,6 +2,7 @@ package com.mochy.android.ui.glass
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -15,6 +16,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -141,6 +144,8 @@ data class NavTabItem(
     @param:DrawableRes val iconRes: Int,
 )
 
+private val PillSlideEase = CubicBezierEasing(0.34f, 1.32f, 0.64f, 1f)
+
 @Composable
 fun GlassPillBar(
     items: List<NavTabItem>,
@@ -157,71 +162,85 @@ fun GlassPillBar(
         tintColor = Color(0xFF10131D),
         borderAlpha = 0.36f,
     ) {
-        Row(
+        val itemCount = items.size.coerceAtLeast(1)
+        val pillPos by animateFloatAsState(
+            targetValue = selectedIndex.coerceIn(0, itemCount - 1).toFloat(),
+            animationSpec = tween(durationMillis = 290, easing = PillSlideEase),
+            label = "navPillSlide",
+        )
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .selectableGroup()
                 .padding(horizontal = 4.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            items.forEachIndexed { idx, item ->
-                val selected = idx == selectedIndex
-                val bgColor by animateColorAsState(
-                    if (selected) Color.White.copy(alpha = 0.22f) else Color.Transparent,
-                    tween(220),
-                    label = "tabBg",
-                )
-                val fgColor by animateColorAsState(
-                    if (selected) Color.White else Color.White.copy(alpha = 0.68f),
-                    tween(200),
-                    label = "tabFg",
-                )
-                val tabScale by animateFloatAsState(
-                    targetValue = if (selected) 1.03f else 1.0f,
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
-                    label = "tabScale",
-                )
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .graphicsLayer {
-                            scaleX = tabScale
-                            scaleY = tabScale
-                        }
-                        .clip(RoundedCornerShape(26.dp))
-                        .drawBehind {
-                            if (bgColor.alpha > 0.002f) {
-                                drawRect(color = bgColor)
+            val slotW = maxWidth / itemCount
+            // Desktop GlassPillBar.qml:35-56 sliding active-tab pill indicator (deferred translationX).
+            Box(
+                modifier = Modifier
+                    .width(slotW)
+                    .fillMaxHeight()
+                    .graphicsLayer {
+                        translationX = pillPos * slotW.toPx()
+                    }
+                    .clip(RoundedCornerShape(26.dp))
+                    .drawBehind {
+                        drawRect(color = Color.White.copy(alpha = 0.22f))
+                    },
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .selectableGroup(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEachIndexed { idx, item ->
+                    val selected = idx == selectedIndex
+                    val fgColor by animateColorAsState(
+                        if (selected) Color.White else Color.White.copy(alpha = 0.68f),
+                        tween(200),
+                        label = "tabFg",
+                    )
+                    val tabScale by animateFloatAsState(
+                        targetValue = if (selected) 1.03f else 1.0f,
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
+                        label = "tabScale",
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .graphicsLayer {
+                                scaleX = tabScale
+                                scaleY = tabScale
                             }
-                        }
-                        .selectable(
-                            selected = selected,
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = { onSelect(idx) },
-                        ),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        painter = painterResource(item.iconRes),
-                        contentDescription = item.label,
-                        tint = fgColor,
-                        modifier = Modifier.size(19.dp),
-                    )
-                    Text(
-                        text = item.label,
-                        color = fgColor,
-                        fontFamily = InterFontFamily,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 9.5.sp,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                            .clip(RoundedCornerShape(26.dp))
+                            .selectable(
+                                selected = selected,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Tab,
+                                onClick = { onSelect(idx) },
+                            ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(item.iconRes),
+                            contentDescription = item.label,
+                            tint = fgColor,
+                            modifier = Modifier.size(19.dp),
+                        )
+                        Text(
+                            text = item.label,
+                            color = fgColor,
+                            fontFamily = InterFontFamily,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 9.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -265,14 +284,15 @@ fun AppleScrubber(
         else -> (positionMs.toFloat() / safeDur).coerceIn(0f, 1f)
     }
     val shownFraction = if (dragging && seekable) dragFraction else liveFraction
+    // Match Desktop NowPlayingView.qml:845-873: 8dp/6dp 150ms OutCubic + active #FFFFFF highlight (no spring overshoot).
     val trackHeight by animateDpAsState(
-        targetValue = if (dragging) 12.dp else 6.dp,
-        animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.78f),
+        targetValue = if (dragging) 8.dp else 6.dp,
+        animationSpec = tween(durationMillis = 150, easing = CubicBezierEasing(0.33f, 1.0f, 0.68f, 1.0f)),
         label = "scrubberHeight",
     )
     val fillAlpha by animateFloatAsState(
         targetValue = if (dragging) 1.0f else 0.90f,
-        animationSpec = tween(140),
+        animationSpec = tween(durationMillis = 150, easing = CubicBezierEasing(0.33f, 1.0f, 0.68f, 1.0f)),
         label = "fillAlpha",
     )
 

@@ -23,13 +23,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -59,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -67,7 +72,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -110,6 +117,25 @@ private val MOOD_CHIPS = listOf(
 
 private fun lerpFloat(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
+private fun Rect.relativeTo(origin: Offset): Rect =
+    if (origin == Offset.Zero) this else translate(-origin.x, -origin.y)
+
+private fun Rect.toCenteredSquare(): Rect {
+    val side = minOf(width, height).coerceAtLeast(1f)
+    val cx = center.x
+    val cy = center.y
+    return Rect(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f)
+}
+
+private fun Rect.scaleCentered(scale: Float): Rect {
+    if (scale == 1f) return this
+    val cx = center.x
+    val cy = center.y
+    val hw = width * 0.5f * scale
+    val hh = height * 0.5f * scale
+    return Rect(cx - hw, cy - hh, cx + hw, cy + hh)
+}
+
 @Composable
 fun MochyApp(
     state: MochyUiState,
@@ -128,22 +154,35 @@ fun MochyApp(
     var showCreatePlaylist by remember { mutableStateOf(false) }
     var libraryFilter by remember { mutableStateOf("All") }
 
-    // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover)
+    // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover or compact header thumb)
     var miniArtRect by remember { mutableStateOf<Rect?>(null) }
     var npArtRect by remember { mutableStateOf<Rect?>(null) }
+    var compactArtRect by remember { mutableStateOf<Rect?>(null) }
+    var closeStartRect by remember { mutableStateOf<Rect?>(null) }
+    var lastControlsHeightPx by remember { mutableIntStateOf(0) }
+    var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     val heroProgress by animateFloatAsState(
         targetValue = if (nowPlayingOpen && state.currentTrack != null) 1f else 0f,
         animationSpec = tween(durationMillis = 390, easing = HeroEase),
         label = "heroProgress",
     )
-    // Matches Desktop Main.qml:106-109 homeReveal = clamp((0.72 - heroProgress) / 0.72, 0, 1).
-    val homeReveal = ((0.72f - heroProgress) / 0.72f).coerceIn(0f, 1f)
+    val isHeroFullyClosed = heroProgress <= 0.005f
+    LaunchedEffect(isHeroFullyClosed, nowPlayingOpen) {
+        if (isHeroFullyClosed && !nowPlayingOpen && closeStartRect != null) {
+            closeStartRect = null
+        }
+    }
+    // Smooth overlapping reveal matching widened stageFade so Home <-> Artwork never flashes blank.
+    val homeReveal = ((0.76f - heroProgress) / 0.76f).coerceIn(0f, 1f)
     val homeScale = 0.97f + 0.03f * homeReveal
-    val useHeroCoverFlight = npPage == "artwork" && state.artwork != null &&
-        miniArtRect != null && !miniArtRect!!.isEmpty &&
-        (npArtRect?.takeIf { !it.isEmpty } != null || (rootSizePx.width > 0 && rootSizePx.height > 0))
-    val heroFlyActive = useHeroCoverFlight && heroProgress in 0.01f..0.99f
+    // Match Desktop Main.qml:636 + NowPlayingView.qml:35-48: fly cover on artwork, lyrics, and queue.
+    val safeSrcRect = miniArtRect?.takeIf { !it.isEmpty }
+    val useHeroCoverFlight = state.artwork != null &&
+        safeSrcRect != null &&
+        rootSizePx.width > 0 && rootSizePx.height > 0
+    // Keep flying hero cover active across the full deceleration tail on both open and close (zero early snap).
+    val heroFlyActive = useHeroCoverFlight && heroProgress in 0.005f..0.9999f
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -214,7 +253,8 @@ fun MochyApp(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onSizeChanged { rootSizePx = it },
+                .onSizeChanged { rootSizePx = it }
+                .onGloballyPositioned { rootOriginInRoot = it.positionInRoot() },
         ) {
             // Shared draw-phase OKLab Voronoi mosaic backdrop.
             MeshBackdrop(
@@ -461,12 +501,16 @@ fun MochyApp(
                     activeTab = activeTab,
                     homeReveal = 1f,
                     hideThumbForHero = useHeroCoverFlight && heroProgress > 0.01f,
-                    onArtPositioned = { miniArtRect = it },
-                    onOpenNowPlaying = { nowPlayingOpen = true },
+                    onArtPositioned = { miniArtRect = it.relativeTo(rootOriginInRoot) },
+                    onOpenNowPlaying = {
+                        closeStartRect = null
+                        nowPlayingOpen = true
+                    },
                     onPlayPause = viewModel::playPause,
                     onNext = viewModel::next,
                     onPrevious = viewModel::previous,
                     onOpenQueue = {
+                        closeStartRect = null
                         npPage = "queue"
                         nowPlayingOpen = true
                     },
@@ -504,6 +548,41 @@ fun MochyApp(
                 )
             }
 
+            // Compute resting target rects before NowPlayingScreen so swipe-down close can snapshot exact visual release rect.
+            val density = LocalDensity.current
+            val padXPx = with(density) { NowPlayingPagePadX.toPx() }
+            val statusBarTopPx = with(density) { WindowInsets.statusBars.getTop(density).toFloat() }
+            val navBarBottomPx = with(density) { WindowInsets.navigationBars.getBottom(density).toFloat() }
+            val compactSizePx = with(density) { 58.dp.toPx() }
+            val compactTopPx = statusBarTopPx + with(density) { 10.dp.toPx() }
+            val fallbackControlsReservePx = if (lastControlsHeightPx > 0) {
+                (lastControlsHeightPx - with(density) { 56.dp.toPx() }).coerceAtLeast(0f)
+            } else {
+                with(density) { (235.dp - 56.dp).toPx() } + navBarBottomPx
+            }
+            val titleRowEstPx = with(density) { 64.dp.toPx() }
+            val fallbackNpRect = if (rootSizePx.width > 0 && rootSizePx.height > 0) {
+                val maxCardW = (rootSizePx.width - 2f * padXPx).coerceAtLeast(120f)
+                val availH = (rootSizePx.height - statusBarTopPx - fallbackControlsReservePx - titleRowEstPx).coerceAtLeast(maxCardW)
+                val stageCenterY = statusBarTopPx + availH * 0.5f
+                val cardSize = minOf(maxCardW, (availH - with(density) { 20.dp.toPx() }).coerceAtLeast(160f))
+                val left = (rootSizePx.width - cardSize) * 0.5f
+                Rect(left, (stageCenterY - cardSize * 0.5f).coerceAtLeast(statusBarTopPx), left + cardSize, (stageCenterY + cardSize * 0.5f).coerceAtLeast(statusBarTopPx + 120f))
+            } else {
+                null
+            }
+            val fallbackCompactRect = if (rootSizePx.width > 0 && rootSizePx.height > 0) {
+                Rect(padXPx, compactTopPx, padXPx + compactSizePx, compactTopPx + compactSizePx)
+            } else {
+                null
+            }
+            // Match the rendered resting artwork scale (0.95x when paused in Artwork mode) for open, Back close, and drag close.
+            val restingNpArtScale = if (npPage == "artwork" && !state.isPlaying) 0.95f else 1.0f
+            val safeNpDst = npArtRect?.takeIf { !it.isEmpty && rootSizePx.height > 0 && it.top < rootSizePx.height * 0.45f } ?: fallbackNpRect
+            val safeNpVisualDst = safeNpDst?.scaleCentered(restingNpArtScale)
+            val safeCompactDst = compactArtRect?.takeIf { !it.isEmpty && rootSizePx.height > 0 && it.top < rootSizePx.height * 0.25f } ?: fallbackCompactRect
+            val baseDst = if (npPage == "artwork") safeNpVisualDst else safeCompactDst
+
             // Full-screen Now Playing overlay synced to heroProgress
             val currentTrack = state.currentTrack
             if (heroProgress > 0.005f && currentTrack != null) {
@@ -516,9 +595,32 @@ fun MochyApp(
                     heroProgress = heroProgress,
                     heroFlyActive = heroFlyActive,
                     isLiked = isLiked,
-                    onArtPositioned = { npArtRect = it },
+                    initialControlsHeightPx = lastControlsHeightPx,
+                    onControlsHeightChanged = { h ->
+                        if (h > 0) lastControlsHeightPx = h
+                    },
+                    onArtPositioned = { rect ->
+                        val local = rect.relativeTo(rootOriginInRoot)
+                        if (!local.isEmpty && (rootSizePx.height == 0 || local.top < rootSizePx.height * 0.45f)) {
+                            npArtRect = local
+                        }
+                    },
+                    onCompactArtPositioned = { rect ->
+                        val local = rect.relativeTo(rootOriginInRoot)
+                        if (!local.isEmpty && (rootSizePx.height == 0 || local.top < rootSizePx.height * 0.25f)) {
+                            compactArtRect = local
+                        }
+                    },
                     onPageChange = { npPage = it },
-                    onClose = { nowPlayingOpen = false },
+                    onClose = {
+                        closeStartRect = null
+                        nowPlayingOpen = false
+                    },
+                    onCloseFromDrag = { visualOffsetY ->
+                        val startBase = if (npPage == "artwork") safeNpVisualDst else safeCompactDst
+                        closeStartRect = startBase?.translate(0f, visualOffsetY)
+                        nowPlayingOpen = false
+                    },
                     onPlayPause = viewModel::playPause,
                     onSeek = viewModel::seekTo,
                     onNext = viewModel::next,
@@ -541,49 +643,44 @@ fun MochyApp(
                 )
             }
 
-            // Shared-element flying hero cover overlay for Artwork mode with a frame-1 fallback rect.
-            val density = LocalDensity.current
-            val padXPx = with(density) { NowPlayingPagePadX.toPx() }
-            val fallbackDstRect = if (rootSizePx.width > 0 && rootSizePx.height > 0) {
-                val cardW = (rootSizePx.width - 2f * padXPx).coerceAtLeast(120f)
-                val stageCenterY = rootSizePx.height * 0.36f
-                Rect(padXPx, stageCenterY - cardW * 0.5f, padXPx + cardW, stageCenterY + cardW * 0.5f)
-            } else {
-                null
-            }
-            val src = miniArtRect?.takeIf { !it.isEmpty }
-            val dst = npArtRect?.takeIf { !it.isEmpty } ?: fallbackDstRect?.takeIf { !it.isEmpty }
+            // Shared-element flying hero cover overlay across Artwork, Lyrics, and Queue (matches Desktop Main.qml:636-654).
+            // During swipe-down close, flies from closeStartRect (actual release screen rect) straight to miniArtRect.
+            // Both endpoints are normalized to centered squares and scaled uniformly (scaleX == scaleY) from a single p.
+            val src = safeSrcRect
+            val dst = if (!nowPlayingOpen && closeStartRect != null) closeStartRect else baseDst
             val heroArt = state.artwork
-            if (useHeroCoverFlight && src != null && dst != null) {
-                val dstW = dst.width.coerceAtLeast(1f)
-                val dstH = dst.height.coerceAtLeast(1f)
+            if (useHeroCoverFlight && baseDst != null && dst != null) {
+                val baseSq = baseDst.toCenteredSquare()
+                val srcSq = src.toCenteredSquare()
+                val dstSq = dst.toCenteredSquare()
+                val layoutSize = baseSq.width.coerceAtLeast(1f)
                 val srcCornerPx = with(density) { 12.dp.toPx() }
-                val dstCornerPx = with(density) { 14.dp.toPx() }
-                // Fixed-size dstRect layout with deferred graphicsLayer transforms: zero per-frame relayouts or clip reallocs.
+                val dstCornerPx = with(density) { (if (npPage == "artwork") 14.dp * restingNpArtScale else 11.dp).toPx() }
+                // Fixed square layout anchored at TopStart with deferred uniform graphicsLayer transform.
                 Image(
                     bitmap = heroArt.asImageBitmap(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(with(density) { dstW.toDp() }, with(density) { dstH.toDp() })
-                        .drawWithContent {
-                            if (heroFlyActive) drawContent()
-                        }
+                        .align(Alignment.TopStart)
+                        .requiredSize(with(density) { layoutSize.toDp() })
                         .graphicsLayer {
                             val p = heroProgress
-                            val curW = lerpFloat(src.width, dstW, p).coerceAtLeast(1f)
-                            val curH = lerpFloat(src.height, dstH, p).coerceAtLeast(1f)
-                            val sX = (curW / dstW).coerceAtLeast(0.01f)
-                            val sY = (curH / dstH).coerceAtLeast(0.01f)
-                            val invScale = 1f / minOf(sX, sY).coerceAtLeast(0.01f)
+                            val curL = lerpFloat(srcSq.left, dstSq.left, p)
+                            val curT = lerpFloat(srcSq.top, dstSq.top, p)
+                            val curSize = lerpFloat(srcSq.width, dstSq.width, p).coerceAtLeast(1f)
+                            val s = (curSize / layoutSize).coerceAtLeast(0.01f)
                             transformOrigin = TransformOrigin(0f, 0f)
-                            translationX = lerpFloat(src.left, dst.left, p)
-                            translationY = lerpFloat(src.top, dst.top, p)
-                            scaleX = sX
-                            scaleY = sY
-                            shape = RoundedCornerShape(lerpFloat(srcCornerPx, dstCornerPx, p) * invScale)
+                            translationX = curL
+                            translationY = curT
+                            scaleX = s
+                            scaleY = s
+                            shape = RoundedCornerShape(lerpFloat(srcCornerPx, dstCornerPx, p) / s)
                             clip = true
                             alpha = if (heroFlyActive) 1f else 0f
+                        }
+                        .drawWithContent {
+                            if (heroFlyActive) drawContent()
                         },
                 )
             }

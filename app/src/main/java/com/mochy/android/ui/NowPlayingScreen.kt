@@ -9,6 +9,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -47,11 +49,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -59,6 +63,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -75,7 +80,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
-internal val HeroEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+internal val HeroEase = CubicBezierEasing(0.28f, 0.90f, 0.36f, 1.0f)
 private val OutCubicEase = Easing { t -> val inv = 1f - t; 1f - inv * inv * inv }
 private val ControlsFadeInEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
 private val ControlsFadeOutEase = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)
@@ -90,9 +95,13 @@ internal fun NowPlayingScreen(
     heroProgress: Float,
     heroFlyActive: Boolean,
     isLiked: Boolean,
+    initialControlsHeightPx: Int = 0,
+    onControlsHeightChanged: (Int) -> Unit = {},
     onArtPositioned: (Rect) -> Unit,
+    onCompactArtPositioned: (Rect) -> Unit,
     onPageChange: (String) -> Unit,
     onClose: () -> Unit,
+    onCloseFromDrag: (Float) -> Unit,
     onPlayPause: () -> Unit,
     onSeek: (Long) -> Unit,
     onNext: () -> Unit,
@@ -133,14 +142,13 @@ internal fun NowPlayingScreen(
         label = "artScale",
     )
 
-    // Desktop NowPlayingView.qml:708, 1129: fade stage cleanly above 0.68 so translucent chrome never ghosts over Home.
-    val stageFade = ((heroProgress - 0.68f) / 0.32f).coerceIn(0f, 1f)
+    // Widened fade overlap ((p - 0.42) / 0.58) prevents abrupt 1-frame chrome cutoff on close while keeping zero ghosting.
+    val stageFade = ((heroProgress - 0.42f) / 0.58f).coerceIn(0f, 1f)
     val density = LocalDensity.current
-    val sheetSlideYPx = if (isMorphed) {
-        with(density) { ((1f - heroProgress) * 16.dp.toPx()).roundToInt() }
-    } else {
-        0
-    }
+    val artStageSlidePx = with(density) { ((1f - stageFade) * 18.dp.toPx()) }
+    val morphedStageSlidePx = with(density) { ((1f - stageFade) * 16.dp.toPx()) }
+    val hasLyricsBadge = state.lyrics != null
+    val isLyricsMorphedContext = lastMorphedPage == "lyrics" && hasLyricsBadge
 
     var controlsVisible by remember(activePage, state.settings.autoHideLyricsControls) { mutableStateOf(true) }
     var controlsPokeCount by remember { mutableIntStateOf(0) }
@@ -169,7 +177,7 @@ internal fun NowPlayingScreen(
         label = "lyricsChromeShift",
     )
 
-    var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
+    var controlsPanelHeightPx by remember { mutableIntStateOf(initialControlsHeightPx) }
     val fallbackBlockPx = with(density) { 235.dp.roundToPx() }
     val featherTopPx = with(density) { 30.dp.roundToPx() }
     val scrimLeadPx = with(density) { 56.dp.roundToPx() }
@@ -199,19 +207,43 @@ internal fun NowPlayingScreen(
         }
     }
     val animatedDragY by animateFloatAsState(dragOffsetY, spring(stiffness = Spring.StiffnessMedium), label = "dragY")
+    val canCaptureRestingRects = !isDismissing && dragOffsetY <= 0.5f && animatedDragY <= 0.5f && heroProgress >= 0.9999f && !heroFlyActive
+    var stageOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var localNpArtRect by remember { mutableStateOf<Rect?>(null) }
+    var localCompactArtRect by remember { mutableStateOf<Rect?>(null) }
+    // Layout-derived exact fallback so the very first Artwork -> Lyrics/Queue toggle never teleports.
+    val compactFallbackLocal = with(density) {
+        val x = NowPlayingPagePadX.toPx()
+        val y = 10.dp.toPx()
+        val s = 58.dp.toPx()
+        Rect(x, y, x + s, y + s)
+    }
+    val effectiveCompactLocal = localCompactArtRect?.takeIf { !it.isEmpty } ?: compactFallbackLocal
+    val coverMorphActive = heroProgress >= 0.99f && !heroFlyActive &&
+        morphProgress in 0.005f..0.995f &&
+        state.artwork != null &&
+        localNpArtRect != null && !localNpArtRect!!.isEmpty
+    // Phased text fades so the flying cover clears header/lyrics before text turns legible (zero slicing/double title).
+    val artTitleAlpha = (1f - (morphProgress / 0.35f)).coerceIn(0f, 1f)
+    val morphedContentAlpha = ((morphProgress - 0.48f) / 0.52f).coerceIn(0f, 1f)
+    val morphedContentSlidePx = with(density) { 8.dp.toPx() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .offset { IntOffset(0, (animatedDragY.roundToInt().coerceAtLeast(0)) + sheetSlideYPx) }
+            .offset { IntOffset(0, animatedDragY.roundToInt().coerceAtLeast(0)) }
             .graphicsLayer { alpha = stageFade }
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragEnd = {
                         if (isDismissing) return@detectVerticalDragGestures
                         if (dragOffsetY > 170f) {
+                            // Snapshot exact rendered vertical offset so heroArtworkOverlay starts where finger released.
+                            val stageSlideAtRelease = if (isMorphed) morphedStageSlidePx else artStageSlidePx
+                            val visualReleaseOffsetY = animatedDragY.coerceAtLeast(0f) + stageSlideAtRelease
+                            dragOffsetY = animatedDragY.coerceAtLeast(0f)
                             isDismissing = true
-                            onClose()
+                            onCloseFromDrag(visualReleaseOffsetY)
                         } else {
                             dragOffsetY = 0f
                         }
@@ -232,9 +264,12 @@ internal fun NowPlayingScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .onGloballyPositioned {
+                    if (canCaptureRestingRects) stageOriginInRoot = it.positionInRoot()
+                }
                 .clipToBounds(),
         ) {
-            // (a) Artwork stage: always kept mounted for zero-jank morph, faded strictly via graphicsLayer and skipped from draw when hidden.
+            // (a) Artwork stage: cover handed off exclusively to coverMorphActive during Artwork <-> Lyrics/Queue.
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -242,7 +277,7 @@ internal fun NowPlayingScreen(
                         if (morphProgress < 0.995f) drawContent()
                     }
                     .graphicsLayer {
-                        alpha = (1f - morphProgress).coerceIn(0f, 1f)
+                        translationY = artStageSlidePx
                     }
                     .padding(bottom = controlsReserveDp),
             ) {
@@ -254,13 +289,17 @@ internal fun NowPlayingScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     val cardSize = minOf(maxWidth, (maxHeight - 20.dp).coerceAtLeast(160.dp))
-                    // Outer unscaled wrapper captures the true resting target rect regardless of paused artScale (0.95f).
+                    // Outer unscaled wrapper captures the true resting target rect only when un-dragged and settled.
                     Box(
                         modifier = Modifier
                             .size(cardSize)
                             .onGloballyPositioned {
-                                if (!heroFlyActive && !isMorphed) {
-                                    onArtPositioned(it.boundsInRoot())
+                                if (canCaptureRestingRects && !isMorphed) {
+                                    val rootRect = it.boundsInRoot()
+                                    if (!rootRect.isEmpty) {
+                                        onArtPositioned(rootRect)
+                                        localNpArtRect = rootRect.translate(-stageOriginInRoot.x, -stageOriginInRoot.y)
+                                    }
                                 }
                             },
                     ) {
@@ -270,7 +309,7 @@ internal fun NowPlayingScreen(
                                 .graphicsLayer {
                                     scaleX = artScale
                                     scaleY = artScale
-                                    alpha = if (heroFlyActive && activePage == "artwork") 0f else 1f
+                                    alpha = if ((heroFlyActive && activePage == "artwork") || coverMorphActive) 0f else 1f
                                 }
                                 .shadow(22.dp, RoundedCornerShape(14.dp), clip = false)
                                 .clip(RoundedCornerShape(14.dp))
@@ -296,10 +335,11 @@ internal fun NowPlayingScreen(
                     }
                 }
 
-                // Artwork-mode large title row sits directly above the single persistent transport block.
+                // Artwork-mode large title row clears early (p <= 0.35) so it never doubles with the compact header title.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .graphicsLayer { alpha = artTitleAlpha }
                         .padding(horizontal = NowPlayingPagePadX)
                         .padding(bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -370,7 +410,11 @@ internal fun NowPlayingScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            alpha = morphProgress.coerceIn(0f, 1f)
+                            val s = 0.98f + 0.02f * morphedContentAlpha
+                            alpha = morphedContentAlpha
+                            scaleX = s
+                            scaleY = s
+                            translationY = morphedStageSlidePx + (1f - morphedContentAlpha) * morphedContentSlidePx
                         },
                 ) {
                     Row(
@@ -381,6 +425,18 @@ internal fun NowPlayingScreen(
                     ) {
                         Box(
                             modifier = Modifier
+                                .onGloballyPositioned {
+                                    if (canCaptureRestingRects && isMorphed) {
+                                        val rootRect = it.boundsInRoot()
+                                        if (!rootRect.isEmpty) {
+                                            onCompactArtPositioned(rootRect)
+                                            localCompactArtRect = rootRect.translate(-stageOriginInRoot.x, -stageOriginInRoot.y)
+                                        }
+                                    }
+                                }
+                                .graphicsLayer {
+                                    alpha = if ((heroFlyActive && activePage != "artwork") || coverMorphActive) 0f else 1f
+                                }
                                 .clickable(enabled = isMorphed) { onPageChange("artwork") }
                                 .shadow(10.dp, RoundedCornerShape(11.dp), clip = false),
                         ) {
@@ -453,8 +509,17 @@ internal fun NowPlayingScreen(
                         AnimatedContent(
                             targetState = displayedMorphedPage,
                             transitionSpec = {
-                                fadeIn(tween(220, easing = OutCubicEase))
-                                    .togetherWith(fadeOut(tween(160, easing = OutCubicEase)))
+                                val toQueue = targetState == "queue"
+                                (fadeIn(tween(260, easing = OutCubicEase)) +
+                                    slideInVertically(tween(280, easing = OutCubicEase)) { h ->
+                                        (if (toQueue) 1 else -1) * (h / 24)
+                                    })
+                                    .togetherWith(
+                                        fadeOut(tween(180, easing = OutCubicEase)) +
+                                            slideOutVertically(tween(220, easing = OutCubicEase)) { h ->
+                                                (if (toQueue) -1 else 1) * (h / 24)
+                                            },
+                                    )
                             },
                             label = "morphedSubPage",
                         ) { subPage ->
@@ -540,6 +605,45 @@ internal fun NowPlayingScreen(
                     }
                 }
             }
+
+            // Option B cover-to-thumbnail morph overlay for Artwork <-> Lyrics and Artwork <-> Queue.
+            // Fixed localNpArtRect layout with deferred graphicsLayer transforms (zero per-frame relayouts).
+            val morphArt = state.artwork
+            val npLocal = localNpArtRect
+            if (coverMorphActive && npLocal != null) {
+                val baseW = npLocal.width.coerceAtLeast(1f)
+                val baseH = npLocal.height.coerceAtLeast(1f)
+                val largeCornerPx = with(density) { 14.dp.toPx() }
+                val smallCornerPx = with(density) { 11.dp.toPx() }
+                Image(
+                    bitmap = morphArt.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(with(density) { baseW.toDp() }, with(density) { baseH.toDp() })
+                        .graphicsLayer {
+                            val t = morphProgress.coerceIn(0f, 1f)
+                            val cx = npLocal.center.x
+                            val cy = npLocal.center.y
+                            val startW = (baseW * artScale).coerceAtLeast(1f)
+                            val startH = (baseH * artScale).coerceAtLeast(1f)
+                            val startLeft = cx - startW * 0.5f
+                            val startTop = cy - startH * 0.5f
+                            val curW = (startW + (effectiveCompactLocal.width - startW) * t).coerceAtLeast(1f)
+                            val curH = (startH + (effectiveCompactLocal.height - startH) * t).coerceAtLeast(1f)
+                            val sX = (curW / baseW).coerceAtLeast(0.01f)
+                            val sY = (curH / baseH).coerceAtLeast(0.01f)
+                            val invScale = 1f / minOf(sX, sY).coerceAtLeast(0.01f)
+                            transformOrigin = TransformOrigin(0f, 0f)
+                            translationX = startLeft + (effectiveCompactLocal.left - startLeft) * t
+                            translationY = startTop + (effectiveCompactLocal.top - startTop) * t
+                            scaleX = sX
+                            scaleY = sY
+                            shape = RoundedCornerShape((largeCornerPx + (smallCornerPx - largeCornerPx) * t) * invScale)
+                            clip = true
+                        },
+                )
+            }
         }
 
         // Single persistent bottom transport block shared seamlessly across Artwork, Lyrics, and Queue.
@@ -569,7 +673,12 @@ internal fun NowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onSizeChanged { if (it.height > 0) controlsPanelHeightPx = it.height }
+                    .onSizeChanged {
+                        if (it.height > 0) {
+                            controlsPanelHeightPx = it.height
+                            onControlsHeightChanged(it.height)
+                        }
+                    }
                     .clickable(
                         enabled = showBottomControls,
                         interactionSource = remember { MutableInteractionSource() },
@@ -590,6 +699,8 @@ internal fun NowPlayingScreen(
                     state = state,
                     positionMsFlow = positionMsFlow,
                     activePage = activePage,
+                    isLyricsMorphedContext = isLyricsMorphedContext,
+                    morphProgressProvider = { morphProgress },
                     onSeek = onSeek,
                     onOpenQualityDialog = onOpenQualityDialog,
                     onToggleShuffle = onToggleShuffle,
