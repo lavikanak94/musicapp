@@ -4,6 +4,48 @@ import kotlin.math.abs
 
 const val LYRIC_LINE_LEAD_IN_MS = 300L
 const val INTERLUDE_MIN_GAP_MS = 4_500L
+const val BG_REVEAL_LEAD_IN_MS = 260L
+const val BG_REVEAL_LINGER_MS = 200L
+const val BG_REVEAL_DURATION_MS = 380
+
+/** Matches Desktop NowPlayingView.qml:1426-1429, 1690-1695 reveal window ([start - 260ms, end + 200ms]). */
+fun shouldRevealBackgroundVocal(
+    effectiveMs: Double,
+    startMs: Long,
+    endMs: Long,
+    parentNearby: Boolean,
+): Boolean {
+    if (!parentNearby) return false
+    val safeEnd = if (endMs > startMs) endMs else (startMs + 3_500L)
+    return effectiveMs >= (startMs - BG_REVEAL_LEAD_IN_MS).toDouble() &&
+        effectiveMs <= (safeEnd + BG_REVEAL_LINGER_MS).toDouble()
+}
+
+internal fun resolveStandaloneBgScaleTarget(
+    baseScale: Float,
+    isStandaloneBg: Boolean,
+    isSynced: Boolean,
+    isManualScroll: Boolean,
+    standaloneVisible: Boolean,
+): Float = if (isStandaloneBg && isSynced && !isManualScroll) {
+    baseScale * (if (standaloneVisible) 1f else 0.95f)
+} else {
+    baseScale
+}
+
+internal fun isBackgroundRowHot(
+    effectiveMs: Double,
+    lineStartMs: Long,
+    lineEndMs: Long,
+    bgStartMs: Long = lineStartMs,
+    bgEndMs: Long = lineEndMs,
+): Boolean {
+    val safeLineEnd = if (lineEndMs > lineStartMs) lineEndMs else (lineStartMs + 4_000L)
+    val safeBgEnd = if (bgEndMs > bgStartMs) bgEndMs else bgStartMs
+    val start = minOf(lineStartMs, bgStartMs)
+    val end = maxOf(safeLineEnd, safeBgEnd)
+    return effectiveMs >= (start - 600L).toDouble() && effectiveMs <= (end + 800L).toDouble()
+}
 
 data class LyricWord(
     val text: String,
@@ -90,6 +132,189 @@ data class LyricsFrameSnapshot(
     val anchorIndex: Int = -1,
     val states: List<LineFrameState> = emptyList(),
 )
+
+/**
+ * Single responsive source of truth for synced-lyrics typography, spacing, scale headroom,
+ * and scroll/fade geometry, derived from Desktop Musicapp (NowPlayingView.qml) dimensionless ratios
+ * and bounded cleanly for 360dp compact phones through 600dp+ foldables/tablets.
+ */
+data class LyricsLayoutMetrics(
+    val mainFontSp: Float,
+    val bgFontSp: Float,
+    val mainLineHeightRatio: Float,
+    val subLineHeightRatio: Float,
+    val letterSpacingRatio: Float,
+    val subLetterSpacingRatio: Float,
+    val subActiveAlpha: Float,
+    val subUnsungAlpha: Float,
+    val entrySpacingDp: Float,
+    val subLineGapDp: Float,
+    val horizontalInsetDp: Float,
+    val topPadDp: Float,
+    val bottomPaddingRatio: Float,
+    val activeScale: Float,
+    val inactiveScale: Float,
+    val textWidthFraction: Float,
+    val desktopAnchorRatio: Float,
+    val desktopEdgeMaskTop: Float,
+    val desktopEdgeMaskBottom: Float,
+)
+
+/**
+ * Computes responsive [LyricsLayoutMetrics] from the actual lyrics container dimensions
+ * ([viewportWidthDp], [viewportHeightDp]) and system [fontScale]. Zero phone-specific hardcoding.
+ */
+fun computeLyricsLayoutMetrics(
+    viewportWidthDp: Float,
+    viewportHeightDp: Float,
+    fontScale: Float = 1f,
+    isWideSplit: Boolean = false,
+): LyricsLayoutMetrics {
+    val safeW = viewportWidthDp.coerceAtLeast(240f)
+    val safeH = viewportHeightDp.coerceAtLeast(360f)
+    val safeFs = fontScale.coerceIn(0.85f, 1.35f)
+    val wide = isWideSplit || safeW >= 600f
+    // Desktop NowPlayingView.qml:235-243 dimensionless ratios, damped gently above fontScale=1.0
+    // so accessibility large text stays clearly larger without blowing up wraps on compact phones.
+    val rawMain = if (wide) {
+        minOf(safeH * 0.0485f, safeW * 0.068f).coerceIn(30f, 44f)
+    } else {
+        minOf(safeW * 0.079f, safeH * 0.038f).coerceIn(27f, 36f)
+    }
+    val fsDamp = if (safeFs > 1f) 1f + (safeFs - 1f) * 0.45f else 1f
+    val mainFontSp = (rawMain / fsDamp).coerceIn(24f, 44f)
+    val effectiveMainForSpacing = mainFontSp * safeFs
+    val bgFontSp = (mainFontSp * 0.58f).coerceIn(17f, 24f)
+    val entrySpacingDp = (effectiveMainForSpacing * (if (wide) 1.02f else 0.80f)).coerceIn(22f, 44f)
+    val subLineGapDp = (effectiveMainForSpacing * (5f / 38f)).coerceIn(3f, 6f)
+    val horizontalInsetDp = (safeW * 0.060f).coerceIn(20f, 36f)
+    val topPadDp = (effectiveMainForSpacing * 0.45f).coerceIn(12f, 20f)
+    val activeScale = 1.04f
+    val inactiveScale = 0.96f
+    // Reserve layout width headroom so scaling active lines to 1.04x around their edge TransformOrigin
+    // stays flush to the margin rail without clipping or triggering line re-wraps.
+    val textWidthFraction = 1f / activeScale
+    return LyricsLayoutMetrics(
+        mainFontSp = mainFontSp,
+        bgFontSp = bgFontSp,
+        mainLineHeightRatio = 1.12f,
+        subLineHeightRatio = 1.14f,
+        letterSpacingRatio = -0.015f,
+        subLetterSpacingRatio = -0.010f,
+        subActiveAlpha = 0.84f,
+        subUnsungAlpha = 0.42f,
+        entrySpacingDp = entrySpacingDp,
+        subLineGapDp = subLineGapDp,
+        horizontalInsetDp = horizontalInsetDp,
+        topPadDp = topPadDp,
+        bottomPaddingRatio = 0.56f,
+        activeScale = activeScale,
+        inactiveScale = inactiveScale,
+        textWidthFraction = textWidthFraction,
+        desktopAnchorRatio = 0.34f,
+        desktopEdgeMaskTop = 0.07f,
+        desktopEdgeMaskBottom = 0.89f,
+    )
+}
+
+/**
+ * Computes the deterministic absolute scroll offset (in px) for [targetIndex] from measured
+ * row heights so rapid line transitions, seeks, and collapsing interlude slots never accumulate drift.
+ */
+fun computeAbsoluteScrollTargetPx(
+    itemHeightsPx: List<Int>,
+    targetIndex: Int,
+    anchorOffsetFromTopPx: Int,
+    maxScrollPx: Int,
+): Int {
+    if (itemHeightsPx.isEmpty() || targetIndex <= 0) return 0
+    var y = 0
+    val clampedIdx = targetIndex.coerceAtMost(itemHeightsPx.lastIndex)
+    for (i in 0 until clampedIdx) {
+        y += itemHeightsPx[i].coerceAtLeast(0)
+    }
+    return (y - anchorOffsetFromTopPx.coerceAtLeast(0)).coerceIn(0, maxScrollPx.coerceAtLeast(0))
+}
+
+/** Standalone items rendered inside the synced lyrics list (intro dots, lyric lines, and mid-song interlude dots). */
+sealed class LyricDisplayEntry {
+    abstract val stableKey: String
+
+    data class IntroDots(val firstLineStartMs: Long) : LyricDisplayEntry() {
+        override val stableKey: String = "intro_dots"
+    }
+
+    data class Line(val lineIndex: Int, val line: LyricLine) : LyricDisplayEntry() {
+        override val stableKey: String = "line_${line.startMs}_$lineIndex"
+    }
+
+    data class MidInterludeDots(val gap: InterludeGap) : LyricDisplayEntry() {
+        override val stableKey: String = "mid_dots_${gap.afterLineIndex}_${gap.startMs}"
+    }
+}
+
+/**
+ * Builds the flat list of standalone main-lyric entries so both intro and mid-song interlude dots
+ * occupy their own independent row instead of sitting inside the previous lyric's Column.
+ */
+fun buildLyricDisplayEntries(
+    lyrics: ParsedLyrics?,
+    interludeGaps: List<InterludeGap>,
+): List<LyricDisplayEntry> {
+    if (lyrics == null || lyrics.lines.isEmpty()) return emptyList()
+    val out = ArrayList<LyricDisplayEntry>(lyrics.lines.size + interludeGaps.size + 1)
+    val firstStartMs = lyrics.lines.first().startMs
+    if (lyrics.isSynced && firstStartMs >= 2_000L) {
+        out += LyricDisplayEntry.IntroDots(firstStartMs)
+    }
+    val gapByAfterLine = interludeGaps.associateBy { it.afterLineIndex }
+    for (i in lyrics.lines.indices) {
+        out += LyricDisplayEntry.Line(i, lyrics.lines[i])
+        val gap = gapByAfterLine[i]
+        if (gap != null) {
+            out += LyricDisplayEntry.MidInterludeDots(gap)
+        }
+    }
+    return out
+}
+
+/**
+ * Resolves the active LazyColumn item index across standalone intro/mid-song interlude rows and lyric lines.
+ * - During an active intro interlude: targets IntroDots.
+ * - During an active mid-song interlude: targets that gap's standalone MidInterludeDots row.
+ * - While a mid-song interlude is collapsing ([exitingMidGapAfterLine]): stays anchored on that
+ *   collapsing interlude item so its height collapse pulls the upcoming line up smoothly with zero
+ *   double-scroll overshoot into the header.
+ * - Otherwise: targets the lyric line matching [scrollAnchorLineIdx].
+ */
+fun resolveActiveDisplayIndex(
+    entries: List<LyricDisplayEntry>,
+    scrollAnchorLineIdx: Int,
+    interludeState: InterludeState,
+    exitingMidGapAfterLine: Int = -2,
+): Int {
+    if (entries.isEmpty()) return 0
+    if (interludeState.active) {
+        if (interludeState.isIntro) {
+            val idx = entries.indexOfFirst { it is LyricDisplayEntry.IntroDots }
+            if (idx >= 0) return idx
+        } else {
+            val idx = entries.indexOfFirst {
+                it is LyricDisplayEntry.MidInterludeDots && it.gap.afterLineIndex == interludeState.afterLineIndex
+            }
+            if (idx >= 0) return idx
+        }
+    }
+    if (exitingMidGapAfterLine >= 0 && scrollAnchorLineIdx <= exitingMidGapAfterLine) {
+        val midIdx = entries.indexOfFirst {
+            it is LyricDisplayEntry.MidInterludeDots && it.gap.afterLineIndex == exitingMidGapAfterLine
+        }
+        if (midIdx >= 0) return midIdx
+    }
+    if (scrollAnchorLineIdx < 0) return 0
+    val lineItem = entries.indexOfFirst { it is LyricDisplayEntry.Line && it.lineIndex == scrollAnchorLineIdx }
+    return if (lineItem >= 0) lineItem else 0
+}
 
 /** Returns the effective end timestamp of a lyric line, including word and background spans. */
 fun ParsedLyrics.lineEffectiveEndMs(index: Int): Long {
@@ -400,7 +625,12 @@ fun ParsedLyrics.computeFrameSnapshot(
         val exitTail = if (act) 0f else lineExitTailAt(i, effectiveMs, cachedGaps)
         val wake = maxOf(awakening, exitTail)
         val blur = if (wake >= 0.999f) 0f else desktopLineBlurRadius(dist, glassQuality) * (1f - wake)
-        val baseOp = desktopLineTargetOpacity(dist, isPast = i < rawAnchor, isBackground = lines[i].isBackground, isSynced = true)
+        val baseOp = desktopLineTargetOpacity(
+            distance = dist,
+            isPast = if (gapAfter >= 0) i <= gapAfter else i < rawAnchor,
+            isBackground = lines[i].isBackground,
+            isSynced = true,
+        )
         val activeOp = if (lines[i].isBackground) 0.84f else 1.0f
         // Pre-sweep incoming word-synced lines awaken to unsungAlpha (0.44f), NEVER flashing 100% solid white
         // before word 0 ignites. Already-lit outgoing lines (exitTail > 0) fade smoothly from activeOp.

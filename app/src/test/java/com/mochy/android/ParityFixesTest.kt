@@ -4,20 +4,28 @@ import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.SettingsStore
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LrcParser
+import com.mochy.android.lyrics.LyricDisplayEntry
 import com.mochy.android.lyrics.LyricLine
 import com.mochy.android.lyrics.LyricWord
 import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.lyrics.WordGroup
+import com.mochy.android.lyrics.buildLyricDisplayEntries
+import com.mochy.android.lyrics.computeAbsoluteScrollTargetPx
 import com.mochy.android.lyrics.computeFrameSnapshot
 import com.mochy.android.lyrics.computeInterludes
+import com.mochy.android.lyrics.computeLyricsLayoutMetrics
 import com.mochy.android.lyrics.computeSyllableSweep
 import com.mochy.android.lyrics.desktopLineTargetOpacity
 import com.mochy.android.lyrics.interludeStateAt
+import com.mochy.android.lyrics.isBackgroundRowHot
 import com.mochy.android.lyrics.pairTrailingOrphanGroups
 import com.mochy.android.lyrics.preventTrailingOrphanText
+import com.mochy.android.lyrics.resolveActiveDisplayIndex
 import com.mochy.android.lyrics.resolveScrollAnchorIndex
+import com.mochy.android.lyrics.resolveStandaloneBgScaleTarget
 import com.mochy.android.lyrics.shouldActivateWordSweep
+import com.mochy.android.lyrics.shouldRevealBackgroundVocal
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.ResolvedStream
@@ -27,9 +35,13 @@ import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.ui.BackAction
 import com.mochy.android.ui.BackNavSnapshot
+import com.mochy.android.ui.components.SyllableVisualState
 import com.mochy.android.ui.components.computeAndroidTopAnchorOffsetPx
 import com.mochy.android.ui.components.computeAudioLeadMs
+import com.mochy.android.ui.components.computeDesktopSustainGlow
+import com.mochy.android.ui.components.computeGlowScale
 import com.mochy.android.ui.components.computeLyricsBottomFadeBand
+import com.mochy.android.ui.components.computeSustainGate
 import com.mochy.android.ui.components.computeLyricsTargetOffsetPx
 import com.mochy.android.ui.components.isInControlsTouchZone
 import com.mochy.android.ui.resolveBackAction
@@ -1263,5 +1275,227 @@ class ParityFixesTest {
         val d1 = desktopLineTargetOpacity(distance = 1, isPast = false, isBackground = false, isSynced = true)
         val d2 = desktopLineTargetOpacity(distance = 2, isPast = false, isBackground = false, isSynced = true)
         assertTrue((d1 - d2) in 0.01f..0.10f)
+    }
+
+    @Test
+    fun desktopSustainGlowMatchesQmlFormulaAndBlocksQueuedAndPast() {
+        // Strictly 0 on QUEUED, PAST, reduced quality, and outside mid-sweep (0.002..0.998).
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.QUEUED, 0.5f, 1200.0, true, wordText = "time"), 0.0001f)
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.PAST, 0.5f, 1200.0, true, wordText = "time"), 0.0001f)
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 1200.0, false, wordText = "time"), 0.0001f)
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.002f, 1200.0, true, wordText = "time"), 0.0001f)
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.998f, 1200.0, true, wordText = "time"), 0.0001f)
+
+        // Short, medium, and fast polysyllabic words get strictly 0 glow.
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 150.0, true, wordText = "the"), 0.0001f)
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 500.0, true, wordText = "never"), 0.0001f)
+        assertEquals(0f, computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 800.0, true, wordText = "imagination"), 0.0001f)
+
+        // Punctuation doesn't penalize pace: "stay," (800 ms, 4 letters = 200 ms/char) blooms partially.
+        val stayGate = computeSustainGate(800L, "stay,")
+        assertTrue("Expected partial gate for 'stay,', got $stayGate", stayGate > 0f && stayGate < 1f)
+        val stayGlow = computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 800.0, true, wordText = "stay,")
+        val fullPeakAt800 = 0.95f * (0.65f + 0.95f * (800f / 750f))
+        assertTrue(stayGlow > 0f && stayGlow < fullPeakAt800)
+
+        // Held note ("time", 1100 ms, 4 letters): near-zero at sweep entry, peaks at 0.5, matches Desktop peak at glowScale = 1f.
+        val entry = computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.01f, 1100.0, true, wordText = "time")
+        val peak = computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 1100.0, true, wordText = "time")
+        val phonePeak = computeDesktopSustainGlow(SyllableVisualState.ACTIVE, 0.5f, 1100.0, true, glowScale = 0.75f, wordText = "time")
+        val expectedDesktopPeak = 0.95f * (0.65f + 0.95f * (1100f / 750f))
+        assertTrue("Expected near-zero entry glow, got $entry", entry in 0f..0.08f)
+        assertEquals(expectedDesktopPeak, peak, 0.001f)
+        assertTrue("Expected phone sustained peak < 2.0f, got $phonePeak", phonePeak > 0f && phonePeak < 2.0f)
+    }
+
+    @Test
+    fun glowScaleAdaptsByWindowWidthAndPreventsPhoneSustainedClipping() {
+        assertEquals(0.75f, computeGlowScale(320f), 0.0001f)
+        assertEquals(0.75f, computeGlowScale(360f), 0.0001f)
+        assertEquals(0.75f + 0.25f * (52f / 480f), computeGlowScale(412f), 0.0005f)
+        assertEquals(0.875f, computeGlowScale(600f), 0.0001f)
+        assertEquals(1.00f, computeGlowScale(840f), 0.0001f)
+        assertEquals(1.00f, computeGlowScale(1200f), 0.0001f)
+
+        val phoneScale = computeGlowScale(412f)
+        val phoneSustained = computeDesktopSustainGlow(
+            sweepState = SyllableVisualState.ACTIVE,
+            sweep = 0.5f,
+            durationMs = 2000.0,
+            highQuality = true,
+            glowScale = phoneScale,
+            wordText = "time",
+        )
+        assertTrue("Expected phone sustained glow < 2.0f, got $phoneSustained", phoneSustained < 2.0f)
+
+        val desktopSustained = computeDesktopSustainGlow(
+            sweepState = SyllableVisualState.ACTIVE,
+            sweep = 0.5f,
+            durationMs = 2000.0,
+            highQuality = true,
+            glowScale = computeGlowScale(960f),
+            wordText = "time",
+        )
+        assertEquals(0.95f * (0.65f + 0.95f * 1.85f * 1.0f), desktopSustained, 0.001f)
+    }
+
+    @Test
+    fun standaloneInterludeRowsHoldActiveFocusAndAdvanceCleanlyOnExit() {
+        val lyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(
+                    startMs = 10_000L,
+                    endMs = 14_000L,
+                    text = "So much for closure",
+                    words = listOf(LyricWord("So ", 10_000L, 12_000L), LyricWord("closure", 12_000L, 14_000L)),
+                ),
+                LyricLine(
+                    startMs = 25_000L, // 11s mid-song interlude gap
+                    endMs = 29_000L,
+                    text = "I get the message",
+                    words = listOf(LyricWord("I ", 25_000L, 26_000L), LyricWord("message", 26_000L, 29_000L)),
+                ),
+            ),
+            isSynced = true,
+            isWordSynced = true,
+        )
+        val gaps = lyrics.computeInterludes()
+        assertEquals(1, gaps.size)
+        val entries = buildLyricDisplayEntries(lyrics, gaps)
+        // [IntroDots, Line(0), MidInterludeDots(after=0), Line(1)]
+        assertEquals(4, entries.size)
+        assertTrue(entries[0] is LyricDisplayEntry.IntroDots)
+        assertTrue(entries[1] is LyricDisplayEntry.Line && (entries[1] as LyricDisplayEntry.Line).lineIndex == 0)
+        assertTrue(entries[2] is LyricDisplayEntry.MidInterludeDots)
+        assertTrue(entries[3] is LyricDisplayEntry.Line && (entries[3] as LyricDisplayEntry.Line).lineIndex == 1)
+
+        // During intro interlude: IntroDots (index 0) is active target.
+        val introState = lyrics.interludeStateAt(4_000L, gaps)
+        assertEquals(0, resolveActiveDisplayIndex(entries, -1, introState))
+
+        // During mid-song interlude: MidInterludeDots (index 2) is active anchor,
+        // previous line 0 is dimmed PAST (inactive), and upcoming line 1 stays QUEUED.
+        val midMs = 18_000L
+        val midState = lyrics.interludeStateAt(midMs, gaps)
+        assertTrue(midState.active && !midState.isIntro)
+        assertEquals(2, resolveActiveDisplayIndex(entries, 0, midState))
+        val midSnap = lyrics.computeFrameSnapshot(midMs.toDouble(), "high", gaps, 0, false)
+        assertFalse(midSnap.states[0].active)
+        assertTrue(midSnap.states[0].opacity <= desktopLineTargetOpacity(1, isPast = true, isBackground = false, isSynced = true) + 0.001f)
+        assertFalse(midSnap.states[1].active)
+
+        // While interlude dots are collapsing (endMs - 620ms = 24_380ms): keep scroll anchored on
+        // the collapsing MidInterludeDots item (index 2) so its own height collapse pulls line 1 up
+        // smoothly with zero double-scroll overshoot, while line 1 remains QUEUED until startMs.
+        val exitMs = 24_500L
+        val exitState = lyrics.interludeStateAt(exitMs, gaps)
+        assertFalse(exitState.active)
+        assertEquals(2, resolveActiveDisplayIndex(entries, 0, exitState, exitingMidGapAfterLine = 0))
+        val preIgniteSweep = shouldActivateWordSweep(
+            isLineActive = lyrics.computeFrameSnapshot(exitMs.toDouble(), "high", gaps, 0, false).states[1].active,
+            anchorDist = 0,
+            isWordSynced = true,
+            firstWordStartMs = 25_000L,
+            effectiveMs = exitMs.toDouble(),
+            isManualScroll = false,
+        )
+        assertFalse(preIgniteSweep)
+
+        // Once line 1 starts (25_000ms), line 1 is both active scroll index (3) and sweeping.
+        val startSnap = lyrics.computeFrameSnapshot(25_000.0, "high", gaps, 0, false)
+        assertEquals(3, resolveActiveDisplayIndex(entries, 1, lyrics.interludeStateAt(25_000L, gaps)))
+        assertTrue(startSnap.states[1].active)
+    }
+
+    @Test
+    fun lyricsLayoutMetricsScaleMonotonicallyAcrossDevicesAndFontScales() {
+        val compact = computeLyricsLayoutMetrics(360f, 640f, fontScale = 1.0f)
+        val tall = computeLyricsLayoutMetrics(360f, 800f, fontScale = 1.0f)
+        val std393 = computeLyricsLayoutMetrics(393f, 852f, fontScale = 1.0f)
+        val std412 = computeLyricsLayoutMetrics(412f, 915f, fontScale = 1.0f)
+        val large440 = computeLyricsLayoutMetrics(440f, 956f, fontScale = 1.0f)
+        val tablet600 = computeLyricsLayoutMetrics(600f, 960f, fontScale = 1.0f)
+
+        val all = listOf(compact, tall, std393, std412, large440, tablet600)
+        for (m in all) {
+            assertTrue(m.mainFontSp > 20f && m.mainFontSp.isFinite())
+            assertTrue(m.bgFontSp in 17f..24f && m.bgFontSp < m.mainFontSp)
+            assertTrue(m.mainLineHeightRatio > 1.0f)
+            assertTrue(m.subLineHeightRatio > 1.0f)
+            assertEquals(-0.010f, m.subLetterSpacingRatio, 0.0001f)
+            assertEquals(0.84f, m.subActiveAlpha, 0.0001f)
+            assertEquals(0.42f, m.subUnsungAlpha, 0.0001f)
+            assertTrue(m.entrySpacingDp > 0f && m.entrySpacingDp.isFinite())
+            assertTrue(m.desktopAnchorRatio in 0.25f..0.45f)
+            // textWidthFraction reserves exact headroom so activeScale never overflows right edge.
+            assertEquals(1.0f, m.textWidthFraction * m.activeScale, 0.001f)
+        }
+        // Monotonic scaling across increasing device widths/heights.
+        assertTrue(compact.mainFontSp <= tall.mainFontSp)
+        assertTrue(tall.mainFontSp < std393.mainFontSp)
+        assertTrue(std393.mainFontSp < std412.mainFontSp)
+        assertTrue(std412.mainFontSp < large440.mainFontSp)
+        assertTrue(large440.mainFontSp < tablet600.mainFontSp)
+
+        // Font scale 0.85f / 1.0f / 1.3f stays safe and finite.
+        val fs085 = computeLyricsLayoutMetrics(393f, 852f, fontScale = 0.85f)
+        val fs130 = computeLyricsLayoutMetrics(393f, 852f, fontScale = 1.30f)
+        assertTrue(fs085.mainFontSp * 0.85f < std393.mainFontSp)
+        assertTrue(fs130.mainFontSp * 1.30f > std393.mainFontSp)
+        assertTrue(fs130.entrySpacingDp >= std393.entrySpacingDp)
+    }
+
+    @Test
+    fun absoluteScrollTargetMathNeverDriftsOnRapidSwitchesOrSeeks() {
+        val heights = listOf(120, 140, 96, 180, 110, 150) // includes a wrapped 180px row and 96px interlude
+        assertEquals(0, computeAbsoluteScrollTargetPx(heights, targetIndex = 0, anchorOffsetFromTopPx = 30, maxScrollPx = 600))
+        // Target index 3 = 120 + 140 + 96 = 356; minus 30px anchor = 326px regardless of prior scroll position.
+        assertEquals(326, computeAbsoluteScrollTargetPx(heights, targetIndex = 3, anchorOffsetFromTopPx = 30, maxScrollPx = 600))
+        // Interlude slot collapses from 96 -> 0: target shifts deterministically by exact -96px (no drift).
+        val collapsed = listOf(120, 140, 0, 180, 110, 150)
+        assertEquals(230, computeAbsoluteScrollTargetPx(collapsed, targetIndex = 3, anchorOffsetFromTopPx = 30, maxScrollPx = 600))
+        // Bounds clamp safely.
+        assertEquals(600, computeAbsoluteScrollTargetPx(heights, targetIndex = 99, anchorOffsetFromTopPx = 0, maxScrollPx = 600))
+        assertEquals(0, computeAbsoluteScrollTargetPx(emptyList(), targetIndex = 3, anchorOffsetFromTopPx = 30, maxScrollPx = 600))
+    }
+
+    @Test
+    fun backgroundVocalRevealWindowMatchesDesktopTiming() {
+        // Window is [startMs - 260, endMs + 200] when parent line is nearby.
+        assertFalse(shouldRevealBackgroundVocal(9_739.0, 10_000L, 12_000L, parentNearby = true))
+        assertTrue(shouldRevealBackgroundVocal(9_740.0, 10_000L, 12_000L, parentNearby = true))
+        assertTrue(shouldRevealBackgroundVocal(12_200.0, 10_000L, 12_000L, parentNearby = true))
+        assertFalse(shouldRevealBackgroundVocal(12_201.0, 10_000L, 12_000L, parentNearby = true))
+        assertFalse(shouldRevealBackgroundVocal(10_500.0, 10_000L, 12_000L, parentNearby = false))
+    }
+
+    @Test
+    fun standaloneBgScaleTargetUnifiesCurveCorrectly() {
+        // Regular line is untouched regardless of visibility.
+        assertEquals(1.04f, resolveStandaloneBgScaleTarget(1.04f, isStandaloneBg = false, isSynced = true, isManualScroll = false, standaloneVisible = false), 0.0001f)
+        // Standalone visible active keeps full 1.04f.
+        assertEquals(1.04f, resolveStandaloneBgScaleTarget(1.04f, isStandaloneBg = true, isSynced = true, isManualScroll = false, standaloneVisible = true), 0.0001f)
+        // Standalone hidden inactive scales to 0.96f * 0.95f.
+        assertEquals(0.96f * 0.95f, resolveStandaloneBgScaleTarget(0.96f, isStandaloneBg = true, isSynced = true, isManualScroll = false, standaloneVisible = false), 0.0001f)
+        // Unsynced and manual scroll keep baseScale untouched.
+        assertEquals(0.96f, resolveStandaloneBgScaleTarget(0.96f, isStandaloneBg = true, isSynced = false, isManualScroll = false, standaloneVisible = false), 0.0001f)
+        assertEquals(0.96f, resolveStandaloneBgScaleTarget(0.96f, isStandaloneBg = true, isSynced = true, isManualScroll = true, standaloneVisible = false), 0.0001f)
+    }
+
+    @Test
+    fun backgroundRowHotWindowMatchesDesktopGating() {
+        // [min(lineStart, bgStart) - 600, max(safeLineEnd, safeBgEnd) + 800]
+        assertFalse(isBackgroundRowHot(9_399.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        assertTrue(isBackgroundRowHot(9_400.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        assertTrue(isBackgroundRowHot(11_000.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        // Linger (end + 200) and exit (end + 580) stay hot.
+        assertTrue(isBackgroundRowHot(12_700.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        assertTrue(isBackgroundRowHot(13_080.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        // Boundary end + 800 inclusive, end + 801 false.
+        assertTrue(isBackgroundRowHot(13_300.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        assertFalse(isBackgroundRowHot(13_301.0, 10_000L, 12_000L, bgStartMs = 10_200L, bgEndMs = 12_500L))
+        // lineEndMs <= lineStartMs falls back to lineStartMs + 4000 ms.
+        assertTrue(isBackgroundRowHot(14_800.0, 10_000L, 10_000L, bgStartMs = 10_000L, bgEndMs = 10_000L))
+        assertFalse(isBackgroundRowHot(14_801.0, 10_000L, 10_000L, bgStartMs = 10_000L, bgEndMs = 10_000L))
     }
 }

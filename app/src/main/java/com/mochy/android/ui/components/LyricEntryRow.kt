@@ -26,11 +26,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mochy.android.lyrics.BG_REVEAL_DURATION_MS
 import com.mochy.android.lyrics.LineFrameState
 import com.mochy.android.lyrics.LyricLine
+import com.mochy.android.lyrics.LyricsLayoutMetrics
 import com.mochy.android.lyrics.desktopManualScrollBlurRadius
 import com.mochy.android.lyrics.desktopManualScrollTargetOpacity
+import com.mochy.android.lyrics.resolveStandaloneBgScaleTarget
 import com.mochy.android.lyrics.shouldActivateWordSweep
+import com.mochy.android.lyrics.shouldRevealBackgroundVocal
 import com.mochy.android.ui.theme.InterFontFamily
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -47,13 +51,15 @@ internal fun LyricEntryRow(
     staggerSerial: Int,
     autoFollow: Boolean,
     effectivePosDouble: Double,
-    mainFontSp: Float,
+    metrics: LyricsLayoutMetrics,
     glassQuality: String,
     onClick: () -> Unit,
 ) {
     val isActive = frameState.active
     val awakening = frameState.awakening
     val highQuality = glassQuality != "reduced"
+    val mainFontSp = metrics.mainFontSp
+    val subFontSp = metrics.bgFontSp
 
     // Gate active visual emphasis, scale, and word sweep together on the exact same
     // effectivePosDouble / firstWordMs contract so queued row #2 never lights up early.
@@ -70,7 +76,7 @@ internal fun LyricEntryRow(
 
     val targetAlpha = when {
         !isSynced -> if (line.isBackground) 0.65f else 0.90f
-        visualActive -> if (line.isBackground) 0.84f else 1.0f
+        visualActive -> if (line.isBackground) metrics.subActiveAlpha else 1.0f
         isManualScroll -> desktopManualScrollTargetOpacity(manualDist, line.isBackground)
         else -> minOf(frameState.opacity, 0.44f)
     }
@@ -94,10 +100,30 @@ internal fun LyricEntryRow(
         else -> 2.2.dp
     }
 
-    // Tie scale and word sweep to the exact same transition frame (wordSweepActive / visualActive).
-    val targetScaleBase = if (visualActive) 1.04f else 0.96f
-    val animatedScaleBase by animateFloatAsState(
-        targetScaleBase,
+    val isStandaloneBg = line.isBackground
+    // Standalone background vocal reveal/exit animation matching Desktop NowPlayingView.qml:1424-1433
+    // (260 ms lead-in, 200 ms linger, 380 ms InOutCubic fade/slide; scale unified on 520 ms GlideEasing).
+    val standaloneEndMs = if (line.endMs > line.startMs) line.endMs else (line.startMs + 3_500L)
+    val standaloneVisible = !isStandaloneBg || !isSynced || isManualScroll ||
+        shouldRevealBackgroundVocal(
+            effectiveMs = effectivePosDouble,
+            startMs = line.startMs,
+            endMs = standaloneEndMs,
+            parentNearby = isActive || awakening > 0.15f || frameState.dist <= 1,
+        )
+
+    // Tie scale and word sweep to the exact same transition frame (wordSweepActive / visualActive),
+    // folding standalone background scale (0.95..1.0) into one 520 ms GlideEasing curve.
+    val targetScaleBase = if (visualActive) metrics.activeScale else metrics.inactiveScale
+    val targetScale = resolveStandaloneBgScaleTarget(
+        baseScale = targetScaleBase,
+        isStandaloneBg = isStandaloneBg,
+        isSynced = isSynced,
+        isManualScroll = isManualScroll,
+        standaloneVisible = standaloneVisible,
+    )
+    val animatedScale by animateFloatAsState(
+        targetScale,
         tween(LYRIC_GLIDE_DURATION_MS, easing = GlideEasing),
         label = "lScale",
     )
@@ -118,27 +144,26 @@ internal fun LyricEntryRow(
     val horizAlign = if (line.isDuetRight) Alignment.End else Alignment.Start
     val textAlign = if (line.isDuetRight) TextAlign.End else TextAlign.Start
 
-    val isStandaloneBg = line.isBackground
-    // Responsive Apple Music mobile proportions (Inter Bold 700, -0.015 tracking) uniformly across active & inactive lines.
-    val subFontSp = (mainFontSp * 0.58f).coerceIn(16f, 22f)
+    // Responsive proportions driven strictly from LyricsLayoutMetrics across all states
+    // (Desktop NowPlayingView.qml:1614,1655,1716-1720,1756-1761: Inter SemiBold 600, 1.14 lineHeight, -0.01 tracking for sub-lyrics).
     val mainFontSize = if (isStandaloneBg) subFontSp.sp else mainFontSp.sp
-    val mainLineHeight = if (isStandaloneBg) (subFontSp * 1.15f).sp else (mainFontSp * 1.12f).sp
-    val mainLetterSpacing = -((if (isStandaloneBg) subFontSp else mainFontSp) * 0.015f).sp
-    val mainFontWeight = if (isStandaloneBg) FontWeight.Medium else FontWeight.Bold
+    val mainLineHeight = if (isStandaloneBg) (subFontSp * metrics.subLineHeightRatio).sp else (mainFontSp * metrics.mainLineHeightRatio).sp
+    val mainLetterSpacing = if (isStandaloneBg) (subFontSp * metrics.subLetterSpacingRatio).sp else (mainFontSp * metrics.letterSpacingRatio).sp
+    val mainFontWeight = if (isStandaloneBg) FontWeight.SemiBold else FontWeight.Bold
 
-    // Standalone background vocal reveal/exit animation (starts 80 ms before trace begins).
-    val standaloneEndMs = if (line.endMs > line.startMs) line.endMs else (line.startMs + 3_500L)
-    val standaloneVisible = !isStandaloneBg || !isSynced || isManualScroll ||
-        (effectivePosDouble >= (line.startMs - 80L).toDouble() &&
-            effectivePosDouble <= (standaloneEndMs + 200L).toDouble() &&
-            (isActive || awakening > 0.15f || frameState.dist <= 1))
+    val standaloneReveal by animateFloatAsState(
+        targetValue = if (standaloneVisible) 1f else 0f,
+        animationSpec = tween(durationMillis = BG_REVEAL_DURATION_MS, easing = InOutCubicEasing),
+        label = "standaloneReveal",
+    )
 
     val baseModifier = Modifier
         .fillMaxWidth()
         .graphicsLayer {
-            scaleX = animatedScaleBase
-            scaleY = animatedScaleBase
-            translationY = staggerAnim.value * density
+            scaleX = animatedScale
+            scaleY = animatedScale
+            translationY = staggerAnim.value * density +
+                (if (isStandaloneBg && isSynced && !isManualScroll) (1f - standaloneReveal) * (-10f * density) else 0f)
             transformOrigin = TransformOrigin(if (line.isDuetRight) 1f else 0f, 0.5f)
         }
         .let { m ->
@@ -153,27 +178,29 @@ internal fun LyricEntryRow(
             onClick = onClick,
         )
 
-    // Attached sub-lyric strictly gated to [bgStartMs - 80, bgEndMs + 200] and faded purely via GPU alpha
-    // Fixed reserved slot faded via GPU alpha to avoid list reflow and right-edge drift.
+    // Attached sub-lyric matching Desktop NowPlayingView.qml:1690-1708:
+    // Fixed reserved slot (zero sibling row jump) with 260 ms lead-in, 200 ms linger,
+    // 380 ms InOutCubic fade + 0.95->1.0 scale + -10dp->0 slide.
     val bgStartMs = line.backgroundWords.firstOrNull()?.startMs ?: line.startMs
     val bgEndMs = line.backgroundWords.lastOrNull()?.endMs
         ?: if (line.endMs > line.startMs) line.endMs else line.startMs + 4_000L
     val bgVisible = line.backgroundText.isNotEmpty() &&
         !isManualScroll &&
-        (isActive || awakening > 0.15f || frameState.dist <= 1) &&
-        effectivePosDouble >= (bgStartMs - 80L).toDouble() &&
-        effectivePosDouble <= (bgEndMs + 200L).toDouble()
+        shouldRevealBackgroundVocal(
+            effectiveMs = effectivePosDouble,
+            startMs = bgStartMs,
+            endMs = bgEndMs,
+            parentNearby = isActive || awakening > 0.15f || frameState.dist <= 1,
+        )
 
     val subReveal by animateFloatAsState(
         targetValue = if (bgVisible) 1f else 0f,
-        animationSpec = tween(durationMillis = if (bgVisible) 280 else 260, easing = OutCubicEasing),
+        animationSpec = tween(durationMillis = BG_REVEAL_DURATION_MS, easing = InOutCubicEasing),
         label = "subReveal",
     )
-    val standaloneReveal by animateFloatAsState(
-        targetValue = if (standaloneVisible) 1f else 0f,
-        animationSpec = tween(durationMillis = if (standaloneVisible) 280 else 260, easing = OutCubicEasing),
-        label = "standaloneReveal",
-    )
+    // Anchor sub-lyric base alpha at subActiveAlpha (0.84f) through enter & exit so parent
+    // visualActive true->false never pops 0.84 -> 1.0 mid-fade.
+    val bgBaseAlpha = metrics.subActiveAlpha
 
     val mainSweepState = when {
         wordSweepActive -> SyllableVisualState.ACTIVE
@@ -188,24 +215,28 @@ internal fun LyricEntryRow(
     }
 
     Column(modifier = rowModifier, horizontalAlignment = horizAlign) {
-        // Pre-mount WordGroupFlow on adjacent lines (abs(anchorDist) <= 1) so becoming active never swaps
-        // Text -> FlowRow mid-transition or alters measured row height/line wrapping.
-        // Sweep state is strictly QUEUED while anchorDist > 0 and not yet active so row #2 never flashes white.
+        // Reserve horizontal width headroom (1 / activeScale) so scaling active lines to 1.04x around
+        // their edge TransformOrigin never clips or shifts line wrapping.
+        // Render WordGroupFlow consistently for ALL word-synced lines (never swap Text <-> FlowRow
+        // mid-scroll) so line breaks and measured row heights stay 100% invariant across every state.
         val useWordFlow = isWordSynced &&
             line.words.isNotEmpty() &&
-            !isManualScroll &&
-            (visualActive || abs(anchorDist) <= 1)
+            !isManualScroll
+        val contentWidthMod = Modifier.fillMaxWidth(metrics.textWidthFraction)
         if (useWordFlow) {
             WordGroupFlow(
                 clusters = line.displayWordClusters,
                 effectivePosDouble = effectivePosDouble,
                 sweepState = mainSweepState,
+                highQuality = highQuality,
                 lineAlpha = animatedAlpha,
                 fontSize = mainFontSize,
                 lineHeight = mainLineHeight,
                 letterSpacing = mainLetterSpacing,
                 fontWeight = mainFontWeight,
                 alignment = if (line.isDuetRight) Arrangement.End else Arrangement.Start,
+                unsungAlpha = if (isStandaloneBg) metrics.subUnsungAlpha else 0.44f,
+                modifier = contentWidthMod,
             )
         } else {
             Text(
@@ -217,7 +248,7 @@ internal fun LyricEntryRow(
                 lineHeight = mainLineHeight,
                 letterSpacing = mainLetterSpacing,
                 textAlign = textAlign,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = contentWidthMod,
             )
         }
 
@@ -225,17 +256,23 @@ internal fun LyricEntryRow(
             // Fixed reserved slot: always participates in layout so lower lines NEVER jump up/down.
             // Pure GPU alpha fade with edge-anchored transformOrigin keeps right-aligned rows flush to rail.
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 3.dp)
+                modifier = contentWidthMod
+                    .padding(top = metrics.subLineGapDp.dp)
                     .graphicsLayer {
-                        alpha = (if (visualActive) 0.78f else 0.92f) * subReveal
+                        val subScale = 0.95f + 0.05f * subReveal
+                        alpha = bgBaseAlpha * subReveal
+                        scaleX = subScale
+                        scaleY = subScale
+                        translationY = (1f - subReveal) * (-10f * density)
                         transformOrigin = TransformOrigin(if (line.isDuetRight) 1f else 0f, 0.5f)
                     },
             ) {
                 if (isWordSynced && line.backgroundWords.isNotEmpty()) {
+                    // Match Desktop NowPlayingView.qml:1759-1761: stay ACTIVE during the entire
+                    // reveal/exit window so lead-in frames start at unsungAlpha (0.42f) instead of
+                    // flashing 1.0f white and dropping to 0.42f at bgStartMs.
                     val bgSweepState = when {
-                        (bgVisible || subReveal > 0.01f) && effectivePosDouble >= bgStartMs.toDouble() -> SyllableVisualState.ACTIVE
+                        bgVisible || subReveal > 0.01f -> SyllableVisualState.ACTIVE
                         anchorDist < 0 -> SyllableVisualState.PAST
                         else -> SyllableVisualState.QUEUED
                     }
@@ -243,23 +280,24 @@ internal fun LyricEntryRow(
                         clusters = line.displayBackgroundClusters,
                         effectivePosDouble = effectivePosDouble,
                         sweepState = bgSweepState,
+                        highQuality = highQuality,
                         lineAlpha = 1f,
                         fontSize = subFontSp.sp,
-                        lineHeight = (subFontSp * 1.15f).sp,
-                        letterSpacing = -(subFontSp * 0.015f).sp,
-                        fontWeight = FontWeight.Medium,
+                        lineHeight = (subFontSp * metrics.subLineHeightRatio).sp,
+                        letterSpacing = (subFontSp * metrics.subLetterSpacingRatio).sp,
+                        fontWeight = FontWeight.SemiBold,
                         alignment = if (line.isDuetRight) Arrangement.End else Arrangement.Start,
-                        unsungAlpha = 0.40f,
+                        unsungAlpha = metrics.subUnsungAlpha,
                     )
                 } else {
                     Text(
                         text = line.displayBackgroundText,
                         color = Color.White,
                         fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
                         fontSize = subFontSp.sp,
-                        lineHeight = (subFontSp * 1.15f).sp,
-                        letterSpacing = -(subFontSp * 0.015f).sp,
+                        lineHeight = (subFontSp * metrics.subLineHeightRatio).sp,
+                        letterSpacing = (subFontSp * metrics.subLetterSpacingRatio).sp,
                         textAlign = textAlign,
                         modifier = Modifier.fillMaxWidth(),
                     )

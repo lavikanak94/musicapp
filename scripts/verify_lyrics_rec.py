@@ -249,7 +249,103 @@ def probe_packet_pts(path: str) -> list[float]:
     return sorted(pts)
 
 
-def analyze_video(path: str) -> dict[str, Any]:
+def detect_interlude_dot_band(
+    luma: np.ndarray,
+    sat: np.ndarray,
+    any_ink: np.ndarray,
+    y_lo: int,
+    y_hi: int,
+    x_lo: int,
+    x_hi: int,
+    bg_med: float,
+) -> dict[str, Any] | None:
+    """
+    Dynamically detect a standalone 3-dot interlude row (intro or mid-song) in the left portion
+    of the frame without any hardcoded y-offsets or phone-specific pixel dimensions.
+    """
+    h, w = luma.shape
+    x_left_end = min(x_hi, int(w * 0.42))
+    if x_left_end <= x_lo:
+        return None
+    row_sum_left = np.sum(any_ink[:, x_lo:x_left_end], axis=1)
+    min_h = max(5, int(h * 0.004))
+    max_h = max(18, int(h * 0.036))
+
+    sub = row_sum_left[y_lo:y_hi]
+    mask = sub >= 3
+    cand_bands: list[tuple[int, int]] = []
+    start = None
+    for idx, val in enumerate(mask):
+        if val and start is None:
+            start = idx
+        elif not val and start is not None:
+            bh = idx - start
+            if min_h <= bh <= max_h:
+                cand_bands.append((y_lo + start, y_lo + idx))
+            start = None
+    if start is not None:
+        bh = len(mask) - start
+        if min_h <= bh <= max_h:
+            cand_bands.append((y_lo + start, y_lo + len(mask)))
+
+    min_dot_w = max(5, int(w * 0.009))
+    max_dot_w = max(24, int(w * 0.060))
+    for by0, by1 in cand_bands:
+        bh = by1 - by0
+        col_ink = np.sum(any_ink[by0:by1, x_lo:x_left_end], axis=0) >= max(2, int(bh * 0.25))
+        blobs: list[tuple[int, int]] = []
+        bs = None
+        for cx, val in enumerate(col_ink):
+            if val and bs is None:
+                bs = cx
+            elif not val and bs is not None:
+                blobs.append((x_lo + bs, x_lo + cx))
+                bs = None
+        if bs is not None:
+            blobs.append((x_lo + bs, x_lo + len(col_ink)))
+        if len(blobs) != 3:
+            continue
+        widths = [b1 - b0 for b0, b1 in blobs]
+        if any(dw < min_dot_w or dw > max_dot_w for dw in widths):
+            continue
+        if max(widths) / max(1, min(widths)) > 2.2:
+            continue
+        # Compact circular aspect ratio check
+        if any((bh / max(1, dw)) < 0.45 or (bh / max(1, dw)) > 2.0 for dw in widths):
+            continue
+        g1 = blobs[1][0] - blobs[0][1]
+        g2 = blobs[2][0] - blobs[1][1]
+        if g1 < 2 or g2 < 2 or (max(g1, g2) / max(1, min(g1, g2))) > 1.8:
+            continue
+        # Ensure no lyric text sits on the right side of the same horizontal row band
+        right_start = min(x_hi, blobs[2][1] + max(8, int(w * 0.02)))
+        if right_start < x_hi and int(np.sum(any_ink[by0:by1, right_start:x_hi])) > bh * 3:
+            continue
+        roi_luma = luma[by0:by1, blobs[0][0] : blobs[2][1]]
+        roi_mask = any_ink[by0:by1, blobs[0][0] : blobs[2][1]]
+        roi_sat = sat[by0:by1, blobs[0][0] : blobs[2][1]]
+        if int(np.sum(roi_mask)) < 15:
+            continue
+        if float(np.median(roi_sat[roi_mask])) > 48.0:
+            continue
+        ink_vals = roi_luma[roi_mask]
+        mean_l = float(np.mean(ink_vals))
+        peak_l = float(np.percentile(ink_vals, 95))
+        return {
+            "y0": by0,
+            "y1": by1,
+            "h": bh,
+            "x0": blobs[0][0],
+            "x1": blobs[2][1],
+            "span_w": blobs[2][1] - blobs[0][0],
+            "mean_luma": mean_l,
+            "peak_luma": peak_l,
+            "bg_med": bg_med,
+        }
+    return None
+
+
+def analyze_video(path: str, check_interlude: bool = False) -> dict[str, Any]:
     w, h, fps, dur = probe_video(path)
     pts_list = probe_packet_pts(path)
     print(f"Probed {w}x{h} @ {fps:.2f} fps, duration={dur:.2f}s, real_packets={len(pts_list)}")
@@ -287,6 +383,9 @@ def analyze_video(path: str) -> dict[str, Any]:
     row_centroids_hist: list[list[float]] = []
     white_counts_hist: list[list[int]] = []
     single_lines_hist: list[list[tuple[int, int]]] = []
+    dot_band_hist: list[dict[str, Any] | None] = []
+    line_p95_luma_hist: list[list[float]] = []
+    line_white_left_hist: list[list[int]] = []
     active_line_sig_hist: list[bytes] = []
     active_line_white_hist: list[int] = []
     active_line_inword_hist: list[bool] = []
@@ -342,6 +441,24 @@ def analyze_video(path: str) -> dict[str, Any]:
         row_centroids_hist.append(row_centroids)
         white_counts_hist.append(row_whites)
         single_lines_hist.append(single_lines)
+        if check_interlude:
+            dot_info = detect_interlude_dot_band(luma, sat, any_ink, int(h * 0.14), y_search_hi, x_lo, x_hi, bg_med)
+            dot_band_hist.append(dot_info)
+            lp95: list[float] = []
+            lwl: list[int] = []
+            for by0, by1 in bands[:4]:
+                rm = any_ink[by0:by1, x_lo:x_hi]
+                if int(np.sum(rm)) >= 12:
+                    lp95.append(float(np.percentile(luma[by0:by1, x_lo:x_hi][rm], 95)))
+                else:
+                    lp95.append(bg_med)
+                lwl.append(int(np.sum(white_ink[by0:by1, x_lo:x_left_end])))
+            line_p95_luma_hist.append(lp95)
+            line_white_left_hist.append(lwl)
+        else:
+            dot_band_hist.append(None)
+            line_p95_luma_hist.append([])
+            line_white_left_hist.append([])
 
         if len(row_centroids) >= 2:
             spacing = row_centroids[1] - row_centroids[0]
@@ -462,6 +579,9 @@ def analyze_video(path: str) -> dict[str, Any]:
                 row2_grow_thresh = max(35.0, baseline_w * 1.35 + 25.0)
                 t_white = None
                 for k in range(lookback, t_scroll + 1):
+                    # Skip frames where row #2 holds an interlude dot band (not early lyric pre-trace)
+                    if check_interlude and dot_band_hist[k] is not None:
+                        continue
                     if len(white_counts_hist[k]) >= 2 and white_counts_hist[k][1] >= row2_grow_thresh:
                         # Require growth sustained for at least 2 frames (or reaching scroll frame)
                         sustained = k == t_scroll or (
@@ -542,6 +662,140 @@ def analyze_video(path: str) -> dict[str, Any]:
         else:
             cur_run = 0
 
+    interlude_report: dict[str, Any] | None = None
+    if check_interlude:
+        # Group contiguous detections (allowing up to 2-frame gaps) into interlude windows
+        windows: list[tuple[int, int]] = []
+        ws = None
+        last_hit = -99
+        for k, d in enumerate(dot_band_hist):
+            if d is not None:
+                if ws is None:
+                    ws = k
+                last_hit = k
+            elif ws is not None and (k - last_hit) > 10:
+                if last_hit - ws >= 5:
+                    windows.append((ws, last_hit))
+                ws = None
+        if ws is not None and (last_hit - ws) >= 5:
+            windows.append((ws, last_hit))
+
+        slot_ok = len(windows) > 0
+        focus_ok = len(windows) > 0
+        fade_ok = len(windows) > 0
+        collapse_ok = len(windows) > 0
+        win_details: list[str] = []
+
+        for w_idx, (f0, f1) in enumerate(windows):
+            hits = [k for k in range(f0, f1 + 1) if dot_band_hist[k] is not None]
+            xs = [dot_band_hist[k]["x0"] for k in hits if dot_band_hist[k] is not None]
+            max_x_ratio = max(xs) / max(1.0, float(w))
+            x_drift_ratio = (max(xs) - min(xs)) / max(1.0, float(w))
+            left_locked = (max_x_ratio <= 0.16) and (x_drift_ratio <= 0.06)
+
+            # Check mid-song separation and focus handoff during middle 60% of window
+            mid_lo = f0 + int((f1 - f0) * 0.20)
+            mid_hi = max(mid_lo + 1, f0 + int((f1 - f0) * 0.80))
+            above_gaps: list[int] = []
+            prev_p95s: list[float] = []
+            next_whites: list[int] = []
+            is_mid = False
+            for k in range(mid_lo, mid_hi):
+                d = dot_band_hist[k]
+                if d is None:
+                    continue
+                above = [sl for sl in single_lines_hist[k] if sl[1] <= d["y0"]]
+                below = [sl for sl in single_lines_hist[k] if sl[0] >= d["y1"]]
+                if above:
+                    is_mid = True
+                    above_gaps.append(d["y0"] - above[-1][1])
+                    # Find max p95 luma of previous line block directly above dot band
+                    py0, py1 = above[-1]
+                    if line_p95_luma_hist[k]:
+                        # Closest band above dots
+                        prev_p95s.append(line_p95_luma_hist[k][0])
+                if below:
+                    # Measure white ink strictly on the FIRST upcoming lyric line BELOW the dot band
+                    # (never on the dot band itself!).
+                    below_idx = next((bi for bi, cy in enumerate(row_centroids_hist[k]) if cy >= d["y1"]), -1)
+                    if below_idx >= 0 and below_idx < len(white_counts_hist[k]):
+                        next_whites.append(white_counts_hist[k][below_idx])
+
+            min_sep = max(8, int(h * 0.010))
+            sep_ok = (not is_mid) or (float(np.median(above_gaps)) >= min_sep)
+            this_slot_ok = left_locked and sep_ok
+            slot_ok = slot_ok and this_slot_ok
+
+            prev_dim_ok = (not is_mid) or (not prev_p95s) or (float(np.median(prev_p95s)) < 185.0)
+            next_queued_ok = (not next_whites) or (float(np.median(next_whites)) < 250.0)
+            this_focus_ok = prev_dim_ok and next_queued_ok
+            focus_ok = focus_ok and this_focus_ok
+
+            # Smooth fade & shrink exit across tail of window (check only if window ends before last 4 frames)
+            ends_in_clip = f1 < (frame_idx - 5)
+            max_drop_frac = 0.0
+            exit_frames = 0
+            if ends_in_clip:
+                tail_hits = [k for k in range(max(f0, f1 - int(fps * 1.0)), f1 + 1) if dot_band_hist[k] is not None]
+                lumas = [dot_band_hist[k]["mean_luma"] for k in tail_hits if dot_band_hist[k] is not None]
+                bhs = [dot_band_hist[k]["h"] for k in tail_hits if dot_band_hist[k] is not None]
+                for idx in range(1, len(lumas)):
+                    if lumas[idx - 1] > 80.0:
+                        drop = (lumas[idx - 1] - lumas[idx]) / lumas[idx - 1]
+                        if drop > max_drop_frac:
+                            max_drop_frac = drop
+                peak_bh = max(bhs) if bhs else 1
+                peak_luma = max(lumas) if lumas else 1.0
+                exit_frames = sum(
+                    1
+                    for lh, bh in zip(lumas[-min(len(lumas), int(fps * 0.8)) :], bhs[-min(len(bhs), int(fps * 0.8)) :])
+                    if lh < peak_luma * 0.90 or bh < peak_bh * 0.90
+                )
+                this_fade_ok = max_drop_frac <= 0.50 and exit_frames >= 2
+                fade_ok = fade_ok and this_fade_ok
+            else:
+                this_fade_ok = True
+
+            # Height-collapse & simultaneous glide check across [f1 - 5 .. f1 + 35]
+            max_gap_snap = 0.0
+            if ends_in_clip:
+                gap_series: list[float] = []
+                for k in range(max(0, f1 - 5), min(frame_idx, f1 + 35)):
+                    d = dot_band_hist[k]
+                    ref_top = d["y0"] if d is not None else y_search_lo
+                    if is_mid:
+                        above = [sl for sl in single_lines_hist[k] if sl[1] < (d["y0"] if d else y_search_lo + int(h * 0.12))]
+                        if above:
+                            ref_top = above[-1][1]
+                    below = [sl for sl in single_lines_hist[k] if sl[0] > ref_top + 4]
+                    if below:
+                        gap_series.append(float(below[0][0] - ref_top))
+                for idx in range(1, len(gap_series) - 1):
+                    delta = abs(gap_series[idx] - gap_series[idx - 1])
+                    if delta > max_gap_snap and abs(gap_series[idx - 1] - gap_series[max(0, idx - 2)]) < delta * 0.3:
+                        max_gap_snap = delta
+                this_collapse_ok = max_gap_snap <= row_spacing * 0.25
+                collapse_ok = collapse_ok and this_collapse_ok
+            else:
+                this_collapse_ok = True
+
+            win_details.append(
+                f"win#{w_idx + 1} {'MID' if is_mid else 'INTRO'} f{f0}..f{f1} ({(f1 - f0) / fps:.2f}s) "
+                f"x0_max={max_x_ratio:.3f} sep={int(np.median(above_gaps)) if above_gaps else -1}px "
+                f"prev_p95={np.median(prev_p95s) if prev_p95s else 0:.0f} "
+                f"drop={max_drop_frac * 100:.0f}% exit_f={exit_frames} snap={max_gap_snap:.1f}px "
+                f"[{'OK' if (this_slot_ok and this_focus_ok and this_fade_ok and this_collapse_ok) else 'FAIL'}]"
+            )
+
+        interlude_report = {
+            "window_count": len(windows),
+            "slot_pass": slot_ok,
+            "focus_pass": focus_ok,
+            "fade_pass": fade_ok,
+            "collapse_pass": collapse_ok,
+            "details": win_details,
+        }
+
     return {
         "width": w,
         "height": h,
@@ -563,6 +817,7 @@ def analyze_video(path: str) -> dict[str, Any]:
         "freeze_events": freeze_events,
         "freeze_limit": freeze_limit,
         "cadence_pass": max_freeze_run < freeze_limit,
+        "interlude": interlude_report,
     }
 
 
@@ -601,10 +856,44 @@ def print_report(result: dict[str, Any], gfx: dict[str, Any]) -> bool:
             f"max_freeze={result['max_freeze_run']}f, events={result['freeze_events']} (limit < {result['freeze_limit']}f)",
         ),
     ]
+    interlude = result.get("interlude")
+    if interlude is not None:
+        rows.extend(
+            [
+                (
+                    "Interlude main slot",
+                    "PASS" if interlude["slot_pass"] else "FAIL",
+                    f"windows={interlude['window_count']}",
+                ),
+                (
+                    "Interlude focus",
+                    "PASS" if interlude["focus_pass"] else "FAIL",
+                    "prev=PAST dimmed, next=QUEUED unlit",
+                ),
+                (
+                    "Interlude fade/shrink",
+                    "PASS" if interlude["fade_pass"] else "FAIL",
+                    "single-frame luma drop <= 50%, multi-frame exit",
+                ),
+                (
+                    "Interlude collapse",
+                    "PASS" if interlude["collapse_pass"] else "FAIL",
+                    "gap snap <= 25% row_spacing, no phantom gap",
+                ),
+            ]
+        )
+
     print(f"{'Check':<22} {'Result':<8} Details")
     print("-" * 74)
     for name, status, detail in rows:
         print(f"{name:<22} {status:<8} {detail}")
+
+    if interlude is not None:
+        print("\nInterlude Windows:")
+        if not interlude["details"]:
+            print("  NONE DETECTED (FAIL: capture did not cross an interlude window)")
+        for line in interlude["details"]:
+            print(f"  {line}")
 
     if result["transitions"]:
         print("\nDetected Transitions:")
@@ -626,6 +915,15 @@ def print_report(result: dict[str, Any], gfx: dict[str, Any]) -> bool:
         and result["baseline_pass"]
         and result["cadence_pass"]
     )
+    if interlude is not None:
+        overall = (
+            overall
+            and interlude["window_count"] > 0
+            and interlude["slot_pass"]
+            and interlude["focus_pass"]
+            and interlude["fade_pass"]
+            and interlude["collapse_pass"]
+        )
     print()
     print(f"OVERALL: {'PASS' if overall else 'FAIL'}")
     return overall
@@ -636,6 +934,7 @@ def main() -> int:
     parser.add_argument("--duration", type=int, default=15, help="Recording duration in seconds (default: 15)")
     parser.add_argument("--out", default="/tmp/mochy_lyrics_verify.mp4", help="Local MP4 output path")
     parser.add_argument("--analyze-only", default="", help="Skip adb recording and analyze an existing MP4")
+    parser.add_argument("--check-interlude", action="store_true", help="Run standalone interlude-dot checks (intro/mid-song)")
     args = parser.parse_args()
 
     if args.analyze_only:
@@ -643,11 +942,11 @@ def main() -> int:
             print(f"ERROR: File not found: {args.analyze_only}", file=sys.stderr)
             return 2
         gfx = {"total_frames": 0, "janky_frames": 0, "jank_pct": 0.0, "p50_ms": None, "p90_ms": None, "p95_ms": None, "p99_ms": None}
-        result = analyze_video(args.analyze_only)
+        result = analyze_video(args.analyze_only, check_interlude=args.check_interlude)
     else:
         ensure_authorized_device()
         gfx = record_screen(duration=max(3, args.duration), out_path=args.out)
-        result = analyze_video(args.out)
+        result = analyze_video(args.out, check_interlude=args.check_interlude)
 
     return 0 if print_report(result, gfx) else 1
 
