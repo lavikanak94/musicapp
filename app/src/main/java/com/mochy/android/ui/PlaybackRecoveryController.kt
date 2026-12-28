@@ -58,8 +58,12 @@ internal class PlaybackRecoveryController(
         )
     }
 
-    fun resolveAndPlay(track: Track) {
+    fun resolveAndPlay(track: Track, startPositionMs: Long = 0L) {
         resetForNewTrack()
+        val safeStartPos = startPositionMs.coerceAtLeast(0L)
+        if (safeStartPos > 0L) {
+            lastValidPositionMs = safeStartPos
+        }
         val allowLowBw = allowLowBandwidthFallback()
         val expectedKey = trackKeyOf(track)
         streamJob = scope.launch {
@@ -81,7 +85,7 @@ internal class PlaybackRecoveryController(
             }
             streamCandidates = candidates
             streamAttemptIndex = 0
-            onStartResolvedStream(track, candidates.first(), 0L)
+            onStartResolvedStream(track, candidates.first(), safeStartPos)
         }
     }
 

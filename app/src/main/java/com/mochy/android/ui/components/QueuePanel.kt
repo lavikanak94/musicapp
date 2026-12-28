@@ -208,6 +208,7 @@ fun QueueContentPanel(
 
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dropIndex by remember { mutableIntStateOf(-1) }
+    var draggedKey by remember { mutableStateOf<String?>(null) }
     var dragBaseOffset by remember { mutableIntStateOf(-1) }
     var settling by remember { mutableStateOf(false) }
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
@@ -225,6 +226,7 @@ fun QueueContentPanel(
         if (settling) return
         dragIndex = -1
         dropIndex = -1
+        draggedKey = null
         dragBaseOffset = -1
         dragOffsetPx = 0f
         pointerRootY = -1f
@@ -277,11 +279,12 @@ fun QueueContentPanel(
         }
     }
 
-    fun startDrag(idx: Int, initialYInRoot: Float) {
+    fun startDrag(idx: Int, key: String, initialYInRoot: Float) {
         if (dragIndex >= 0 || settling || idx !in 0 until upNextCountState) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         dragIndex = idx
         dropIndex = idx
+        draggedKey = key
         dragBaseOffset = baseQueueOffsetState
         dragOffsetPx = 0f
         pointerRootY = initialYInRoot
@@ -315,6 +318,7 @@ fun QueueContentPanel(
             }
             dragIndex = -1
             dropIndex = -1
+            draggedKey = null
             dragBaseOffset = -1
             dragOffsetPx = 0f
             dragOffsetAnim.snapTo(0f)
@@ -564,7 +568,7 @@ fun QueueContentPanel(
 
                 DisposableEffect(occKey) {
                     onDispose {
-                        if (dragIndex == latestOffset && !settling) {
+                        if (!settling && draggedKey == occKey) {
                             cancelDrag()
                         }
                     }
@@ -590,7 +594,7 @@ fun QueueContentPanel(
                         .pointerInput(occKey) {
                             detectDragGesturesAfterLongPress(
                                 onDragStart = { startOffset ->
-                                    startDrag(latestOffset, rowRootTop + startOffset.y)
+                                    startDrag(latestOffset, occKey, rowRootTop + startOffset.y)
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
@@ -678,7 +682,7 @@ fun QueueContentPanel(
                             .pointerInput(occKey) {
                                 detectVerticalDragGestures(
                                     onDragStart = { startOffset ->
-                                        startDrag(latestOffset, handleRootTop + startOffset.y)
+                                        startDrag(latestOffset, occKey, handleRootTop + startOffset.y)
                                     },
                                     onVerticalDrag = { change, dragAmount ->
                                         change.consume()

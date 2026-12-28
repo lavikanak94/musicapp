@@ -128,7 +128,16 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var automixJob: Job? = null
     private var errorClearJob: Job? = null
-    private var pendingAutoPlayTrack: Track? = null
+    private data class PendingPlayRequest(
+        val tracks: List<Track>,
+        val startIndex: Int,
+        val preserveAutomix: Boolean,
+        val startPositionMs: Long,
+    )
+
+    private var pendingPlayRequest: PendingPlayRequest? = null
+    private var pendingRestorePositionMs: Long = 0L
+    private var pendingRestoreTrackKey: String = ""
     private val trackById = mutableMapOf<String, Track>()
     private var lastQueueSaveMs: Long = 0L
     private var automixContinuation: String = ""
@@ -365,22 +374,33 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 if (t.isOnline) ArtworkLoader.load(t.artUrl) else MediaScanner.loadArtwork(getApplication(), t)
             }
             val restoredPalette = restoredArt?.let { ArtworkPaletteExtractor.extract(it) }
-            if (savedQueue != null) _positionMs.value = savedQueue.third
-            _state.update { cur ->
-                cur.copy(
-                    likedTracks = likes,
-                    likedKeys = likes.map { MochyDatabase.trackKey(it) }.toSet(),
-                    savedPlaylists = pls,
-                    history = hist,
-                    recentSearches = recents,
-                    onlineCacheBytes = cacheBytes,
-                    queue = if (cur.queue.isEmpty() && savedQueue != null) savedQueue.first else cur.queue,
-                    queueIndex = if (cur.currentTrack == null && savedQueue != null) savedQueue.second else cur.queueIndex,
-                    currentTrack = cur.currentTrack ?: restoredTrack,
-                    artwork = cur.artwork ?: restoredArt,
-                    palette = if (cur.currentTrack == null && restoredPalette != null) restoredPalette else cur.palette,
-                    durationMs = if (cur.durationMs == 0L && restoredTrack != null) restoredTrack.durationMs else cur.durationMs,
-                )
+            val restoredPos = savedQueue?.third?.coerceAtLeast(0L) ?: 0L
+            withContext(Dispatchers.Main) {
+                val cur = _state.value
+                val shouldRestoreTrack = cur.currentTrack == null && restoredTrack != null
+                if (shouldRestoreTrack && restoredPos > 0L) {
+                    pendingRestorePositionMs = restoredPos
+                    pendingRestoreTrackKey = trackKey(restoredTrack)
+                    _positionMs.value = restoredPos
+                } else if (cur.currentTrack == null && savedQueue != null) {
+                    _positionMs.value = restoredPos
+                }
+                _state.update { stateNow ->
+                    stateNow.copy(
+                        likedTracks = likes,
+                        likedKeys = likes.map { MochyDatabase.trackKey(it) }.toSet(),
+                        savedPlaylists = pls,
+                        history = hist,
+                        recentSearches = recents,
+                        onlineCacheBytes = cacheBytes,
+                        queue = if (savedQueue != null && stateNow.queue.isEmpty()) savedQueue.first else stateNow.queue,
+                        queueIndex = if (savedQueue != null && stateNow.currentTrack == null) savedQueue.second else stateNow.queueIndex,
+                        currentTrack = stateNow.currentTrack ?: restoredTrack,
+                        artwork = stateNow.artwork ?: restoredArt,
+                        palette = if (stateNow.currentTrack == null && restoredPalette != null) restoredPalette else stateNow.palette,
+                        durationMs = if (stateNow.durationMs == 0L && restoredTrack != null) restoredTrack.durationMs else stateNow.durationMs,
+                    )
+                }
             }
         }
     }
@@ -410,10 +430,10 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     .onSuccess { mc ->
                         controller = mc
                         mc.addListener(playerListener)
-                        val pending = pendingAutoPlayTrack
+                        val pending = pendingPlayRequest
                         if (pending != null) {
-                            pendingAutoPlayTrack = null
-                            playTracks(listOf(pending), 0)
+                            pendingPlayRequest = null
+                            playTracks(pending.tracks, pending.startIndex, pending.preserveAutomix, pending.startPositionMs)
                         } else if (mc.currentMediaItem != null) {
                             trackById[mc.currentMediaItem!!.mediaId]?.let(::activateTrackMetadata)
                         }
@@ -567,18 +587,53 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(openLocalPlaylist = null, openLocalPlaylistTracks = emptyList()) }
     }
 
+    private fun buildMediaItem(t: Track): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(t.id.toString())
+            .setUri(Uri.parse(t.uriString))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(t.title)
+                    .setArtist(t.artist)
+                    .setAlbumTitle(t.album)
+                    .build(),
+            )
+            .build()
+
+    private fun isLocalQueueSynced(c: MediaController?, before: MochyUiState): Boolean {
+        val curTrack = before.currentTrack ?: return false
+        return c != null && !curTrack.isOnline && c.mediaItemCount == before.queue.size
+    }
+
     // Play Next / Add to Queue places songs in User Queue ("Up Next"), ahead of Automix.
     fun addNextInQueue(track: Track) {
+        val before = _state.value
+        val insertAt = (before.queueIndex + 1).coerceIn(0, before.queue.size)
+        trackById[track.id.toString()] = track
         _state.update { cur ->
             val q = cur.queue.toMutableList()
-            val insertAt = (cur.queueIndex + 1).coerceIn(0, q.size)
-            q.add(insertAt, track)
+            val idx = (cur.queueIndex + 1).coerceIn(0, q.size)
+            q.add(idx, track)
             cur.copy(queue = q)
+        }
+        val c = controller
+        if (isLocalQueueSynced(c, before) &&
+            !track.isOnline &&
+            track.uriString.isNotEmpty() &&
+            insertAt <= c!!.mediaItemCount
+        ) {
+            c.addMediaItem(insertAt, buildMediaItem(track))
         }
     }
 
     fun addToEndOfQueue(track: Track) {
+        val before = _state.value
+        trackById[track.id.toString()] = track
         _state.update { cur -> cur.copy(queue = cur.queue + track) }
+        val c = controller
+        if (isLocalQueueSynced(c, before) && !track.isOnline && track.uriString.isNotEmpty()) {
+            c!!.addMediaItem(buildMediaItem(track))
+        }
     }
 
     fun startAutomixFrom(track: Track) {
@@ -599,8 +654,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeFromQueue(index: Int) {
+        val before = _state.value
+        if (index !in before.queue.indices || index == before.queueIndex) return
+        val removedTrack = before.queue[index]
         _state.update { cur ->
-            if (index !in cur.queue.indices) return@update cur
+            if (index !in cur.queue.indices || index == cur.queueIndex) return@update cur
             val q = cur.queue.toMutableList().apply { removeAt(index) }
             val newIdx = when {
                 q.isEmpty() -> -1
@@ -608,6 +666,14 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 else -> cur.queueIndex.coerceAtMost(q.lastIndex)
             }
             cur.copy(queue = q, queueIndex = newIdx)
+        }
+        val c = controller
+        if (isLocalQueueSynced(c, before) &&
+            index in 0 until c!!.mediaItemCount &&
+            index != c.currentMediaItemIndex &&
+            c.getMediaItemAt(index).mediaId == removedTrack.id.toString()
+        ) {
+            c.removeMediaItem(index)
         }
     }
 
@@ -623,10 +689,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val c = controller
-        val curTrack = before.currentTrack
-        if (c != null && curTrack != null && !curTrack.isOnline &&
-            c.mediaItemCount == before.queue.size &&
-            fromIndex < c.mediaItemCount && toIndex < c.mediaItemCount &&
+        if (isLocalQueueSynced(c, before) &&
+            fromIndex < c!!.mediaItemCount && toIndex < c.mediaItemCount &&
             c.getMediaItemAt(fromIndex).mediaId == movedTrack.id.toString()
         ) {
             c.moveMediaItem(fromIndex, toIndex)
@@ -640,10 +704,29 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearQueue() {
+        val before = _state.value
         _state.update { cur ->
             val current = cur.currentTrack
             if (current != null) cur.copy(queue = listOf(current), queueIndex = 0)
             else cur.copy(queue = emptyList(), queueIndex = -1)
+        }
+        val c = controller
+        if (isLocalQueueSynced(c, before)) {
+            val current = before.currentTrack
+            val curIdx = c!!.currentMediaItemIndex
+            if (current != null &&
+                curIdx == before.queueIndex &&
+                curIdx in 0 until c.mediaItemCount &&
+                c.getMediaItemAt(curIdx).mediaId == current.id.toString()
+            ) {
+                // Remove items after current first so indices below curIdx remain stable.
+                if (curIdx + 1 < c.mediaItemCount) {
+                    c.removeMediaItems(curIdx + 1, c.mediaItemCount)
+                }
+                if (curIdx > 0) {
+                    c.removeMediaItems(0, curIdx)
+                }
+            }
         }
     }
 
@@ -775,51 +858,50 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(openPlaylist = null, openPlaylistTracks = emptyList(), openPlaylistLoading = false) }
     }
 
-    fun playTracks(tracks: List<Track>, startIndex: Int, preserveAutomix: Boolean = false) {
+    fun playTracks(
+        tracks: List<Track>,
+        startIndex: Int,
+        preserveAutomix: Boolean = false,
+        startPositionMs: Long = 0L,
+    ) {
         if (tracks.isEmpty()) return
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
+        val safeStartPos = startPositionMs.coerceAtLeast(0L)
         val target = tracks[safeIndex]
-        if (!preserveAutomix) {
-            refillAutomixIfNeeded(tracks.last())
-        }
+        pendingRestorePositionMs = 0L
+        pendingRestoreTrackKey = ""
         if (target.isOnline && target.ytVideoId.isNotEmpty() && target.uriString.isEmpty()) {
             if (settingsStore.settings.value.preferLocalLosslessMatch) {
                 val localMatch = LocalTrackMatcher.findBestLocalMatch(target, _state.value.tracks)
                 if (localMatch != null) {
                     Log.i(TAG, "LocalTrackMatcher HIT online=\"${target.title}\" -> local=\"${localMatch.title}\"")
-                    playTracks(tracks.toMutableList().apply { set(safeIndex, localMatch) }, safeIndex, preserveAutomix)
+                    playTracks(
+                        tracks.toMutableList().apply { set(safeIndex, localMatch) },
+                        safeIndex,
+                        preserveAutomix,
+                        safeStartPos,
+                    )
                     return
                 }
             }
-            playOnlineTrack(target, tracks, safeIndex)
+            playOnlineTrack(target, tracks, safeIndex, safeStartPos)
             return
         }
         tracks.forEach { trackById[it.id.toString()] = it }
 
         val c = controller
         if (c == null) {
-            pendingAutoPlayTrack = target
+            pendingPlayRequest = PendingPlayRequest(tracks, safeIndex, preserveAutomix, safeStartPos)
             _state.update { it.copy(queue = tracks, queueIndex = safeIndex, currentTrack = target) }
             return
         }
 
-        val items = tracks.map { t ->
-            MediaItem.Builder()
-                .setMediaId(t.id.toString())
-                .setUri(Uri.parse(t.uriString))
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(t.title)
-                        .setArtist(t.artist)
-                        .setAlbumTitle(t.album)
-                        .build(),
-                )
-                .build()
-        }
+        val items = tracks.map(::buildMediaItem)
 
         dismissError()
-        _positionMs.value = 0L
+        _positionMs.value = safeStartPos
         recovery.resetForNewTrack()
+        recovery.noteValidPosition(safeStartPos)
         val switchingTrack = trackKey(target) != lastActivatedKey
         _state.update {
             it.copy(
@@ -834,20 +916,28 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 lyricOffsetMs = if (switchingTrack) 0L else it.lyricOffsetMs,
             )
         }
-        c.setMediaItems(items, safeIndex, 0L)
+        c.setMediaItems(items, safeIndex, safeStartPos)
         c.prepare()
         c.play()
         activateTrackMetadata(target)
-        Log.i(TAG, "playLocal title=\"${target.title}\" durMs=${target.durationMs}")
+        Log.i(TAG, "playLocal title=\"${target.title}\" startMs=$safeStartPos durMs=${target.durationMs}")
     }
 
-    fun playOnlineTrack(track: Track, contextList: List<Track> = listOf(track), indexInList: Int = 0) {
+    fun playOnlineTrack(
+        track: Track,
+        contextList: List<Track> = listOf(track),
+        indexInList: Int = 0,
+        startPositionMs: Long = 0L,
+    ) {
         dismissError()
+        pendingRestorePositionMs = 0L
+        pendingRestoreTrackKey = ""
+        val safeStartPos = startPositionMs.coerceAtLeast(0L)
         // Immediately stop previous song and reset timestamp/lyrics atomically so old song state
         // never flashes under "Resolving..." while NewPipe resolves the new stream.
         controller?.stop()
         controller?.clearMediaItems()
-        _positionMs.value = 0L
+        _positionMs.value = safeStartPos
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -865,7 +955,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         activateTrackMetadata(track)
-        recovery.resolveAndPlay(track)
+        recovery.resolveAndPlay(track, safeStartPos)
     }
 
     private fun startResolvedStream(track: Track, stream: ResolvedStream, resumePositionMs: Long = 0L) {
@@ -906,10 +996,17 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         val c = controller ?: return
         if (c.currentMediaItem == null) {
             val cur = _state.value
-            if (cur.queue.isNotEmpty() && cur.queueIndex in cur.queue.indices) {
-                playTracks(cur.queue, cur.queueIndex)
+            val restorePos = if (pendingRestorePositionMs > 0L && pendingRestoreTrackKey == trackKey(cur.currentTrack)) {
+                pendingRestorePositionMs
             } else {
-                cur.currentTrack?.let { playTracks(listOf(it), 0) }
+                0L
+            }
+            pendingRestorePositionMs = 0L
+            pendingRestoreTrackKey = ""
+            if (cur.queue.isNotEmpty() && cur.queueIndex in cur.queue.indices) {
+                playTracks(cur.queue, cur.queueIndex, startPositionMs = restorePos)
+            } else {
+                cur.currentTrack?.let { playTracks(listOf(it), 0, startPositionMs = restorePos) }
             }
             return
         }
@@ -926,6 +1023,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     fun seekTo(positionMs: Long) {
         val c = controller ?: return
         val clamped = positionMs.coerceAtLeast(0L)
+        pendingRestorePositionMs = 0L
+        pendingRestoreTrackKey = ""
         recovery.lastValidPositionMs = clamped
         c.seekTo(clamped)
         _positionMs.value = clamped
