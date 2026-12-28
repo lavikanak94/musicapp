@@ -15,6 +15,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -58,6 +60,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -152,6 +155,16 @@ internal fun NowPlayingScreen(
 
     var controlsVisible by remember(activePage, state.settings.autoHideLyricsControls) { mutableStateOf(true) }
     var controlsPokeCount by remember { mutableIntStateOf(0) }
+    val pokeControls = {
+        controlsVisible = true
+        controlsPokeCount++
+    }
+    // Match Desktop NowPlayingView.qml:106-108, 175-183: leaving Lyrics, pausing, or disabling auto-hide reveals controls immediately.
+    LaunchedEffect(activePage, state.isPlaying, state.settings.autoHideLyricsControls) {
+        if (activePage != "lyrics" || !state.isPlaying || !state.settings.autoHideLyricsControls) {
+            controlsVisible = true
+        }
+    }
     LaunchedEffect(activePage, state.isPlaying, controlsVisible, controlsPokeCount, state.settings.autoHideLyricsControls) {
         if (activePage == "lyrics" && state.isPlaying && controlsVisible && state.settings.autoHideLyricsControls) {
             delay(3_200L)
@@ -587,8 +600,7 @@ internal fun NowPlayingScreen(
                                         if (controlsVisible) controlsPokeCount++
                                     },
                                     onRevealControls = {
-                                        controlsVisible = true
-                                        controlsPokeCount++
+                                        pokeControls()
                                     },
                                     onSeek = { pos ->
                                         onSeek(pos)
@@ -679,15 +691,19 @@ internal fun NowPlayingScreen(
                             onControlsHeightChanged(it.height)
                         }
                     }
+                    .pointerInput(Unit) {
+                        // Non-consuming initial-pass wake hook: any tap or scrub on hidden/visible transport controls
+                        // reveals controls and resets the auto-hide timer while preserving Desktop tap-through behavior.
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            pokeControls()
+                        }
+                    }
                     .clickable(
-                        enabled = showBottomControls,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                     ) {
-                        if (activePage == "lyrics") {
-                            controlsVisible = true
-                            controlsPokeCount++
-                        }
+                        pokeControls()
                     }
                     .navigationBarsPadding()
                     .padding(horizontal = NowPlayingPagePadX)
