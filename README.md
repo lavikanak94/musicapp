@@ -10,7 +10,7 @@ Android companion port of the native desktop player (`mochy-omarchy`), built in 
 
 - **Liquid Glass & OKLab Mosaic Backdrop**
   - Extracts an 8-patch OKLab palette directly from the active track's cover art ([ArtworkPalette.kt](app/src/main/java/com/mochy/android/ui/theme/ArtworkPalette.kt)) and renders a smooth animated 8-patch OKLab Voronoi mesh using Android **AGSL (`RuntimeShader`)** on API 33+ with a Canvas gradient fallback on API 26–32 ([MeshBackdrop.kt](app/src/main/java/com/mochy/android/ui/glass/MeshBackdrop.kt)).
-  - Floating frosted bottom navigation dock (`Home`, `Search`, `Library`, `Settings`), mini-player bar, and shared-element hero morph into the full-screen Now Playing view.
+  - Floating frosted bottom navigation dock with 5 tabs (`Home`, `Search`, `Library`, `Queue`, `Settings`), mini-player bar, and shared-element hero morph into the full-screen Now Playing view.
   - Configurable glass quality (`High`, `Balanced`, `Reduced`), ambient motion (`On`, `Paused`, `Static`), and backdrop readability scrim.
 
 - **Word-Synced Lyrics & Interlude Dots**
@@ -22,7 +22,7 @@ Android companion port of the native desktop player (`mochy-omarchy`), built in 
   - Scans device audio via `MediaStore` (automatically filtering short voice notes and call recordings by default, with an optional toggle in Settings) and supports opening single files via system file picker ([MediaScanner.kt](app/src/main/java/com/mochy/android/data/MediaScanner.kt)).
   - **Local-First Lossless Matching:** When an online result matches a local FLAC, ALAC, or WAV track on your device, Mochy automatically plays the local lossless master instead ([LocalTrackMatcher.kt](app/src/main/java/com/mochy/android/online/LocalTrackMatcher.kt)).
   - **YouTube Music Discovery & Account Sign-In:** Browse Home shelves and playlists, search songs/albums/artists, and optionally sign in locally via in-app WebView (including multi-profile switching; credentials stay on device in local app preferences) ([YouTubeMusicClient.kt](app/src/main/java/com/mochy/android/online/YouTubeMusicClient.kt), [YouTubeAuthManager.kt](app/src/main/java/com/mochy/android/online/YouTubeAuthManager.kt)).
-  - **Audio-Only Streaming:** Resolves adaptive Opus/AAC streams via **NewPipeExtractor** with past-1MB HTTP Range pre-verification and matching HTTP headers to minimize mid-track `403` errors ([NewPipeStreamResolver.kt](app/src/main/java/com/mochy/android/online/NewPipeStreamResolver.kt)).
+  - **Audio-Only Streaming:** Resolves adaptive Opus/AAC streams via **NewPipeExtractor** (and TVHTML5 Samsung fallback) with HTTP stream pre-verification (un-ranged GET + open-ended `bytes=0-` reading up to 8 KB from byte 0; bounded `bytes=0-65535` slice probe for `C=ANDROID`/`C=IOS` clients) and matching HTTP headers to minimize mid-track `403` errors ([NewPipeStreamResolver.kt](app/src/main/java/com/mochy/android/online/NewPipeStreamResolver.kt)).
   - **Queue + Infinite `Automix (∞)`:** Separate **Up Next** user queue and **Automix (`RDAMVM`)** autoplay recommendations inside Now Playing.
 
 - **Media3 Playback Service & Audio DSP Lab**
@@ -73,9 +73,15 @@ app/src/main/java/com/mochy/android/
 ├── online/                       # InnerTube client, WebView auth, NewPipeExtractor resolver, matcher
 ├── playback/                     # Media3 ExoPlayer service, EQ/Loudness DSP bridge, queue logic
 └── ui/
-    ├── MochyApp.kt               # Shell, Home/Search/Library/NowPlaying/Queue, hero transitions
-    ├── MochyViewModel.kt         # Playback, queue, Automix, YouTube Music & lyrics state
-    ├── components/               # WordSweepLyrics, TrackSheets, AudioQualityBadge & Dialog
+    ├── MochyApp.kt               # Shell, Home/Search/Library/Playlist views, hero overlay
+    ├── AppNavigation.kt          # 5-tab dock host, BackHandler routing, error toast
+    ├── MiniPlayer.kt             # Floating mini-player bar & progress indicator
+    ├── NowPlayingScreen.kt       # Artwork/Lyrics/Queue Now Playing stage & auto-fade
+    ├── NowPlayingControls.kt     # Scrubber, codec pill, transport row, utility pills
+    ├── MochyViewModel.kt         # Playback, queue, Automix, YouTube Music & UI state
+    ├── PlaybackRecoveryController.kt # Stream resolution & mid-stream recovery guards
+    ├── LyricsCoordinator.kt      # Lyrics fetch, cache clearing & offset persistence
+    ├── components/               # WordSweepLyrics (+ LyricEntryRow, LyricWordSweep, InterludeDotsRow), TrackSheets, QualityUi
     ├── glass/                    # LiquidGlassSurface, AppleScrubber, MeshBackdrop (AGSL)
     ├── screens/                  # Liquid Glass Settings & About screen
     └── theme/                    # OKLab ArtworkPaletteExtractor, bundled Inter typography

@@ -77,8 +77,8 @@ object AudioDspBridge {
         }
         runCatching {
             loudness?.let { le ->
-                le.setTargetGain(if (eqEnabled) loudnessMb else 0)
-                le.enabled = eqEnabled && loudnessMb > 0
+                le.setTargetGain(loudnessMb)
+                le.enabled = loudnessMb > 0
             }
         }
     }

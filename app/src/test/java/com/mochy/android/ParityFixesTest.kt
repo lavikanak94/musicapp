@@ -577,7 +577,7 @@ class ParityFixesTest {
     }
 
     @Test
-    fun lyricsCacheKeyUsesV5AndPreservesV4LegacyFallback() {
+    fun lyricsCacheKeyUsesV5NfkdAndPreservesV4LegacyFallback() {
         val track = Track(
             id = 1001L,
             uriString = "",
@@ -590,7 +590,93 @@ class ParityFixesTest {
             ytVideoId = "test_sao_paulo",
             isOnline = true,
         )
-        assertEquals("v5|the weeknd|são paulo|302", com.mochy.android.lyrics.LyricsRepository.cacheKey(track))
+        assertEquals("v5|the weeknd|sao paulo|302", com.mochy.android.lyrics.LyricsRepository.cacheKey(track))
         assertEquals("v4|the weeknd|são paulo|302", com.mochy.android.lyrics.LyricsRepository.legacyCacheKey(track))
+        val candidates = com.mochy.android.lyrics.LyricsRepository.cacheKeyCandidates(track)
+        assertTrue(candidates.contains("v5|the weeknd|sao paulo|301"))
+        assertTrue(candidates.contains("v5|the weeknd|sao paulo|303"))
+        assertTrue(candidates.contains("v4|the weeknd|são paulo|302"))
+    }
+
+    @Test
+    fun lrclibFallbackValidatesTitleAndArtistSimilarity() {
+        assertTrue(
+            com.mochy.android.lyrics.LyricsRepository.isLrclibCandidateMatch(
+                targetTitle = "São Paulo",
+                targetArtist = "The Weeknd, Anitta",
+                candTitle = "Sao Paulo (Official Audio)",
+                candArtist = "The Weeknd",
+            ),
+        )
+        assertFalse(
+            com.mochy.android.lyrics.LyricsRepository.isLrclibCandidateMatch(
+                targetTitle = "Let It Happen",
+                targetArtist = "Tame Impala",
+                candTitle = "Completely Different Song",
+                candArtist = "Other Artist",
+            ),
+        )
+    }
+
+    @Test
+    fun localTrackMatcherBlocksEmptyArtistShortTitleAndLongDurationDrift() {
+        val localFlac = Track(
+            id = 10L,
+            uriString = "content://media/external/audio/media/10",
+            title = "Go",
+            artist = "The Chemical Brothers",
+            album = "Born in the Echoes",
+            durationMs = 260_000L,
+            mimeType = "audio/flac",
+            sizeBytes = 50_000_000L,
+            bitsPerSample = 24,
+            filePath = "/sdcard/Music/Go.flac",
+            isOnline = false,
+        )
+        val noArtist = localFlac.copy(id = 11L, uriString = "", artist = "", isOnline = true)
+        assertNull(LocalTrackMatcher.findBestLocalMatch(noArtist, listOf(localFlac)))
+
+        val longLocal = localFlac.copy(title = "Golden Hour", durationMs = 200_000L)
+        val shortOnline = localFlac.copy(id = 12L, uriString = "", title = "Go", artist = "The Chemical Brothers", durationMs = 200_000L, isOnline = true)
+        assertNull(LocalTrackMatcher.findBestLocalMatch(shortOnline, listOf(longLocal)))
+
+        val driftOnline = localFlac.copy(id = 13L, uriString = "", title = "Let It Happen (feat. Someone)", artist = "Tame Impala", durationMs = 466_000L, isOnline = true)
+        val driftLocal = localFlac.copy(title = "Let It Happen", artist = "Tame Impala", durationMs = 460_000L)
+        assertNull(LocalTrackMatcher.findBestLocalMatch(driftOnline, listOf(driftLocal)))
+        assertEquals("let it happen", LocalTrackMatcher.normalize("Let It Happen (feat. Someone)"))
+        assertEquals("let it happen", LocalTrackMatcher.normalize("Let It Happen [ft. Someone]"))
+    }
+
+    @Test
+    fun searchRelevanceOnlyPenalizesVariantsWhenNotRequested() {
+        val remixTrack = Track(
+            id = 20L,
+            uriString = "",
+            title = "Midnight City (Remix)",
+            artist = "M83",
+            album = "Hurry Up",
+            durationMs = 240_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = "rem1",
+            isOnline = true,
+        )
+        val studioTrack = remixTrack.copy(id = 21L, title = "Midnight City", ytVideoId = "std1")
+        assertTrue(
+            YouTubeMusicClient.computeSearchRelevance("midnight city", studioTrack) >
+                YouTubeMusicClient.computeSearchRelevance("midnight city", remixTrack),
+        )
+        assertTrue(
+            YouTubeMusicClient.computeSearchRelevance("midnight city remix", remixTrack) >
+                YouTubeMusicClient.computeSearchRelevance("midnight city remix", studioTrack),
+        )
+    }
+
+    @Test
+    fun settingsAmbientMotionNormalizesCaseInsensitively() {
+        assertEquals("On", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("on"))
+        assertEquals("Paused", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("paused"))
+        assertEquals("Static", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("STATIC"))
+        assertEquals("On", com.mochy.android.data.SettingsStore.normalizeAmbientMotion(null))
     }
 }

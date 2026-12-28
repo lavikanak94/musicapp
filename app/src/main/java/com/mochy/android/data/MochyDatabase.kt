@@ -117,7 +117,11 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Schema v1 is the initial shipped schema; add explicit versioned ALTER TABLE migrations
+        // here (e.g., `if (oldVersion < 2) { ... }`) whenever DATABASE_VERSION is bumped.
+        android.util.Log.i("MochyDb", "onUpgrade oldVersion=$oldVersion newVersion=$newVersion (no migrations for v$oldVersion)")
+    }
 
     // ---- Likes ----
     fun isLiked(track: Track): Boolean {
@@ -458,6 +462,9 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             put("ytVideoId", t.ytVideoId)
             put("artUrl", t.artUrl)
             put("isOnline", t.isOnline)
+            if (t.albumArtist.isNotEmpty()) put("albumArtist", t.albumArtist)
+            if (t.year > 0) put("year", t.year)
+            if (t.matchedLocalPath.isNotEmpty()) put("matchedLocalPath", t.matchedLocalPath)
         }
 
         private fun decodeTrack(raw: String): Track? = runCatching {
@@ -479,6 +486,9 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
                 ytVideoId = o.optString("ytVideoId"),
                 artUrl = o.optString("artUrl"),
                 isOnline = o.optBoolean("isOnline"),
+                albumArtist = o.optString("albumArtist"),
+                year = o.optInt("year", 0),
+                matchedLocalPath = o.optString("matchedLocalPath"),
             )
         }.getOrNull()
     }

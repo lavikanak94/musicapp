@@ -19,6 +19,9 @@ data class Track(
     val ytVideoId: String = "",
     val artUrl: String = "",
     val isOnline: Boolean = false,
+    val albumArtist: String = "",
+    val year: Int = 0,
+    val matchedLocalPath: String = "",
 )
 
 object FormatBadge {

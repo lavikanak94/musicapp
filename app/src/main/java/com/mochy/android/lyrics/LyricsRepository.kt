@@ -13,6 +13,9 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.Normalizer
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
@@ -21,9 +24,12 @@ import kotlin.math.abs
  */
 object LyricsRepository {
     private const val TAG = "Mochy"
-    private const val USER_AGENT = "Mochy-Android/0.3.0 (+https://github.com/realidkroo/Mochy-Music)"
+    private const val USER_AGENT = "Mochy-Android/0.2.0 (+https://github.com/realidkroo/Mochy-Music)"
     private const val TIMEOUT_MS = 7_500
-    private val memoryCache = mutableMapOf<String, ParsedLyrics>()
+    private val diacriticsRegex = Regex("""\p{Mn}+""")
+    private val nonWordRegex = Regex("""[^a-z0-9\s]""")
+    private val multiSpaceRegex = Regex("""\s+""")
+    private val memoryCache = ConcurrentHashMap<String, ParsedLyrics>()
     @Volatile
     private var db: MochyDatabase? = null
 
@@ -44,9 +50,12 @@ object LyricsRepository {
             .trim()
 
     fun getSavedOffset(track: Track): Long {
-        val k = cacheKey(track)
-        val v = db?.getLyricOffset(k) ?: 0L
-        return if (v != 0L) v else (db?.getLyricOffset(legacyCacheKey(track)) ?: 0L)
+        val database = db ?: return 0L
+        for (k in cacheKeyCandidates(track)) {
+            val v = database.getLyricOffset(k)
+            if (v != 0L) return v
+        }
+        return 0L
     }
 
     fun saveOffset(track: Track, offsetMs: Long) {
@@ -54,10 +63,10 @@ object LyricsRepository {
     }
 
     fun clearCacheFor(track: Track) {
-        val key = cacheKey(track)
-        memoryCache.remove(key)
-        db?.deleteLyricsCache(key)
-        db?.deleteLyricsCache(legacyCacheKey(track))
+        for (k in cacheKeyCandidates(track)) {
+            memoryCache.remove(k)
+            db?.deleteLyricsCache(k)
+        }
     }
 
     fun clearAllCache() {
@@ -77,17 +86,26 @@ object LyricsRepository {
         allowOnline: Boolean = true,
     ): ParsedLyrics? = withContext(Dispatchers.IO) {
         val key = cacheKey(track)
+        val candidatesKeys = cacheKeyCandidates(track)
         if (!bypassCache) {
-            memoryCache[key]?.let { return@withContext it }
-            db?.getLyricsCache(key)?.let { cached ->
-                if (!cached.found) {
-                    Log.i(TAG, "Lyrics 7-day miss cache hit for \"${track.title}\"")
-                    return@withContext null
+            for (k in candidatesKeys) {
+                memoryCache[k]?.let {
+                    if (k != key) memoryCache[key] = it
+                    return@withContext it
                 }
-                if (cached.lyrics != null && cached.lyrics.lines.isNotEmpty()) {
-                    memoryCache[key] = cached.lyrics
-                    Log.i(TAG, "Lyrics SQLite hit source=\"${cached.lyrics.source}\" lines=${cached.lyrics.lines.size}")
-                    return@withContext cached.lyrics
+            }
+            for (k in candidatesKeys) {
+                db?.getLyricsCache(k)?.let { cached ->
+                    if (!cached.found) {
+                        if (k == key) {
+                            Log.i(TAG, "Lyrics 7-day miss cache hit for \"${track.title}\"")
+                            return@withContext null
+                        }
+                    } else if (cached.lyrics != null && cached.lyrics.lines.isNotEmpty()) {
+                        memoryCache[key] = cached.lyrics
+                        Log.i(TAG, "Lyrics SQLite hit key=\"$k\" source=\"${cached.lyrics.source}\" lines=${cached.lyrics.lines.size}")
+                        return@withContext cached.lyrics
+                    }
                 }
             }
         }
@@ -340,6 +358,9 @@ object LyricsRepository {
             val synced = obj.optString("syncedLyrics").trim()
             val plain = obj.optString("plainLyrics").trim()
             if (synced.isEmpty() && plain.isEmpty()) continue
+            val candTitle = obj.optString("trackName").ifEmpty { obj.optString("name") }
+            val candArtist = obj.optString("artistName")
+            if (!isLrclibCandidateMatch(title, artist, candTitle, candArtist)) continue
             var score = if (synced.isNotEmpty()) 100 else 20
             val dur = obj.optDouble("duration", -1.0)
             if (durSec > 0L && dur > 0.0) {
@@ -380,13 +401,71 @@ object LyricsRepository {
         }
     }
 
+    internal fun foldDiacritics(raw: String): String =
+        Normalizer.normalize(raw, Normalizer.Form.NFKD)
+            .replace(diacriticsRegex, "")
+            .lowercase(Locale.US)
+            .trim()
+
+    private fun normalizeSimilarityText(raw: String): String =
+        foldDiacritics(raw)
+            .replace("&", " and ")
+            .replace(nonWordRegex, " ")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+
+    private fun tokenOverlap(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        if (a == b) return 1.0
+        if (a.length >= 4 && b.length >= 4 && (a.contains(b) || b.contains(a))) return 0.85
+        val ta = a.split(' ').filter { it.isNotEmpty() }.toSet()
+        val tb = b.split(' ').filter { it.isNotEmpty() }.toSet()
+        if (ta.isEmpty() || tb.isEmpty()) return 0.0
+        val common = ta.count { it in tb }
+        return common.toDouble() / minOf(ta.size, tb.size).toDouble()
+    }
+
+    internal fun isLrclibCandidateMatch(
+        targetTitle: String,
+        targetArtist: String,
+        candTitle: String,
+        candArtist: String,
+    ): Boolean {
+        val ntTarget = normalizeSimilarityText(cleanQueryTitle(targetTitle))
+        val ntCand = normalizeSimilarityText(cleanQueryTitle(candTitle))
+        if (ntTarget.isEmpty() || ntCand.isEmpty()) return false
+        if (tokenOverlap(ntTarget, ntCand) < 0.7) return false
+        val naTarget = normalizeSimilarityText(cleanQueryArtist(targetArtist))
+        if (naTarget.isNotEmpty()) {
+            val naCand = normalizeSimilarityText(cleanQueryArtist(candArtist))
+            if (naCand.isEmpty() || tokenOverlap(naTarget, naCand) < 0.7) return false
+        }
+        return true
+    }
+
     fun legacyCacheKey(track: Track): String =
-        "v4|${cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()).lowercase()}|${cleanQueryTitle(track.title).lowercase()}|${track.durationMs / 1000L}"
+        "v4|${cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()).lowercase(Locale.US)}|${cleanQueryTitle(track.title).lowercase(Locale.US)}|${track.durationMs / 1000L}"
 
     fun cacheKey(track: Track): String {
-        val normArtist = cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()).lowercase()
-        val normTitle = cleanQueryTitle(track.title).lowercase()
+        val normArtist = foldDiacritics(cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()))
+        val normTitle = foldDiacritics(cleanQueryTitle(track.title))
         return "v5|$normArtist|$normTitle|${track.durationMs / 1000L}"
+    }
+
+    fun cacheKeyCandidates(track: Track): List<String> {
+        val normArtist = foldDiacritics(cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()))
+        val normTitle = foldDiacritics(cleanQueryTitle(track.title))
+        val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
+        val keys = linkedSetOf("v5|$normArtist|$normTitle|$durSec")
+        if (durSec > 0L) {
+            keys += "v5|$normArtist|$normTitle|${durSec - 1L}"
+            keys += "v5|$normArtist|$normTitle|${durSec + 1L}"
+        }
+        val unfoldedArtist = cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()).lowercase(Locale.US)
+        val unfoldedTitle = cleanQueryTitle(track.title).lowercase(Locale.US)
+        keys += "v5|$unfoldedArtist|$unfoldedTitle|$durSec"
+        keys += "v4|$unfoldedArtist|$unfoldedTitle|$durSec"
+        return keys.toList()
     }
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")

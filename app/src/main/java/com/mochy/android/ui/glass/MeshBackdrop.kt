@@ -73,7 +73,6 @@ float hash12(float2 p) {
 
 half4 main(float2 fragCoord) {
     float2 uv = fragCoord / max(uRes, float2(1.0));
-    vec2 p_unused;
     float aspect = uRes.x / max(uRes.y, 1.0);
     float t = uTime;
 
@@ -210,18 +209,19 @@ fun MeshBackdrop(
     }
     val anim = remember { MeshClockState(targetLabs, deepTarget) }
 
-    val motionActive = when (ambientMotion) {
-        "Static" -> false
-        "Paused" -> isPlaying
+    val motionActive = when (ambientMotion.lowercase(java.util.Locale.US)) {
+        "static" -> false
+        "paused" -> isPlaying
         else -> true
     }
 
     LaunchedEffect(motionActive, isPlaying, targetLabs, deepTarget) {
         var lastNs = 0L
         var accumNs = 0L
+        var settled = false
         // 15 fps draw-only clock matching desktop MeshBackdrop.qml -> silky & zero UI frame starvation!
         val stepIntervalNs = 66_666_666L
-        while (isActive) {
+        while (isActive && !settled) {
             withFrameNanos { nowNs ->
                 if (lastNs == 0L) {
                     lastNs = nowNs
@@ -263,7 +263,7 @@ fun MeshBackdrop(
                 )
                 anim.frameCounter++
                 if (!motionActive && maxDelta < 0.002f) {
-                    return@withFrameNanos
+                    settled = true
                 }
             }
         }

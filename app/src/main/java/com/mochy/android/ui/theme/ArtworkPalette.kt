@@ -181,7 +181,6 @@ object ArtworkPaletteExtractor {
 
     private fun capLuminanceKeepChroma(src: Color, maxLum: Float): Color {
         var c = src
-        val hsv = FloatArray(3)
         val r = c.red
         val g = c.green
         val b = c.blue
@@ -196,8 +195,6 @@ object ArtworkPaletteExtractor {
             maxC == g -> 60f * (((b - r) / delta) + 2f)
             else -> 60f * (((r - g) / delta) + 4f)
         }.let { if (it < 0f) it + 360f else it }
-        hsv[0] = hue
-        hsv[1] = sat
         var guard = 0
         while (relativeLuminance(c) > maxLum && l > 0.02f && guard++ < 18) {
             l = max(0.02f, l * 0.86f)

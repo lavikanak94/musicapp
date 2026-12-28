@@ -12,7 +12,7 @@ data class MochySettings(
     val ambientMotion: String = "On", // On | Paused | Static
     val autoHideLyricsControls: Boolean = true,
     val preferLocalLosslessMatch: Boolean = true,
-    val officialVersionsOnly: Boolean = false,
+    val officialVersionsOnly: Boolean = true,
     val allowLowBandwidthFallback: Boolean = false,
     val onlineDiscoveryEnabled: Boolean = true,
     val lyricsOnlineEnabled: Boolean = true,
@@ -32,10 +32,10 @@ class SettingsStore(context: Context) {
     private fun load(): MochySettings = MochySettings(
         backdropScrim = prefs.getFloat("backdropScrim", 0.14f).coerceIn(0f, 0.60f),
         glassQuality = prefs.getString("glassQuality", "Balanced") ?: "Balanced",
-        ambientMotion = prefs.getString("ambientMotion", "On") ?: "On",
+        ambientMotion = normalizeAmbientMotion(prefs.getString("ambientMotion", "On")),
         autoHideLyricsControls = prefs.getBoolean("autoHideLyricsControls", true),
         preferLocalLosslessMatch = prefs.getBoolean("preferLocalLosslessMatch", true),
-        officialVersionsOnly = prefs.getBoolean("officialVersionsOnly", false),
+        officialVersionsOnly = prefs.getBoolean("officialVersionsOnly", true),
         allowLowBandwidthFallback = prefs.getBoolean("allowLowBandwidthFallback", false),
         onlineDiscoveryEnabled = prefs.getBoolean("onlineDiscoveryEnabled", true),
         lyricsOnlineEnabled = prefs.getBoolean("lyricsOnlineEnabled", true),
@@ -46,6 +46,15 @@ class SettingsStore(context: Context) {
         loudnessBoostMb = prefs.getInt("loudnessBoostMb", 0).coerceIn(0, 1000),
         activeAccountIndex = prefs.getInt("activeAccountIndex", 0).coerceAtLeast(0),
     )
+
+    companion object {
+        /** Accepts legacy TitleCase ("On"/"Paused"/"Static") and Desktop lowercase ("on"/"paused"/"static"). */
+        internal fun normalizeAmbientMotion(raw: String?): String = when (raw?.trim()?.lowercase(java.util.Locale.US)) {
+            "paused" -> "Paused"
+            "static" -> "Static"
+            else -> "On"
+        }
+    }
 
     fun update(transform: (MochySettings) -> MochySettings) {
         val next = transform(_settings.value)

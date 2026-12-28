@@ -1,0 +1,155 @@
+package com.mochy.android.ui
+
+import android.util.Log
+import com.mochy.android.data.Track
+import com.mochy.android.online.NewPipeStreamResolver
+import com.mochy.android.online.ResolvedStream
+import com.mochy.android.online.StreamRecovery
+import com.mochy.android.online.YouTubeMusicClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+/**
+ * Coordinates online stream resolution, candidate tracking, and mid-stream error recovery
+ * without downgrading quality to sub-80 kbps backups unless explicitly enabled.
+ */
+internal class PlaybackRecoveryController(
+    private val scope: CoroutineScope,
+    private val trackKeyOf: (Track?) -> String,
+    private val currentTrackKey: () -> String,
+    private val allowLowBandwidthFallback: () -> Boolean,
+    private val onResolvingChanged: (Boolean) -> Unit,
+    private val onStartResolvedStream: (Track, ResolvedStream, Long) -> Unit,
+    private val onError: (String) -> Unit,
+) {
+    private var streamJob: Job? = null
+    private var streamCandidates: List<ResolvedStream> = emptyList()
+    private var streamAttemptIndex: Int = 0
+    private var streamRetryCount: Int = 0
+    var lastValidPositionMs: Long = 0L
+
+    fun resetForNewTrack() {
+        streamJob?.cancel()
+        streamCandidates = emptyList()
+        streamAttemptIndex = 0
+        streamRetryCount = 0
+        lastValidPositionMs = 0L
+    }
+
+    fun noteValidPosition(positionMs: Long) {
+        if (positionMs > 0L) {
+            lastValidPositionMs = positionMs
+        }
+    }
+
+    fun shouldRecoverPrematureEnd(reportedPosMs: Long, track: Track?): Boolean {
+        if (track == null) return false
+        val savedPos = StreamRecovery.computeRecoveryPositionMs(
+            reportedPosMs = reportedPosMs,
+            lastValidPosMs = lastValidPositionMs,
+            durationMs = track.durationMs,
+        )
+        return StreamRecovery.shouldRecoverPrematureEnd(
+            positionMs = savedPos,
+            durationMs = track.durationMs,
+            isOnline = track.isOnline,
+            retryCount = streamRetryCount,
+        )
+    }
+
+    fun resolveAndPlay(track: Track) {
+        resetForNewTrack()
+        val allowLowBw = allowLowBandwidthFallback()
+        val expectedKey = trackKeyOf(track)
+        streamJob = scope.launch {
+            val primaryRaw = NewPipeStreamResolver.resolveAudioStreams(track.ytVideoId)
+            val primary = StreamRecovery.selectUsableStreams(primaryRaw, allowLowBw)
+            val candidates = if (primary.isNotEmpty()) {
+                primary
+            } else {
+                StreamRecovery.selectUsableStreams(
+                    YouTubeMusicClient.resolveVerifiedAudioStreams(track.ytVideoId),
+                    allowLowBw,
+                )
+            }
+            if (currentTrackKey() != expectedKey) return@launch
+            if (candidates.isEmpty()) {
+                onResolvingChanged(false)
+                onError("No high-quality stream found for \"${track.title}\".")
+                return@launch
+            }
+            streamCandidates = candidates
+            streamAttemptIndex = 0
+            onStartResolvedStream(track, candidates.first(), 0L)
+        }
+    }
+
+    fun recoverOnlineStreamAtPosition(
+        curTrack: Track,
+        reason: String,
+        reportedPosMs: Long,
+    ): Boolean {
+        val savedPos = StreamRecovery.computeRecoveryPositionMs(
+            reportedPosMs = reportedPosMs,
+            lastValidPosMs = lastValidPositionMs,
+            durationMs = curTrack.durationMs,
+        )
+        if (streamRetryCount >= StreamRecovery.MAX_STREAM_RETRIES) {
+            Log.w(TAG, "[stream-guard] exhausted vid=${curTrack.ytVideoId} savedPosMs=$savedPos reason=$reason")
+            return false
+        }
+        streamRetryCount++
+        val attempt = streamRetryCount
+        val allowLowBw = allowLowBandwidthFallback()
+        val expectedKey = trackKeyOf(curTrack)
+        Log.w(TAG, "[stream-guard] trigger=$reason vid=${curTrack.ytVideoId} savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES}")
+
+        streamJob?.cancel()
+        streamJob = scope.launch {
+            onResolvingChanged(true)
+            // Always re-resolve fresh peak-quality URLs first instead of stepping down to low-bitrate backups.
+            val freshPrimary = NewPipeStreamResolver.resolveAudioStreams(curTrack.ytVideoId)
+            val freshList = if (StreamRecovery.selectUsableStreams(freshPrimary, allowLowBw).isNotEmpty()) {
+                freshPrimary
+            } else {
+                YouTubeMusicClient.resolveVerifiedAudioStreams(curTrack.ytVideoId)
+            }
+            if (currentTrackKey() != expectedKey) return@launch
+
+            val freshChosen = StreamRecovery.pickRecoveryStream(freshList, curTrack.mimeType, allowLowBw)
+            if (freshChosen != null) {
+                streamCandidates = StreamRecovery.selectUsableStreams(freshList, allowLowBw)
+                streamAttemptIndex = streamCandidates.indexOf(freshChosen).coerceAtLeast(0)
+                onStartResolvedStream(curTrack, freshChosen, savedPos)
+                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${freshChosen.mimeType} kbps=${freshChosen.bitrateBps / 1000} source=fresh")
+                return@launch
+            }
+
+            // Otherwise step only to another verified >= 80 kbps candidate — never collapse to 30-52 kbps.
+            val usableRemaining = StreamRecovery.selectUsableStreams(
+                streamCandidates.drop(streamAttemptIndex + 1),
+                allowLowBw,
+            )
+            val backup = usableRemaining.firstOrNull()
+            if (backup != null) {
+                streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
+                onStartResolvedStream(curTrack, backup, savedPos)
+                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${backup.mimeType} kbps=${backup.bitrateBps / 1000} source=backup")
+                return@launch
+            }
+
+            onResolvingChanged(false)
+            onError("Stream interrupted at ${savedPos / 1000}s ($reason) without downgrading quality.")
+        }
+        return true
+    }
+
+    fun cancel() {
+        streamJob?.cancel()
+    }
+
+    companion object {
+        private const val TAG = "Mochy"
+    }
+}

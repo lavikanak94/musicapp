@@ -126,36 +126,46 @@ object YouTubeMusicClient {
         } else emptyList()
 
         // Rank official Songs/album masters above video uploads, podcasts, karaoke, and cover reuploads.
-        val qTokens = trimmed.lowercase().split(Regex("""\s+""")).filter { it.length >= 2 }
         val filteredSet = filteredTracks.mapTo(HashSet()) { it.ytVideoId }
-        fun relevance(t: Track): Int {
-            val titleL = t.title.lowercase()
-            val artistL = t.artist.lowercase()
-            var score = 0
-            for (tok in qTokens) {
-                if (titleL.contains(tok)) score += 24
-                if (artistL.contains(tok)) score += 34
-            }
-            if (titleL == trimmed.lowercase() || (qTokens.isNotEmpty() && titleL == qTokens.first())) score += 38
-            if (t.album.isNotEmpty()) score += 24
-            if (t.ytVideoId in filteredSet) score += 16
-            if (listOf(
-                    "live", "remix", "acapella", "cover", "karaoke", "slowed", "reverb",
-                    "sped up", "made popular", "originally performed", "(lyrics)", "episode",
-                ).any { titleL.contains(it) || artistL.contains(it) }
-            ) {
-                score -= 55
-            }
-            if (t.ytVideoId == topCard?.ytVideoId && t.album.isNotEmpty()) score += 14
-            return score
-        }
-
         val merged = mutableListOf<Track>()
         val seen = mutableSetOf<String>()
         if (topCard != null && seen.add(topCard.ytVideoId)) merged += topCard
         for (t in filteredTracks) if (seen.add(t.ytVideoId)) merged += t
         for (t in generalTracks) if (seen.add(t.ytVideoId)) merged += t
-        merged.sortedByDescending(::relevance)
+        merged.sortedByDescending { computeSearchRelevance(trimmed, it, filteredSet, topCard?.ytVideoId) }
+    }
+
+    private val variantPenaltyTokens = listOf(
+        "live", "remix", "acapella", "cover", "karaoke", "slowed", "reverb",
+        "sped up", "made popular", "originally performed", "(lyrics)", "episode",
+    )
+
+    internal fun computeSearchRelevance(
+        query: String,
+        t: Track,
+        filteredIds: Set<String> = emptySet(),
+        topCardId: String? = null,
+    ): Int {
+        val qLower = query.trim().lowercase()
+        val qTokens = qLower.split(Regex("""\s+""")).filter { it.length >= 2 }
+        val titleL = t.title.lowercase()
+        val artistL = t.artist.lowercase()
+        var score = 0
+        for (tok in qTokens) {
+            if (titleL.contains(tok)) score += 24
+            if (artistL.contains(tok)) score += 34
+        }
+        if (titleL == qLower || (qTokens.isNotEmpty() && titleL == qTokens.first())) score += 38
+        if (t.album.isNotEmpty()) score += 24
+        if (t.ytVideoId in filteredIds) score += 16
+        if (variantPenaltyTokens.any { token ->
+                !qLower.contains(token) && (titleL.contains(token) || artistL.contains(token))
+            }
+        ) {
+            score -= 55
+        }
+        if (t.ytVideoId == topCardId && t.album.isNotEmpty()) score += 14
+        return score
     }
 
     fun extractFilterParam(json: String, targetLabel: String): String {

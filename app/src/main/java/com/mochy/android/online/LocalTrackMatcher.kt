@@ -10,7 +10,10 @@ import kotlin.math.abs
  * so Mochy plays the true lossless file on disk whenever available.
  */
 object LocalTrackMatcher {
-    private val stripRegex = Regex("""[\(\[\{](?:official\s*(?:music\s*)?video|official\s*audio|lyric(?:s)?\s*video|visualizer|audio|hd|4k|remaster(?:ed)?(?:\s*\d{4})?|explicit|clean)[\)\]\}]""", RegexOption.IGNORE_CASE)
+    private val stripRegex = Regex(
+        """[\(\[\{](?:(?:feat\.?|ft\.?|featuring)\b[^\)\]\}]*|official\s*(?:music\s*)?video|official\s*audio|lyric(?:s)?\s*video|visualizer|audio|hd|4k|remaster(?:ed)?(?:\s*\d{4})?|explicit|clean)[\)\]\}]""",
+        RegexOption.IGNORE_CASE,
+    )
     private val featRegex = Regex("""\s+(?:feat\.?|ft\.?|featuring)\s+.*$""", RegexOption.IGNORE_CASE)
     private val nonWordRegex = Regex("""[^a-z0-9\s]""")
     private val multiSpaceRegex = Regex("""\s+""")
@@ -29,6 +32,7 @@ object LocalTrackMatcher {
         val targetTitle = normalize(online.title)
         if (targetTitle.length < 2) return null
         val targetArtist = normalize(online.artist.substringBefore(" • ").substringBefore(","))
+        if (targetArtist.isEmpty()) return null
 
         var best: Track? = null
         var bestScore = Int.MIN_VALUE
@@ -38,22 +42,24 @@ object LocalTrackMatcher {
             val localTitle = normalize(local.title)
             if (localTitle.isEmpty()) continue
             val titleExact = localTitle == targetTitle
-            val titleContains = !titleExact && (localTitle.contains(targetTitle) || targetTitle.contains(localTitle))
+            val titleContains = !titleExact &&
+                targetTitle.length >= 4 && localTitle.length >= 4 &&
+                (localTitle.contains(targetTitle) || targetTitle.contains(localTitle))
             if (!titleExact && !titleContains) continue
 
             val localArtist = normalize(local.artist)
-            val artistOk = targetArtist.isEmpty() || localArtist.isEmpty() ||
-                localArtist.contains(targetArtist) || targetArtist.contains(localArtist)
+            val artistOk = localArtist.isNotEmpty() &&
+                (localArtist.contains(targetArtist) || targetArtist.contains(localArtist))
             if (!artistOk) continue
 
             if (online.durationMs > 0L && local.durationMs > 0L) {
                 val diffMs = abs(online.durationMs - local.durationMs)
-                if (diffMs > 8_000L) continue
+                if (diffMs > 4_000L) continue
             }
 
             var score = 0
             score += if (titleExact) 100 else 55
-            if (artistOk && targetArtist.isNotEmpty() && localArtist.isNotEmpty()) score += 50
+            score += 50
             if (FormatBadge.isLossless(local.mimeType, local.filePath)) score += 60
             if (local.bitsPerSample >= 24) score += 20
             if (online.durationMs > 0L && local.durationMs > 0L) {

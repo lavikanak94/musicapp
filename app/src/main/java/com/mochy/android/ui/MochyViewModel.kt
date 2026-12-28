@@ -27,11 +27,9 @@ import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.online.AccountProfile
 import com.mochy.android.online.ArtworkLoader
 import com.mochy.android.online.LocalTrackMatcher
-import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.OnlineShelf
 import com.mochy.android.online.ResolvedStream
-import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.AudioDspBridge
@@ -126,18 +124,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var controller: MediaController? = null
     private var progressJob: Job? = null
     private var enrichJob: Job? = null
-    private var lyricsJob: Job? = null
-    private var streamJob: Job? = null
     private var searchJob: Job? = null
     private var automixJob: Job? = null
     private var errorClearJob: Job? = null
     private var pendingAutoPlayTrack: Track? = null
     private val trackById = mutableMapOf<String, Track>()
-    private var streamCandidates: List<ResolvedStream> = emptyList()
-    private var streamAttemptIndex: Int = 0
-    private var triedInnerTubeFallback: Boolean = false
-    private var streamRetryCount: Int = 0
-    private var lastValidPositionMs: Long = 0L
     private var lastQueueSaveMs: Long = 0L
     private var automixContinuation: String = ""
     private var automixSeedVideoId: String = ""
@@ -148,6 +139,38 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         track.ytVideoId.isNotEmpty() -> "yt:${track.ytVideoId}"
         else -> "id:${track.id}:${track.uriString}"
     }
+
+    private val recovery = PlaybackRecoveryController(
+        scope = viewModelScope,
+        trackKeyOf = ::trackKey,
+        currentTrackKey = { trackKey(_state.value.currentTrack) },
+        allowLowBandwidthFallback = { settingsStore.settings.value.allowLowBandwidthFallback },
+        onResolvingChanged = { resolving ->
+            _state.update { it.copy(isResolvingStream = resolving, isEnded = if (resolving) false else it.isEnded) }
+        },
+        onStartResolvedStream = ::startResolvedStream,
+        onError = ::showTransientError,
+    )
+
+    private val lyricsCoordinator = LyricsCoordinator(
+        scope = viewModelScope,
+        trackKeyOf = ::trackKey,
+        currentTrackKey = { trackKey(_state.value.currentTrack) },
+        allowOnline = { settingsStore.settings.value.lyricsOnlineEnabled },
+        onLoading = { _state.update { it.copy(lyricsLoading = true, lyricsMessage = "") } },
+        onLoaded = { key, result ->
+            _state.update { cur ->
+                if (trackKey(cur.currentTrack) != key) return@update cur
+                if (result != null) cur.copy(lyrics = result, lyricsLoading = false, lyricsMessage = "")
+                else cur.copy(lyrics = null, lyricsLoading = false, lyricsMessage = "No lyrics for this song")
+            }
+        },
+        onOffsetUpdated = { key, offsetMs ->
+            _state.update { cur ->
+                if (trackKey(cur.currentTrack) == key) cur.copy(lyricOffsetMs = offsetMs) else cur
+            }
+        },
+    )
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -169,19 +192,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             Log.i(TAG, "playbackState=$label pos=${controller?.currentPosition ?: 0} dur=${controller?.duration ?: 0}")
             if (ended) {
                 val curTrack = _state.value.currentTrack
-                val savedPos = StreamRecovery.computeRecoveryPositionMs(
-                    reportedPosMs = controller?.currentPosition ?: 0L,
-                    lastValidPosMs = lastValidPositionMs,
-                    durationMs = curTrack?.durationMs ?: 0L,
-                )
-                if (curTrack != null && StreamRecovery.shouldRecoverPrematureEnd(
-                        positionMs = savedPos,
-                        durationMs = curTrack.durationMs,
-                        isOnline = curTrack.isOnline,
-                        retryCount = streamRetryCount,
-                    )
-                ) {
-                    recoverOnlineStreamAtPosition(curTrack, reason = "PREMATURE_EOF", savedPos = savedPos)
+                val reported = controller?.currentPosition ?: 0L
+                if (curTrack != null && recovery.shouldRecoverPrematureEnd(reported, curTrack)) {
+                    recovery.recoverOnlineStreamAtPosition(curTrack, reason = "PREMATURE_EOF", reportedPosMs = reported)
                 } else {
                     handleTrackEnded()
                 }
@@ -192,12 +205,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             Log.e(TAG, "Playback error: ${error.errorCodeName} ${error.message}")
             val curTrack = _state.value.currentTrack
             if (curTrack != null && curTrack.isOnline) {
-                val savedPos = StreamRecovery.computeRecoveryPositionMs(
-                    reportedPosMs = controller?.currentPosition ?: 0L,
-                    lastValidPosMs = lastValidPositionMs,
-                    durationMs = curTrack.durationMs,
-                )
-                if (recoverOnlineStreamAtPosition(curTrack, reason = error.errorCodeName, savedPos = savedPos)) {
+                val reported = controller?.currentPosition ?: 0L
+                if (recovery.recoverOnlineStreamAtPosition(curTrack, reason = error.errorCodeName, reportedPosMs = reported)) {
                     return
                 }
             }
@@ -408,8 +417,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 val c = controller
                 if (c != null && c.currentMediaItem != null) {
                     val pos = c.currentPosition.coerceAtLeast(0L)
-                    if (pos > 0L && c.playbackState == Player.STATE_READY) {
-                        lastValidPositionMs = pos
+                    if (c.playbackState == Player.STATE_READY) {
+                        recovery.noteValidPosition(pos)
                     }
                     val dur = c.duration.takeIf { it > 0L } ?: _state.value.currentTrack?.durationMs ?: 0L
                     _positionMs.value = pos
@@ -489,8 +498,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllLyricsCache() {
-        LyricsRepository.clearAllCache()
-        _state.value.currentTrack?.let { fetchLyricsFor(it, bypassCache = true) }
+        lyricsCoordinator.clearAllCache(_state.value.currentTrack)
     }
 
     fun toggleLike(track: Track) {
@@ -791,8 +799,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
         dismissError()
         _positionMs.value = 0L
-        lastValidPositionMs = 0L
-        streamRetryCount = 0
+        recovery.resetForNewTrack()
         _state.update { it.copy(queue = tracks, queueIndex = safeIndex, isEnded = false, isResolvingStream = false) }
         c.setMediaItems(items, safeIndex, 0L)
         c.prepare()
@@ -802,12 +809,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playOnlineTrack(track: Track, contextList: List<Track> = listOf(track), indexInList: Int = 0) {
-        streamJob?.cancel()
-        streamCandidates = emptyList()
-        streamAttemptIndex = 0
-        triedInnerTubeFallback = false
-        streamRetryCount = 0
-        lastValidPositionMs = 0L
         dismissError()
         _positionMs.value = 0L
         _state.update {
@@ -820,83 +821,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         activateTrackMetadata(track)
-        val allowLowBw = settingsStore.settings.value.allowLowBandwidthFallback
-        streamJob = viewModelScope.launch {
-            val primaryRaw = NewPipeStreamResolver.resolveAudioStreams(track.ytVideoId)
-            val primary = StreamRecovery.selectUsableStreams(primaryRaw, allowLowBw)
-            val candidates = if (primary.isNotEmpty()) {
-                primary
-            } else {
-                triedInnerTubeFallback = true
-                StreamRecovery.selectUsableStreams(
-                    YouTubeMusicClient.resolveVerifiedAudioStreams(track.ytVideoId),
-                    allowLowBw,
-                )
-            }
-            if (trackKey(_state.value.currentTrack) != trackKey(track)) return@launch
-            if (candidates.isEmpty()) {
-                _state.update { it.copy(isResolvingStream = false) }
-                showTransientError("No high-quality stream found for \"${track.title}\".")
-                return@launch
-            }
-            streamCandidates = candidates
-            streamAttemptIndex = 0
-            startResolvedStream(track, candidates.first(), resumePositionMs = 0L)
-        }
-    }
-
-    private fun recoverOnlineStreamAtPosition(
-        curTrack: Track,
-        reason: String,
-        savedPos: Long,
-    ): Boolean {
-        if (streamRetryCount >= StreamRecovery.MAX_STREAM_RETRIES) {
-            Log.w(TAG, "[stream-guard] exhausted vid=${curTrack.ytVideoId} savedPosMs=$savedPos reason=$reason")
-            return false
-        }
-        streamRetryCount++
-        val attempt = streamRetryCount
-        val allowLowBw = settingsStore.settings.value.allowLowBandwidthFallback
-        Log.w(TAG, "[stream-guard] trigger=$reason vid=${curTrack.ytVideoId} savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES}")
-
-        streamJob?.cancel()
-        streamJob = viewModelScope.launch {
-            _state.update { it.copy(isResolvingStream = true, isEnded = false) }
-            // Always re-resolve fresh peak-quality URLs first instead of stepping down to low-bitrate backups.
-            val freshPrimary = NewPipeStreamResolver.resolveAudioStreams(curTrack.ytVideoId)
-            val freshList = if (StreamRecovery.selectUsableStreams(freshPrimary, allowLowBw).isNotEmpty()) {
-                freshPrimary
-            } else {
-                YouTubeMusicClient.resolveVerifiedAudioStreams(curTrack.ytVideoId)
-            }
-            if (trackKey(_state.value.currentTrack) != trackKey(curTrack)) return@launch
-
-            val freshChosen = StreamRecovery.pickRecoveryStream(freshList, curTrack.mimeType, allowLowBw)
-            if (freshChosen != null) {
-                streamCandidates = StreamRecovery.selectUsableStreams(freshList, allowLowBw)
-                streamAttemptIndex = streamCandidates.indexOf(freshChosen).coerceAtLeast(0)
-                startResolvedStream(curTrack, freshChosen, resumePositionMs = savedPos)
-                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${freshChosen.mimeType} kbps=${freshChosen.bitrateBps / 1000} source=fresh")
-                return@launch
-            }
-
-            // Otherwise step only to another verified >= 80 kbps candidate — never collapse to 30-52 kbps.
-            val usableRemaining = StreamRecovery.selectUsableStreams(
-                streamCandidates.drop(streamAttemptIndex + 1),
-                allowLowBw,
-            )
-            val backup = usableRemaining.firstOrNull()
-            if (backup != null) {
-                streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
-                startResolvedStream(curTrack, backup, resumePositionMs = savedPos)
-                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${backup.mimeType} kbps=${backup.bitrateBps / 1000} source=backup")
-                return@launch
-            }
-
-            _state.update { it.copy(isResolvingStream = false) }
-            showTransientError("Stream interrupted at ${savedPos / 1000}s ($reason) without downgrading quality.")
-        }
-        return true
+        recovery.resolveAndPlay(track)
     }
 
     private fun startResolvedStream(track: Track, stream: ResolvedStream, resumePositionMs: Long = 0L) {
@@ -957,7 +882,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     fun seekTo(positionMs: Long) {
         val c = controller ?: return
         val clamped = positionMs.coerceAtLeast(0L)
-        lastValidPositionMs = clamped
+        recovery.lastValidPositionMs = clamped
         c.seekTo(clamped)
         _positionMs.value = clamped
         _state.update { it.copy(isEnded = false) }
@@ -1011,21 +936,17 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun adjustLyricOffset(deltaMs: Long) {
         val track = _state.value.currentTrack ?: return
-        val next = (_state.value.lyricOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)
-        viewModelScope.launch(Dispatchers.IO) { LyricsRepository.saveOffset(track, next) }
-        _state.update { it.copy(lyricOffsetMs = next) }
+        lyricsCoordinator.adjustOffset(track, _state.value.lyricOffsetMs, deltaMs)
     }
 
     fun resetLyricOffset() {
         val track = _state.value.currentTrack ?: return
-        viewModelScope.launch(Dispatchers.IO) { LyricsRepository.saveOffset(track, 0L) }
-        _state.update { it.copy(lyricOffsetMs = 0L) }
+        lyricsCoordinator.resetOffset(track)
     }
 
     fun refetchLyrics() {
         val track = _state.value.currentTrack ?: return
-        LyricsRepository.clearCacheFor(track)
-        fetchLyricsFor(track, bypassCache = true)
+        lyricsCoordinator.refetch(track)
     }
 
     private fun activateTrackMetadata(track: Track) {
@@ -1048,7 +969,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!sameTrack) {
             viewModelScope.launch(Dispatchers.IO) {
-                val savedOffset = LyricsRepository.getSavedOffset(track)
+                val savedOffset = lyricsCoordinator.loadSavedOffset(track)
                 db.recordPlay(track)
                 val hist = db.getHistory(40)
                 _state.update { cur ->
@@ -1078,28 +999,14 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        fetchLyricsFor(track, bypassCache = false)
-    }
-
-    private fun fetchLyricsFor(track: Track, bypassCache: Boolean) {
-        val key = trackKey(track)
-        lyricsJob?.cancel()
-        lyricsJob = viewModelScope.launch {
-            _state.update { it.copy(lyricsLoading = true, lyricsMessage = "") }
-            val result = LyricsRepository.fetchBestLyrics(track, bypassCache = bypassCache, allowOnline = settingsStore.settings.value.lyricsOnlineEnabled)
-            _state.update { cur ->
-                if (trackKey(cur.currentTrack) != key) return@update cur
-                if (result != null) cur.copy(lyrics = result, lyricsLoading = false, lyricsMessage = "")
-                else cur.copy(lyrics = null, lyricsLoading = false, lyricsMessage = "No lyrics for this song")
-            }
-        }
+        lyricsCoordinator.fetchFor(track, bypassCache = false)
     }
 
     override fun onCleared() {
         progressJob?.cancel()
         enrichJob?.cancel()
-        lyricsJob?.cancel()
-        streamJob?.cancel()
+        lyricsCoordinator.cancel()
+        recovery.cancel()
         searchJob?.cancel()
         automixJob?.cancel()
         errorClearJob?.cancel()
