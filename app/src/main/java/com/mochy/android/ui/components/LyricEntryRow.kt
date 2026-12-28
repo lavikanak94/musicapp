@@ -1,15 +1,9 @@
 package com.mochy.android.ui.components
 
 import android.os.Build
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -39,7 +33,6 @@ import com.mochy.android.lyrics.desktopManualScrollTargetOpacity
 import com.mochy.android.ui.theme.InterFontFamily
 import kotlinx.coroutines.delay
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 @Composable
 internal fun LyricEntryRow(
@@ -79,13 +72,15 @@ internal fun LyricEntryRow(
         tween(durationMillis = if (isActive) 220 else 280, easing = OutCubicEasing),
         label = "lAlpha",
     )
-    val animatedBlurDp by animateDpAsState(
-        rawTargetBlurDp.dp,
-        tween(durationMillis = 360, easing = InOutCubicEasing),
-        label = "lBlur",
-    )
-    // Quantize blur to coarse 1.5 dp bands (0, 1.5, 3.0, 4.5 dp) so Mali-G57 caches RenderEffects without frame drops.
-    val steppedBlurDp = ((animatedBlurDp.value / 1.5f).roundToInt() * 1.5f).dp
+    // Quantize blur to 4 fixed discrete bands (0, 1.5, 3.0, 4.5 dp) directly on target value
+    // so Mali-G57 caches RenderEffects instead of regenerating blur kernels every frame during transitions.
+    val steppedBlurDp = when {
+        !isSynced || isActive -> 0.dp
+        rawTargetBlurDp < 0.75f -> 0.dp
+        rawTargetBlurDp < 2.25f -> 1.5.dp
+        rawTargetBlurDp < 3.75f -> 3.0.dp
+        else -> 4.5.dp
+    }
 
     // Exact desktop scale (0.96 + 0.08 * awakening -> 1.04) with 520 ms GlideEasing + activeLiftEnvelope (420 ms InOutCubic).
     val targetScaleBase = if (isActive) 1.04f else (0.96f + 0.08f * awakening)
@@ -109,11 +104,12 @@ internal fun LyricEntryRow(
     val textAlign = if (line.isDuetRight) TextAlign.End else TextAlign.Start
 
     val isStandaloneBg = line.isBackground
-    // Sub-lyrics ~0.60x lead font size (Inter Medium 500) vs lead Inter SemiBold (600) with desktop letterSpacing ratio.
+    // Match Desktop LyricWord.qml typography (Font.Bold / 700, -0.015 tracking) uniformly across active & inactive lines.
     val subFontSp = (mainFontSp * 0.60f).coerceIn(15f, 19f)
     val mainFontSize = if (isStandaloneBg) subFontSp.sp else mainFontSp.sp
     val mainLineHeight = if (isStandaloneBg) (subFontSp * 1.15f).sp else (mainFontSp * 1.14f).sp
-    val mainLetterSpacing = -((if (isStandaloneBg) subFontSp else mainFontSp) * 0.018f).sp
+    val mainLetterSpacing = -((if (isStandaloneBg) subFontSp else mainFontSp) * 0.015f).sp
+    val mainFontWeight = if (isStandaloneBg) FontWeight.Medium else FontWeight.Bold
 
     // Standalone background vocal reveal/vanish-back animation (strictly waits until 80 ms before trace starts!).
     val standaloneEndMs = if (line.endMs > line.startMs) line.endMs else (line.startMs + 3_500L)
@@ -142,7 +138,8 @@ internal fun LyricEntryRow(
             onClick = onClick,
         )
 
-    // Attached sub-lyric strictly gated to [bgStartMs - 80, bgEndMs + 200] -> never appears early!
+    // Attached sub-lyric strictly gated to [bgStartMs - 80, bgEndMs + 200] and faded purely via GPU alpha
+    // inside a fixed reserved slot -> zero list reflow pumping and zero horizontal drift on right-aligned rows!
     val bgStartMs = line.backgroundWords.firstOrNull()?.startMs ?: line.startMs
     val bgEndMs = line.backgroundWords.lastOrNull()?.endMs
         ?: if (line.endMs > line.startMs) line.endMs else line.startMs + 4_000L
@@ -154,104 +151,96 @@ internal fun LyricEntryRow(
 
     val subReveal by animateFloatAsState(
         targetValue = if (bgVisible) 1f else 0f,
-        animationSpec = tween(380, easing = InOutCubicEasing),
+        animationSpec = tween(durationMillis = if (bgVisible) 280 else 260, easing = OutCubicEasing),
         label = "subReveal",
+    )
+    val standaloneReveal by animateFloatAsState(
+        targetValue = if (standaloneVisible) 1f else 0f,
+        animationSpec = tween(durationMillis = if (standaloneVisible) 280 else 260, easing = OutCubicEasing),
+        label = "standaloneReveal",
     )
 
     val wordGlowActive = isActive && !isManualScroll
     val liftActive = (isActive || activeLiftEnvelope > 0.005f) && !isManualScroll
+    val rowAlpha = if (isStandaloneBg && isSynced && !isManualScroll) standaloneReveal else 1f
+    val rowModifier = if (isStandaloneBg && isSynced && !isManualScroll) {
+        baseModifier.graphicsLayer { alpha = rowAlpha }
+    } else {
+        baseModifier
+    }
 
-    val rowBody: @Composable () -> Unit = {
-        Column(modifier = baseModifier, horizontalAlignment = horizAlign) {
-            if (isWordSynced && line.words.isNotEmpty() && (isActive || activeLiftEnvelope > 0.005f) && !isManualScroll) {
-                WordGroupFlow(
-                    clusters = line.displayWordClusters,
-                    effectivePosDouble = effectivePosDouble,
-                    activeLine = wordGlowActive,
-                    liftEnvelope = if (liftActive) activeLiftEnvelope else 0f,
-                    maxLiftDp = maxLiftDp,
-                    lineAlpha = animatedAlpha,
-                    fontSize = mainFontSize,
-                    lineHeight = mainLineHeight,
-                    letterSpacing = mainLetterSpacing,
-                    fontWeight = if (isStandaloneBg) FontWeight.Medium else FontWeight.SemiBold,
-                    alignment = if (line.isDuetRight) Arrangement.End else Arrangement.Start,
-                    highQuality = highQuality,
-                )
-            } else {
-                Text(
-                    text = line.displayText,
-                    color = Color.White.copy(alpha = animatedAlpha),
-                    fontFamily = InterFontFamily,
-                    fontWeight = if (isStandaloneBg) FontWeight.Medium else FontWeight.SemiBold,
-                    fontSize = mainFontSize,
-                    lineHeight = mainLineHeight,
-                    letterSpacing = mainLetterSpacing,
-                    textAlign = textAlign,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+    Column(modifier = rowModifier, horizontalAlignment = horizAlign) {
+        if (isWordSynced && line.words.isNotEmpty() && (isActive || activeLiftEnvelope > 0.005f) && !isManualScroll) {
+            WordGroupFlow(
+                clusters = line.displayWordClusters,
+                effectivePosDouble = effectivePosDouble,
+                activeLine = wordGlowActive,
+                liftEnvelope = if (liftActive) activeLiftEnvelope else 0f,
+                maxLiftDp = maxLiftDp,
+                lineAlpha = animatedAlpha,
+                fontSize = mainFontSize,
+                lineHeight = mainLineHeight,
+                letterSpacing = mainLetterSpacing,
+                fontWeight = mainFontWeight,
+                alignment = if (line.isDuetRight) Arrangement.End else Arrangement.Start,
+                highQuality = highQuality,
+            )
+        } else {
+            Text(
+                text = line.displayText,
+                color = Color.White.copy(alpha = animatedAlpha),
+                fontFamily = InterFontFamily,
+                fontWeight = mainFontWeight,
+                fontSize = mainFontSize,
+                lineHeight = mainLineHeight,
+                letterSpacing = mainLetterSpacing,
+                textAlign = textAlign,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
 
-            AnimatedVisibility(
-                visible = line.backgroundText.isNotEmpty() && (bgVisible || subReveal > 0.01f),
-                enter = fadeIn(tween(280)) + expandVertically(tween(340, easing = InOutCubicEasing), expandFrom = Alignment.Top),
-                exit = fadeOut(tween(240)) + shrinkVertically(tween(340, easing = InOutCubicEasing), shrinkTowards = Alignment.Top),
+        if (line.backgroundText.isNotEmpty()) {
+            // Fixed reserved slot: always participates in layout so lower lines NEVER jump up/down.
+            // Pure GPU alpha fade with edge-anchored transformOrigin keeps right-aligned rows flush to rail.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 3.dp)
+                    .graphicsLayer {
+                        alpha = (if (isActive) 0.78f else 0.92f) * subReveal
+                        transformOrigin = TransformOrigin(if (line.isDuetRight) 1f else 0f, 0.5f)
+                    },
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 3.dp)
-                        .graphicsLayer {
-                            alpha = (if (isActive) 0.78f else 0.92f) * subReveal
-                            val sc = 0.95f + 0.05f * subReveal
-                            scaleX = sc
-                            scaleY = sc
-                            translationY = (1f - subReveal) * -10f * density
-                        },
-                ) {
-                    if (isWordSynced && line.backgroundWords.isNotEmpty()) {
-                        WordGroupFlow(
-                            clusters = line.displayBackgroundClusters,
-                            effectivePosDouble = effectivePosDouble,
-                            activeLine = wordGlowActive || subReveal > 0.01f,
-                            liftEnvelope = if (liftActive) activeLiftEnvelope else 0f,
-                            maxLiftDp = maxLiftDp,
-                            lineAlpha = 1f,
-                            fontSize = subFontSp.sp,
-                            lineHeight = (subFontSp * 1.15f).sp,
-                            letterSpacing = -(subFontSp * 0.018f).sp,
-                            fontWeight = FontWeight.Medium,
-                            alignment = if (line.isDuetRight) Arrangement.End else Arrangement.Start,
-                            highQuality = highQuality,
-                            unsungAlpha = 0.40f,
-                        )
-                    } else {
-                        Text(
-                            text = line.displayBackgroundText,
-                            color = Color.White,
-                            fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = subFontSp.sp,
-                            lineHeight = (subFontSp * 1.15f).sp,
-                            letterSpacing = -(subFontSp * 0.018f).sp,
-                            textAlign = textAlign,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                if (isWordSynced && line.backgroundWords.isNotEmpty()) {
+                    WordGroupFlow(
+                        clusters = line.displayBackgroundClusters,
+                        effectivePosDouble = effectivePosDouble,
+                        activeLine = wordGlowActive || subReveal > 0.01f,
+                        liftEnvelope = if (liftActive) activeLiftEnvelope else 0f,
+                        maxLiftDp = maxLiftDp,
+                        lineAlpha = 1f,
+                        fontSize = subFontSp.sp,
+                        lineHeight = (subFontSp * 1.15f).sp,
+                        letterSpacing = -(subFontSp * 0.015f).sp,
+                        fontWeight = FontWeight.Medium,
+                        alignment = if (line.isDuetRight) Arrangement.End else Arrangement.Start,
+                        highQuality = highQuality,
+                        unsungAlpha = 0.40f,
+                    )
+                } else {
+                    Text(
+                        text = line.displayBackgroundText,
+                        color = Color.White,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = subFontSp.sp,
+                        lineHeight = (subFontSp * 1.15f).sp,
+                        letterSpacing = -(subFontSp * 0.015f).sp,
+                        textAlign = textAlign,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
-    }
-
-    if (isStandaloneBg && isSynced && !isManualScroll) {
-        AnimatedVisibility(
-            visible = standaloneVisible,
-            enter = fadeIn(tween(320)) + expandVertically(tween(380, easing = InOutCubicEasing), expandFrom = Alignment.Top),
-            exit = fadeOut(tween(280)) + shrinkVertically(tween(380, easing = InOutCubicEasing), shrinkTowards = Alignment.Top),
-        ) {
-            rowBody()
-        }
-    } else {
-        rowBody()
     }
 }

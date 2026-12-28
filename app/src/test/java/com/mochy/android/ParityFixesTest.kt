@@ -695,4 +695,90 @@ class ParityFixesTest {
         // Zero viewport height never crashes or falsely guards.
         assertFalse(isInControlsTouchZone(tapY = 500f, viewportHeightPx = 0, measuredControlsHeightPx = 400, navInsetPx = 0))
     }
+
+    @Test
+    fun overlappingActiveLineRetentionAndCrossFadeEliminateDeadDim() {
+        val lyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(startMs = 10_000L, endMs = 14_000L, text = "Line one overlaps", agent = "v1"),
+                LyricLine(startMs = 12_500L, endMs = 16_000L, text = "Line two enters early", agent = "v2"),
+                LyricLine(startMs = 16_100L, endMs = 18_500L, text = "Line three quick handoff", agent = "v1"),
+                LyricLine(startMs = 24_000L, endMs = 26_000L, text = "After interlude", agent = "v1"),
+            ),
+            isSynced = true,
+            isWordSynced = false,
+        )
+        val gaps = lyrics.computeInterludes()
+        assertEquals(1, gaps.size)
+
+        // Genuine TTML overlap: BOTH line 0 and line 1 stay solid #FFFFFF (opacity=1.0, blur=0) until line 1 ends.
+        val snapDual = lyrics.computeFrameSnapshot(14_800.0, "high", gaps, 0, false)
+        assertTrue(snapDual.states[0].active)
+        assertTrue(snapDual.states[1].active)
+        assertEquals(1.0f, snapDual.states[0].opacity, 0.001f)
+        assertEquals(0f, snapDual.states[0].blurDp, 0.001f)
+
+        // Quick handoff (line 1 -> line 2): outgoing line cross-fades instead of hard-dropping to dim instantly.
+        val handoffSnap = lyrics.computeFrameSnapshot(15_900.0, "high", gaps, 1, false)
+        assertTrue(handoffSnap.states[1].opacity > 0.50f)
+        assertTrue(handoffSnap.states[2].active)
+
+        // Interlude gap (>= 4500 ms) still clears active hold cleanly.
+        val interludeSnap = lyrics.computeFrameSnapshot(20_500.0, "high", gaps, 2, false)
+        assertFalse(interludeSnap.states[2].active)
+    }
+
+    @Test
+    fun dynamicAudioLeadScalesByRouteAndClampsSafely() {
+        val defaultLead = com.mochy.android.ui.components.computeAudioLeadMs(framesPerBuffer = null, sampleRateHz = null)
+        val btLead = com.mochy.android.ui.components.computeAudioLeadMs(framesPerBuffer = 960.0, sampleRateHz = 48_000.0, isBluetoothOutput = true)
+        val usbLead = com.mochy.android.ui.components.computeAudioLeadMs(framesPerBuffer = 960.0, sampleRateHz = 48_000.0, isUsbOutput = true)
+        assertTrue(defaultLead in 110.0..260.0)
+        assertTrue(btLead > defaultLead)
+        assertTrue(usbLead < defaultLead)
+        assertEquals(110.0, com.mochy.android.ui.components.computeAudioLeadMs(64.0, 96_000.0, isUsbOutput = true), 0.001)
+        assertEquals(260.0, com.mochy.android.ui.components.computeAudioLeadMs(4096.0, 44_100.0, isBluetoothOutput = true), 0.001)
+    }
+
+    @Test
+    fun incomingWordSyncedLineNeverFlashesWhiteAndOutgoingHoldsUntilIgnition() {
+        val lyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(
+                    startMs = 10_000L,
+                    endMs = 12_000L,
+                    text = "I love cheap thrills",
+                    words = listOf(LyricWord("I ", 10_000L, 10_500L), LyricWord("love ", 10_500L, 11_000L), LyricWord("cheap thrills", 11_000L, 12_000L)),
+                ),
+                LyricLine(
+                    startMs = 15_000L, // 3_000 ms gap (< 4_500 ms interlude threshold)
+                    endMs = 18_000L,
+                    text = "I don't need no money",
+                    words = listOf(LyricWord("I ", 15_000L, 15_400L), LyricWord("don't ", 15_400L, 15_800L), LyricWord("need no money", 15_800L, 18_000L)),
+                ),
+            ),
+            isSynced = true,
+            isWordSynced = true,
+        )
+        val gaps = lyrics.computeInterludes()
+        assertEquals(0, gaps.size)
+
+        // Incoming line awakening at 14_600 ms (400 ms before word 0 ignites) MUST stay <= 0.44f (never flash 1.0f white!).
+        val preWake = lyrics.computeFrameSnapshot(14_600.0, "high", gaps, 0, false)
+        assertTrue(preWake.states[1].opacity <= 0.45f)
+        // Outgoing line 0 stays held solid #FFFFFF across the 3s gap right until 15_000 ms ignition!
+        assertTrue(preWake.states[0].active)
+        assertEquals(1.0f, preWake.states[0].opacity, 0.001f)
+
+        // At 14_900 ms (100 ms before word 0), outgoing line 0 is STILL held bright (zero dead-dim dip!).
+        val justBefore = lyrics.computeFrameSnapshot(14_900.0, "high", gaps, 0, false)
+        assertTrue(justBefore.states[0].active)
+        assertEquals(1.0f, justBefore.states[0].opacity, 0.001f)
+
+        // At 15_080 ms (just after ignition), outgoing line 0 smoothly cross-fades down while line 1 is active.
+        val crossFade = lyrics.computeFrameSnapshot(15_080.0, "high", gaps, 1, false)
+        assertFalse(crossFade.states[0].active)
+        assertTrue(crossFade.states[0].opacity > 0.70f)
+        assertTrue(crossFade.states[1].active)
+    }
 }

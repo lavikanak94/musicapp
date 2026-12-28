@@ -186,7 +186,8 @@ fun ParsedLyrics.interludeStateAt(effectiveMs: Long, cachedGaps: List<InterludeG
 
 /**
  * Exact port of desktop LyricsModel::isLineActiveAt() — supports dual-active overlapping duets
- * and holds gaps < 4500 ms lit until next vocal enters.
+ * and holds gaps < 4500 ms lit until the next vocal actually begins (next.startMs), preventing
+ * dead-dim gaps between non-overlapping consecutive lines.
  */
 fun ParsedLyrics.isLineActiveAt(
     index: Int,
@@ -202,8 +203,8 @@ fun ParsedLyrics.isLineActiveAt(
     val exitMs = endMs.toDouble() + 120.0
     if (effectiveMs <= exitMs) {
         if (index + 1 < lines.size) {
-            val nextEnterMs = (lines[index + 1].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
-            if (effectiveMs >= nextEnterMs && !lineHasGenuineOverlapWithNext(index)) {
+            val nextIgniteMs = lines[index + 1].startMs.toDouble()
+            if (effectiveMs >= nextIgniteMs && !lineHasGenuineOverlapWithNext(index)) {
                 return false
             }
         }
@@ -211,8 +212,8 @@ fun ParsedLyrics.isLineActiveAt(
     }
 
     if (!hasInterludeAfter(index, cachedGaps) && index + 1 < lines.size) {
-        val nextEnterMs = (lines[index + 1].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
-        if (effectiveMs < nextEnterMs) return true
+        val nextIgniteMs = lines[index + 1].startMs.toDouble()
+        if (effectiveMs < nextIgniteMs) return true
     }
     return false
 }
@@ -240,17 +241,44 @@ fun ParsedLyrics.lineExitTailAt(
 ): Float {
     if (!isSynced || index !in lines.indices) return 0f
     if (isLineActiveAt(index, effectiveMs, cachedGaps)) return 0f
-    if (index + 1 < lines.size && !lineHasGenuineOverlapWithNext(index)) {
-        val nextEnterMs = (lines[index + 1].startMs - LYRIC_LINE_LEAD_IN_MS).toDouble()
-        if (effectiveMs >= nextEnterMs) return 0f
+    // Cross-fade outgoing line over 280 ms starting right when the next line ignites (next.startMs)
+    // or at its own exitMs when followed by an interlude/overlap — never fading out before ignition!
+    val ownExitMs = lineEffectiveEndMs(index).toDouble() + 120.0
+    val handoffStartMs = if (index + 1 < lines.size && !lineHasGenuineOverlapWithNext(index)) {
+        if (hasInterludeAfter(index, cachedGaps)) ownExitMs
+        else lines[index + 1].startMs.toDouble()
+    } else {
+        ownExitMs
     }
-    val exitMs = lineEffectiveEndMs(index).toDouble() + 120.0
-    val fadeTailMs = 220.0
-    if (effectiveMs > exitMs && effectiveMs < exitMs + fadeTailMs) {
-        val u = ((effectiveMs - exitMs) / fadeTailMs).coerceIn(0.0, 1.0).toFloat()
+    val fadeTailMs = 280.0
+    if (effectiveMs >= handoffStartMs && effectiveMs < handoffStartMs + fadeTailMs) {
+        val u = ((effectiveMs - handoffStartMs) / fadeTailMs).coerceIn(0.0, 1.0).toFloat()
         return 1f - (u * u * (3f - 2f * u))
     }
     return 0f
+}
+
+/**
+ * Returns true for lines held solid #FFFFFF alongside the next active line during genuine
+ * overlapping TTML/duet blocks so both phrases stay bright and crisp until the second finishes.
+ */
+fun ParsedLyrics.computeOverlapHoldFlags(
+    activeFlags: BooleanArray,
+    effectiveMs: Double,
+    cachedGaps: List<InterludeGap>,
+): BooleanArray {
+    val n = lines.size
+    val held = BooleanArray(n)
+    for (i in 0 until n - 1) {
+        if (hasInterludeAfter(i, cachedGaps)) continue
+        if (!lineHasGenuineOverlapWithNext(i)) continue
+        val nextActive = activeFlags[i + 1]
+        val nextEnd = lineEffectiveEndMs(i + 1).toDouble() + 120.0
+        if (nextActive && effectiveMs >= lines[i].startMs.toDouble() - LYRIC_LINE_LEAD_IN_MS && effectiveMs <= nextEnd) {
+            held[i] = true
+        }
+    }
+    return held
 }
 
 fun desktopLineBlurRadius(distance: Int, glassQuality: String): Float {
@@ -331,6 +359,13 @@ fun ParsedLyrics.computeFrameSnapshot(
         activeFlags[i] = act
         if (act) activeIndices.add(i)
     }
+    val heldFlags = computeOverlapHoldFlags(activeFlags, effectiveMs, cachedGaps)
+    for (i in 0 until n) {
+        if (heldFlags[i] && !activeFlags[i]) {
+            activeFlags[i] = true
+            activeIndices.add(i)
+        }
+    }
 
     val firstMs = lines.first().startMs
     val gapAfter = gapAfterLineForPosition(effectiveMs, cachedGaps)
@@ -367,11 +402,21 @@ fun ParsedLyrics.computeFrameSnapshot(
             else -> i + 1
         }
         val awakening = if (act) 1f else lineAwakeningAt(i, effectiveMs, cachedGaps)
-        val wake = maxOf(awakening, if (act) 0f else lineExitTailAt(i, effectiveMs, cachedGaps))
+        val exitTail = if (act) 0f else lineExitTailAt(i, effectiveMs, cachedGaps)
+        val wake = maxOf(awakening, exitTail)
         val blur = if (wake >= 0.999f) 0f else desktopLineBlurRadius(dist, glassQuality) * (1f - wake)
         val baseOp = desktopLineTargetOpacity(dist, isPast = i < rawAnchor, isBackground = lines[i].isBackground, isSynced = true)
         val activeOp = if (lines[i].isBackground) 0.84f else 1.0f
-        val op = baseOp + (activeOp - baseOp) * wake
+        // Pre-sweep incoming word-synced lines awaken to unsungAlpha (0.44f), NEVER flashing 100% solid white
+        // before word 0 ignites! Already-lit outgoing lines (exitTail > 0) fade smoothly from activeOp.
+        val isUnsungWordLine = isWordSynced && lines[i].words.isNotEmpty() &&
+            effectiveMs < lines[i].words.first().startMs.toDouble()
+        val targetOp = if (!act && exitTail <= 0f && isUnsungWordLine) {
+            minOf(activeOp, 0.44f)
+        } else {
+            activeOp
+        }
+        val op = if (act) activeOp else baseOp + (targetOp - baseOp) * wake
         states.add(LineFrameState(active = act, awakening = awakening, dist = dist, blurDp = blur, opacity = op))
     }
 

@@ -1,8 +1,12 @@
 package com.mochy.android.ui.components
 
 import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
@@ -39,11 +43,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -133,6 +139,44 @@ fun isInControlsTouchZone(
     return tapY >= zoneTop.toFloat() && tapY <= viewportHeightPx.toFloat()
 }
 
+/**
+ * Computes clamped audio output latency compensation from HAL properties and output route class
+ * (wired/USB DAC need minimal extra lead; Bluetooth A2DP/LE Audio add output buffering delay).
+ */
+internal fun computeAudioLeadMs(
+    framesPerBuffer: Double?,
+    sampleRateHz: Double?,
+    isBluetoothOutput: Boolean = false,
+    isUsbOutput: Boolean = false,
+): Double {
+    val frames = framesPerBuffer?.takeIf { it > 0.0 } ?: 960.0
+    val sr = sampleRateHz?.takeIf { it >= 8_000.0 } ?: 48_000.0
+    val halMs = (frames / sr) * 1000.0
+    val routeBiasMs = when {
+        isBluetoothOutput -> 75.0
+        isUsbOutput -> -15.0
+        else -> 0.0
+    }
+    return (halMs * 2.5 + 85.0 + routeBiasMs).coerceIn(110.0, 260.0)
+}
+
+private fun measureCurrentAudioLeadMs(am: AudioManager?): Double {
+    val frames = am?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toDoubleOrNull()
+    val sr = am?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toDoubleOrNull()
+    val outputs = am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+    val hasBt = outputs.any {
+        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+    }
+    val hasUsb = outputs.any {
+        it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            it.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+    }
+    return computeAudioLeadMs(frames, sr, isBluetoothOutput = hasBt, isUsbOutput = hasUsb)
+}
+
 /** Non-Compose mutable tracker committed from SideEffect/onClick so recomposition restarts cannot skew seek detection. */
 private class LyricAnchorState {
     var lastAnchorEffMs: Double = -1.0
@@ -160,12 +204,25 @@ fun WordSweepLyricsPanel(
 ) {
     val glassQualityStr = if (highQuality) "high" else "reduced"
     val context = LocalContext.current
-    val audioLeadMs = remember(context) {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val frames = am?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toDoubleOrNull() ?: 960.0
-        val sr = am?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toDoubleOrNull() ?: 48000.0
-        val halMs = (frames / sr.coerceAtLeast(8000.0)) * 1000.0
-        (halMs * 2.5 + 85.0).coerceIn(110.0, 220.0)
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+    var audioLeadMs by remember(audioManager) {
+        mutableDoubleStateOf(measureCurrentAudioLeadMs(audioManager))
+    }
+    DisposableEffect(audioManager) {
+        if (audioManager == null) return@DisposableEffect onDispose {}
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                audioLeadMs = measureCurrentAudioLeadMs(audioManager)
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                audioLeadMs = measureCurrentAudioLeadMs(audioManager)
+            }
+        }
+        audioManager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+        onDispose { audioManager.unregisterAudioDeviceCallback(callback) }
     }
 
     // Low-jitter vsync clock compensating AudioTrack HAL output buffer latency without reset jitter.
@@ -264,7 +321,7 @@ fun WordSweepLyricsPanel(
     LaunchedEffect(screenW, screenH, mainFontSp, audioLeadMs) {
         Log.i(
             "Mochy",
-            "[font] android sizeSp=${"%.2f".format(mainFontSp)} weight=600(SemiBold) letterSp=${"%.2f".format(-(mainFontSp * 0.018f))} lineH=${"%.2f".format(mainFontSp * 1.14f)} spacingDp=$entrySpacingDp screen=${screenW}x${screenH}",
+            "[font] android sizeSp=${"%.2f".format(mainFontSp)} weight=700(Bold) letterSp=${"%.2f".format(-(mainFontSp * 0.015f))} lineH=${"%.2f".format(mainFontSp * 1.14f)} spacingDp=$entrySpacingDp screen=${screenW}x${screenH}",
         )
         Log.i(
             "Mochy",
@@ -539,10 +596,11 @@ fun WordSweepLyricsPanel(
                             )
 
                             val showMid = interludeState.active && !interludeState.isIntro && interludeState.afterLineIndex == idx
+                            // Decouple fade-out from vertical list collapse so mid-song dots clear softly without a stepped jump.
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = showMid,
-                                enter = fadeIn(tween(340)) + expandVertically(tween(480, easing = GlideEasing)),
-                                exit = fadeOut(tween(260)) + shrinkVertically(tween(420, easing = GlideEasing)),
+                                enter = fadeIn(tween(340, easing = OutCubicEasing)) + expandVertically(tween(460, easing = GlideEasing)),
+                                exit = fadeOut(tween(280, easing = OutCubicEasing)) + shrinkVertically(tween(360, delayMillis = 220, easing = GlideEasing)),
                             ) {
                                 InterludeDotsRow(
                                     rightAligned = interludeState.nextIsSecondary,
