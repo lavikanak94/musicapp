@@ -432,7 +432,7 @@ object LrcParser {
     }
 
     /**
-     * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsParser.cpp trailing/standalone
+     * Extracts trailing or standalone parenthesized backing vocals from parsed lines.
      * parenthesized backing vocal extraction so "(let me hear you)" & "(Ooh-woah-oh)" render as sub-lyrics.
      */
     private fun extractParenthesizedBackgroundVocals(lines: List<LyricLine>): List<LyricLine> {
@@ -543,7 +543,7 @@ object LrcParser {
     }
 
     /**
-     * Exact port of desktop LyricsParser.cpp assignSecondaryAgents() (handles v1000 group, v2/other,
+     * Assigns secondary duet alignment flags across distinct vocal agents.
      * v2-opens-first, and 85%+ solo-mistagged mirror back to left).
      */
     private fun assignSecondaryAgents(

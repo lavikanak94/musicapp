@@ -124,7 +124,7 @@ fun MochyApp(
     var showCreatePlaylist by remember { mutableStateOf(false) }
     var libraryFilter by remember { mutableStateOf("All") }
 
-    // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover!)
+    // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover)
     var miniArtRect by remember { mutableStateOf<Rect?>(null) }
     var npArtRect by remember { mutableStateOf<Rect?>(null) }
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
@@ -133,8 +133,7 @@ fun MochyApp(
         animationSpec = tween(durationMillis = 360, easing = HeroEase),
         label = "heroProgress",
     )
-    // Match Desktop Main.qml:106 homeReveal = clamp((0.72 - heroProgress) / 0.72, 0, 1)
-    // so underlying screens reveal smoothly behind the flying cover with zero dark void.
+    // Matches homeReveal = clamp((0.72 - heroProgress) / 0.72, 0, 1) so underlying screens reveal behind the flying cover.
     val homeReveal = ((0.72f - heroProgress) / 0.72f).coerceIn(0f, 1f)
     val homeScale = 0.97f + 0.03f * homeReveal
     val useHeroCoverFlight = npPage == "artwork" && state.artwork != null && miniArtRect != null &&
@@ -212,7 +211,7 @@ fun MochyApp(
                 .fillMaxSize()
                 .onSizeChanged { rootSizePx = it },
         ) {
-            // Single shared draw-phase GPU OKLab Voronoi mosaic backdrop (zero sibling recompositions!)
+            // Shared draw-phase OKLab Voronoi mosaic backdrop.
             MeshBackdrop(
                 palette = state.palette,
                 isPlaying = state.isPlaying,
@@ -476,7 +475,7 @@ fun MochyApp(
                 )
             }
 
-            // Full-screen Now Playing overlay synced to desktop heroProgress!
+            // Full-screen Now Playing overlay synced to heroProgress
             val currentTrack = state.currentTrack
             if (heroProgress > 0.005f && currentTrack != null) {
                 val isLiked = state.likedKeys.contains(MochyDatabase.trackKey(currentTrack))
@@ -513,7 +512,7 @@ fun MochyApp(
                 )
             }
 
-            // Shared-element Flying Hero Cover Overlay (only in Artwork mode, with deterministic fallback rect on frame 1 -> zero snap/double art).
+            // Shared-element flying hero cover overlay for Artwork mode with a frame-1 fallback rect.
             val density = LocalDensity.current
             val padXPx = with(density) { NowPlayingPagePadX.toPx() }
             val fallbackDstRect = if (rootSizePx.width > 0 && rootSizePx.height > 0) {
@@ -852,10 +851,7 @@ private fun SearchScreen(
 }
 
 /**
- * Redesigned Liquid Glass Library tab:
- * - Fitted stat grid (zero mid-word clipping like "Play...")
- * - Real embedded album artwork for Albums view
- * - Frosted Liquid Glass cards & filter capsules
+ * Library tab with evenly sized stat strip, album artwork rows, and filter chips.
  */
 @Composable
 private fun LibraryScreen(
@@ -906,7 +902,7 @@ private fun LibraryScreen(
             }
         }
 
-        // Clean Liquid Glass 4-stat strip sized evenly edge-to-edge so zero labels truncate.
+        // Evenly sized 4-stat summary strip.
         item {
             val stats = listOf(
                 "Songs" to state.tracks.size,

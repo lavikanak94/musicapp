@@ -7,8 +7,6 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -107,7 +105,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-// Exact match to desktop NowPlayingView.qml gentle glide Bezier curve [0.28, 0.08, 0.22, 1.0].
+// Gentle glide easing curve [0.28, 0.08, 0.22, 1.0].
 internal val GlideEasing = CubicBezierEasing(0.28f, 0.08f, 0.22f, 1.0f)
 internal val InOutCubicEasing = CubicBezierEasing(0.645f, 0.045f, 0.355f, 1f)
 internal val OutCubicEasing = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
@@ -316,22 +314,12 @@ fun WordSweepLyricsPanel(
     var lastUserScrollMs by remember { mutableLongStateOf(0L) }
     val density = LocalDensity.current
     val cfg = LocalConfiguration.current
-    // Portrait-tuned scale matching Desktop visual weight (Inter Bold 700) and generous vertical breathing room.
+    // Portrait-tuned lyric scale (Inter Bold 700) with vertical spacing.
     val screenW = cfg.screenWidthDp
     val screenH = cfg.screenHeightDp
     val mainFontSp = minOf(screenW * 0.083f, screenH * 0.040f).coerceIn(28f, 34f)
     val entrySpacingDp = (mainFontSp * 0.90f).roundToInt().coerceIn(24, 32).dp
     val maxLiftDp = (mainFontSp * 0.068f).coerceIn(1.8f, 2.5f)
-    LaunchedEffect(screenW, screenH, mainFontSp, audioLeadMs) {
-        Log.i(
-            "Mochy",
-            "[font] android sizeSp=${"%.2f".format(mainFontSp)} weight=700(Bold) letterSp=${"%.2f".format(-(mainFontSp * 0.015f))} lineH=${"%.2f".format(mainFontSp * 1.14f)} spacingDp=$entrySpacingDp screen=${screenW}x${screenH}",
-        )
-        Log.i(
-            "Mochy",
-            "[lift] android maxLiftDp=-${"%.2f".format(maxLiftDp)} audioLeadMs=${"%.1f".format(audioLeadMs)} settleMs=420",
-        )
-    }
 
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     val userScrollWatcher = remember {
@@ -582,7 +570,7 @@ fun WordSweepLyricsPanel(
                             )
 
                             val showMid = interludeState.active && !interludeState.isIntro && interludeState.afterLineIndex == idx
-                            // Decouple fade-out from vertical list collapse so mid-song dots clear softly without a stepped jump.
+                            // Decouple fade-out from vertical list collapse so mid-song dots clear softly without a jump.
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = showMid,
                                 enter = fadeIn(tween(340, easing = OutCubicEasing)) + expandVertically(tween(460, easing = GlideEasing)),

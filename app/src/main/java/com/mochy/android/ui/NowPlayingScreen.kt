@@ -121,7 +121,7 @@ internal fun NowPlayingScreen(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
         label = "artScale",
     )
-    // Artwork overlaps homeReveal (0.72) smoothly so zero dark void appears behind the shrinking cover.
+    // Artwork overlaps homeReveal (0.72) so the mosaic stays visible behind the shrinking cover.
     // Lyrics/Queue fade out cleanly above 0.68 so translucent header/lyrics never ghost over Search/Home.
     val stageFade = if (morphedCompact) {
         ((heroProgress - 0.68f) / 0.32f).coerceIn(0f, 1f)

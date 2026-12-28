@@ -1,20 +1,33 @@
 package com.mochy.android
 
 import com.mochy.android.data.MediaScanner
+import com.mochy.android.data.SettingsStore
 import com.mochy.android.data.Track
+import com.mochy.android.lyrics.LrcParser
 import com.mochy.android.lyrics.LyricLine
 import com.mochy.android.lyrics.LyricWord
+import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.lyrics.ParsedLyrics
+import com.mochy.android.lyrics.WordGroup
 import com.mochy.android.lyrics.computeFrameSnapshot
 import com.mochy.android.lyrics.computeInterludes
-import com.mochy.android.lyrics.groupLexicalWords
 import com.mochy.android.lyrics.interludeStateAt
-import com.mochy.android.ui.theme.ArtworkPaletteExtractor
+import com.mochy.android.lyrics.pairTrailingOrphanGroups
+import com.mochy.android.lyrics.preventTrailingOrphanText
 import com.mochy.android.online.LocalTrackMatcher
+import com.mochy.android.online.NewPipeStreamResolver
+import com.mochy.android.online.ResolvedStream
+import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.playback.QueueLogic
+import com.mochy.android.ui.BackAction
+import com.mochy.android.ui.BackNavSnapshot
 import com.mochy.android.ui.components.computeAndroidTopAnchorOffsetPx
+import com.mochy.android.ui.components.computeAudioLeadMs
 import com.mochy.android.ui.components.computeLyricsTargetOffsetPx
 import com.mochy.android.ui.components.isInControlsTouchZone
+import com.mochy.android.ui.resolveBackAction
+import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -80,20 +93,6 @@ class ParityFixesTest {
 
         assertNotNull(LocalTrackMatcher.findBestLocalMatch(onlineMatch, listOf(local)))
         assertNull(LocalTrackMatcher.findBestLocalMatch(onlineMismatch, listOf(local)))
-    }
-
-    @Test
-    fun lexicalWordGroupsKeepSyllablesNonBreaking() {
-        val words = listOf(
-            LyricWord("eu", 0, 100),
-            LyricWord("tha", 100, 200),
-            LyricWord("nized ", 200, 350),
-            LyricWord("yeah", 400, 600),
-        )
-        val groups = groupLexicalWords(words)
-        assertEquals(2, groups.size)
-        assertEquals(3, groups[0].syllables.size)
-        assertEquals(1, groups[1].syllables.size)
     }
 
     @Test
@@ -243,7 +242,7 @@ class ParityFixesTest {
               ]
             }
         """.trimIndent()
-        val parsed = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(lpJson)
+        val parsed = LrcParser.parseLyricsPlusJson(lpJson)
         assertEquals(2, parsed.lines.size)
         assertTrue(parsed.lines[0].isDuetRight)
         assertFalse(parsed.lines[1].isDuetRight)
@@ -264,7 +263,7 @@ class ParityFixesTest {
               </div></body>
             </tt>
         """.trimIndent()
-        val parsed = com.mochy.android.lyrics.LrcParser.parseTtml(xml, "BetterLyrics • Apple")
+        val parsed = LrcParser.parseTtml(xml, "BetterLyrics • Apple")
         assertEquals(2, parsed.lines.size)
         assertEquals("My sugarboo", parsed.lines[0].text)
         assertEquals("I'm levitating", parsed.lines[0].backgroundText)
@@ -272,12 +271,12 @@ class ParityFixesTest {
         assertFalse(parsed.lines[0].isDuetRight)
         assertTrue(parsed.lines[1].isDuetRight)
         assertEquals("Yeah yeah", parsed.lines[1].text)
-        val flat = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(
+        val flat = LrcParser.parseLyricsPlusJson(
             """{"type":"Word","metadata":{"source":"Apple Music"},"lyrics":[{"time":10000,"duration":3000,"text":"My sugarboo","element":{"singer":""},"syllabus":[{"time":10000,"duration":1000,"text":"My "},{"time":11000,"duration":1000,"text":"sugarboo"}]}]}"""
         )
         assertTrue(
-            com.mochy.android.lyrics.LyricsRepository.rankScore(parsed) >
-                com.mochy.android.lyrics.LyricsRepository.rankScore(flat)
+            LyricsRepository.rankScore(parsed) >
+                LyricsRepository.rankScore(flat)
         )
     }
 
@@ -308,7 +307,7 @@ class ParityFixesTest {
               ]
             }
         """.trimIndent()
-        val parsed = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(lpJson)
+        val parsed = LrcParser.parseLyricsPlusJson(lpJson)
         assertEquals(2, parsed.lines.size)
         assertTrue(parsed.lines[0].isBackground)
         assertEquals("Ooh-woah-oh", parsed.lines[0].text)
@@ -319,21 +318,21 @@ class ParityFixesTest {
 
     @Test
     fun streamClientHeadersMatchUrlOrigin() {
-        val vision = com.mochy.android.online.NewPipeStreamResolver.headersForUrlClient(
+        val vision = NewPipeStreamResolver.headersForUrlClient(
             "https://rr3---sn.googlevideo.com/videoplayback?c=VISIONOS&itag=139",
         )
         assertTrue(vision.userAgent.contains("RealityDevice"))
         assertEquals("", vision.origin)
 
-        val tv = com.mochy.android.online.NewPipeStreamResolver.headersForUrlClient(
+        val tv = NewPipeStreamResolver.headersForUrlClient(
             "https://rr3---sn.googlevideo.com/videoplayback?c=TVHTML5&itag=251",
         )
-        assertEquals(com.mochy.android.online.NewPipeStreamResolver.TV_SAMSUNG_UA, tv.userAgent)
+        assertEquals(NewPipeStreamResolver.TV_SAMSUNG_UA, tv.userAgent)
 
-        val android = com.mochy.android.online.NewPipeStreamResolver.headersForUrlClient(
+        val android = NewPipeStreamResolver.headersForUrlClient(
             "https://rr3---sn.googlevideo.com/videoplayback?c=ANDROID&itag=140",
         )
-        assertEquals(com.mochy.android.online.YouTubeMusicClient.ANDROID_PLAYER_UA, android.userAgent)
+        assertEquals(YouTubeMusicClient.ANDROID_PLAYER_UA, android.userAgent)
     }
 
     @Test
@@ -350,7 +349,7 @@ class ParityFixesTest {
               </div></body>
             </tt>
         """.trimIndent()
-        val parsed = com.mochy.android.lyrics.LrcParser.parseTtml(ttml, "TTML")
+        val parsed = LrcParser.parseTtml(ttml, "TTML")
         val gaps = parsed.computeInterludes()
 
         // Pre-line awakening within 200 ms before enterMs (9700 - 200 .. 9700)
@@ -358,8 +357,8 @@ class ParityFixesTest {
         assertFalse(snapAwake.states[0].active)
         assertTrue(snapAwake.states[0].awakening > 0.1f)
 
-        // At 12800 ms, BOTH overlapping duet lines stay active simultaneously (dual-active!)
-        // and the FIRST active line stays anchored at the top slot so both remain visible below the header.
+        // At 12800 ms, both overlapping duet lines stay active simultaneously,
+        // and the first active line stays anchored at the top slot so both remain visible below the header.
         val snapOverlap = parsed.computeFrameSnapshot(12800.0, "high", gaps, 0, false)
         assertTrue(snapOverlap.states[0].active)
         assertTrue(snapOverlap.states[1].active)
@@ -379,7 +378,7 @@ class ParityFixesTest {
               ]
             }
         """.trimIndent()
-        val parsed = com.mochy.android.lyrics.LrcParser.parseLyricsPlusJson(lpJson)
+        val parsed = LrcParser.parseLyricsPlusJson(lpJson)
         assertEquals(3, parsed.lines.size)
         assertTrue(parsed.lines.all { !it.isDuetRight })
     }
@@ -410,7 +409,7 @@ class ParityFixesTest {
               </div></body>
             </tt>
         """.trimIndent()
-        val parsed = com.mochy.android.lyrics.LrcParser.parseTtml(unisonTtml, "Unison")
+        val parsed = LrcParser.parseTtml(unisonTtml, "Unison")
             .copy(curator = "MenCodeGhost", unisonSongId = "26473", unisonCuratorId = "MenCodeGhost")
         assertEquals("TTML", parsed.formatTag)
         assertEquals(listOf("Dua Lipa", "Sarah Hudson"), parsed.songWriters)
@@ -420,13 +419,13 @@ class ParityFixesTest {
         assertTrue(parsed.lines[1].isDuetRight)
         assertFalse(parsed.lines[2].isDuetRight)
 
-        val betterVariant = com.mochy.android.lyrics.LrcParser.parseTtml(
+        val betterVariant = LrcParser.parseTtml(
             unisonTtml.replace("v2000", "v1").replace("<songwriter>Dua Lipa</songwriter>", ""),
             "BetterLyrics • Apple",
         )
         assertTrue(
-            com.mochy.android.lyrics.LyricsRepository.rankScore(parsed) >
-                com.mochy.android.lyrics.LyricsRepository.rankScore(betterVariant),
+            LyricsRepository.rankScore(parsed) >
+                LyricsRepository.rankScore(betterVariant),
         )
     }
 
@@ -454,7 +453,7 @@ class ParityFixesTest {
     @Test
     fun queueReorderAdjustsCurrentIndexAndPreservesItems() {
         val tracks = (0..4).map { i ->
-            com.mochy.android.data.Track(
+            Track(
                 id = i.toLong() + 1L,
                 uriString = "file:///music/track_$i.flac",
                 title = "Track $i",
@@ -466,17 +465,17 @@ class ParityFixesTest {
             )
         }
         // Moving track after current index past another upcoming track leaves currentIndex intact.
-        val (q1, cur1) = com.mochy.android.playback.QueueLogic.moveItem(tracks, currentIndex = 0, fromIndex = 1, toIndex = 3)
+        val (q1, cur1) = QueueLogic.moveItem(tracks, currentIndex = 0, fromIndex = 1, toIndex = 3)
         assertEquals(0, cur1)
         assertEquals(listOf("Track 0", "Track 2", "Track 3", "Track 1", "Track 4"), q1.map { it.title })
 
         // Moving an item from after currentIndex to before currentIndex shifts currentIndex +1.
-        val (q2, cur2) = com.mochy.android.playback.QueueLogic.moveItem(tracks, currentIndex = 2, fromIndex = 4, toIndex = 1)
+        val (q2, cur2) = QueueLogic.moveItem(tracks, currentIndex = 2, fromIndex = 4, toIndex = 1)
         assertEquals(3, cur2)
         assertEquals("Track 2", q2[cur2].title)
 
         // Moving current track updates currentIndex directly to target.
-        val (q3, cur3) = com.mochy.android.playback.QueueLogic.moveItem(tracks, currentIndex = 2, fromIndex = 2, toIndex = 4)
+        val (q3, cur3) = QueueLogic.moveItem(tracks, currentIndex = 2, fromIndex = 2, toIndex = 4)
         assertEquals(4, cur3)
         assertEquals("Track 2", q3[cur3].title)
     }
@@ -485,47 +484,47 @@ class ParityFixesTest {
     fun backNavigationRoutesThroughOverlaysNowPlayingTabsBeforeBackground() {
         // 1. Overlays / dialogs close first
         assertEquals(
-            com.mochy.android.ui.BackAction.CLOSE_QUALITY_DIALOG,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(qualityDialogOpen = true, nowPlayingOpen = true, nowPlayingPage = "lyrics", activeTab = 1),
+            BackAction.CLOSE_QUALITY_DIALOG,
+            resolveBackAction(
+                BackNavSnapshot(qualityDialogOpen = true, nowPlayingOpen = true, nowPlayingPage = "lyrics", activeTab = 1),
             ),
         )
         // 2. Now Playing Lyrics -> Now Playing Artwork -> underlying tab
         assertEquals(
-            com.mochy.android.ui.BackAction.CLOSE_NP_SUBPAGE,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(nowPlayingOpen = true, nowPlayingPage = "lyrics", activeTab = 1),
+            BackAction.CLOSE_NP_SUBPAGE,
+            resolveBackAction(
+                BackNavSnapshot(nowPlayingOpen = true, nowPlayingPage = "lyrics", activeTab = 1),
             ),
         )
         assertEquals(
-            com.mochy.android.ui.BackAction.CLOSE_NOW_PLAYING,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(nowPlayingOpen = true, nowPlayingPage = "artwork", activeTab = 1),
+            BackAction.CLOSE_NOW_PLAYING,
+            resolveBackAction(
+                BackNavSnapshot(nowPlayingOpen = true, nowPlayingPage = "artwork", activeTab = 1),
             ),
         )
         // 3. Playlist detail -> Search query -> non-Home tab -> Home -> background
         assertEquals(
-            com.mochy.android.ui.BackAction.CLOSE_ONLINE_PLAYLIST,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(hasOpenOnlinePlaylist = true, activeTab = 2),
+            BackAction.CLOSE_ONLINE_PLAYLIST,
+            resolveBackAction(
+                BackNavSnapshot(hasOpenOnlinePlaylist = true, activeTab = 2),
             ),
         )
         assertEquals(
-            com.mochy.android.ui.BackAction.CLEAR_SEARCH_QUERY,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(activeTab = 1, searchQuery = "sao paulo"),
+            BackAction.CLEAR_SEARCH_QUERY,
+            resolveBackAction(
+                BackNavSnapshot(activeTab = 1, searchQuery = "sao paulo"),
             ),
         )
         assertEquals(
-            com.mochy.android.ui.BackAction.SWITCH_TO_HOME,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(activeTab = 1, searchQuery = ""),
+            BackAction.SWITCH_TO_HOME,
+            resolveBackAction(
+                BackNavSnapshot(activeTab = 1, searchQuery = ""),
             ),
         )
         assertEquals(
-            com.mochy.android.ui.BackAction.MOVE_TO_BACKGROUND,
-            com.mochy.android.ui.resolveBackAction(
-                com.mochy.android.ui.BackNavSnapshot(activeTab = 0),
+            BackAction.MOVE_TO_BACKGROUND,
+            resolveBackAction(
+                BackNavSnapshot(activeTab = 0),
             ),
         )
     }
@@ -533,52 +532,52 @@ class ParityFixesTest {
     @Test
     fun streamRecoveryPreservesPositionAndBlocksLowBitrateCollapse() {
         val raw = listOf(
-            com.mochy.android.online.ResolvedStream("https://example.com/251", "audio/webm", 139_000, "UA", 302_000L),
-            com.mochy.android.online.ResolvedStream("https://example.com/140", "audio/mp4", 129_000, "UA", 302_000L),
-            com.mochy.android.online.ResolvedStream("https://example.com/250", "audio/webm", 52_000, "UA", 302_000L),
-            com.mochy.android.online.ResolvedStream("https://example.com/249", "audio/webm", 35_000, "UA", 302_000L),
-            com.mochy.android.online.ResolvedStream("https://example.com/599", "audio/mp4", 30_000, "UA", 302_000L),
+            ResolvedStream("https://example.com/251", "audio/webm", 139_000, "UA", 302_000L),
+            ResolvedStream("https://example.com/140", "audio/mp4", 129_000, "UA", 302_000L),
+            ResolvedStream("https://example.com/250", "audio/webm", 52_000, "UA", 302_000L),
+            ResolvedStream("https://example.com/249", "audio/webm", 35_000, "UA", 302_000L),
+            ResolvedStream("https://example.com/599", "audio/mp4", 30_000, "UA", 302_000L),
         )
-        // Default mode drops sub-80 kbps junk streams cleanly
-        val usable = com.mochy.android.online.StreamRecovery.selectUsableStreams(raw, allowLowBandwidthFallback = false)
+        // Default mode drops sub-80 kbps junk streams
+        val usable = StreamRecovery.selectUsableStreams(raw, allowLowBandwidthFallback = false)
         assertEquals(listOf(139_000, 129_000), usable.map { it.bitrateBps })
 
-        // Re-resolved recovery picks same peak codec (Opus) cleanly
-        val picked = com.mochy.android.online.StreamRecovery.pickRecoveryStream(raw, preferredMime = "audio/webm")
+        // Re-resolved recovery picks same peak codec (Opus)
+        val picked = StreamRecovery.pickRecoveryStream(raw, preferredMime = "audio/webm")
         assertEquals(139_000, picked?.bitrateBps)
 
         // Low-only list is refused unless low-bandwidth mode is explicitly enabled
         val lowOnly = raw.filter { it.bitrateBps < 80_000 }
-        assertEquals(0, com.mochy.android.online.StreamRecovery.selectUsableStreams(lowOnly, allowLowBandwidthFallback = false).size)
-        assertEquals(3, com.mochy.android.online.StreamRecovery.selectUsableStreams(lowOnly, allowLowBandwidthFallback = true).size)
+        assertEquals(0, StreamRecovery.selectUsableStreams(lowOnly, allowLowBandwidthFallback = false).size)
+        assertEquals(3, StreamRecovery.selectUsableStreams(lowOnly, allowLowBandwidthFallback = true).size)
 
         // Saved pre-error position is preserved even if ExoPlayer resets currentPosition to 0 at error time
         assertEquals(
             77_400L,
-            com.mochy.android.online.StreamRecovery.computeRecoveryPositionMs(reportedPosMs = 0L, lastValidPosMs = 77_400L, durationMs = 302_000L),
+            StreamRecovery.computeRecoveryPositionMs(reportedPosMs = 0L, lastValidPosMs = 77_400L, durationMs = 302_000L),
         )
-        assertTrue(com.mochy.android.online.StreamRecovery.shouldRecoverPrematureEnd(77_400L, 302_000L, isOnline = true, retryCount = 0))
-        assertFalse(com.mochy.android.online.StreamRecovery.shouldRecoverPrematureEnd(299_000L, 302_000L, isOnline = true, retryCount = 0))
+        assertTrue(StreamRecovery.shouldRecoverPrematureEnd(77_400L, 302_000L, isOnline = true, retryCount = 0))
+        assertFalse(StreamRecovery.shouldRecoverPrematureEnd(299_000L, 302_000L, isOnline = true, retryCount = 0))
     }
 
     @Test
     fun orphanGroupPairingKeepsShortTrailingWordWithPrecedingWord() {
         val groups = listOf("I ", "love ", "it ", "when ", "you ", "turn ", "me ", "on")
             .mapIndexed { idx, txt ->
-                com.mochy.android.lyrics.WordGroup(
-                    listOf(com.mochy.android.lyrics.LyricWord(txt, idx * 200L, (idx + 1) * 200L)),
+                WordGroup(
+                    listOf(LyricWord(txt, idx * 200L, (idx + 1) * 200L)),
                 )
             }
-        val clusters = com.mochy.android.lyrics.pairTrailingOrphanGroups(groups)
+        val clusters = pairTrailingOrphanGroups(groups)
         assertEquals(7, clusters.size)
         assertEquals("me on", clusters.last().joinToString("") { it.syllables.joinToString("") { s -> s.text } })
         assertEquals(
             "So now I gotta turn it\u00A0on",
-            com.mochy.android.lyrics.preventTrailingOrphanText("So now I gotta turn it on"),
+            preventTrailingOrphanText("So now I gotta turn it on"),
         )
         assertEquals(
             "I love it when you turn me\u00A0on?",
-            com.mochy.android.lyrics.preventTrailingOrphanText("I love it when you turn me on?"),
+            preventTrailingOrphanText("I love it when you turn me on?"),
         )
     }
 
@@ -596,9 +595,9 @@ class ParityFixesTest {
             ytVideoId = "test_sao_paulo",
             isOnline = true,
         )
-        assertEquals("v5|the weeknd|sao paulo|302", com.mochy.android.lyrics.LyricsRepository.cacheKey(track))
-        assertEquals("v4|the weeknd|são paulo|302", com.mochy.android.lyrics.LyricsRepository.legacyCacheKey(track))
-        val candidates = com.mochy.android.lyrics.LyricsRepository.cacheKeyCandidates(track)
+        assertEquals("v5|the weeknd|sao paulo|302", LyricsRepository.cacheKey(track))
+        assertEquals("v4|the weeknd|são paulo|302", LyricsRepository.legacyCacheKey(track))
+        val candidates = LyricsRepository.cacheKeyCandidates(track)
         assertTrue(candidates.contains("v5|the weeknd|sao paulo|301"))
         assertTrue(candidates.contains("v5|the weeknd|sao paulo|303"))
         assertTrue(candidates.contains("v4|the weeknd|são paulo|302"))
@@ -607,7 +606,7 @@ class ParityFixesTest {
     @Test
     fun lrclibFallbackValidatesTitleAndArtistSimilarity() {
         assertTrue(
-            com.mochy.android.lyrics.LyricsRepository.isLrclibCandidateMatch(
+            LyricsRepository.isLrclibCandidateMatch(
                 targetTitle = "São Paulo",
                 targetArtist = "The Weeknd, Anitta",
                 candTitle = "Sao Paulo (Official Audio)",
@@ -615,7 +614,7 @@ class ParityFixesTest {
             ),
         )
         assertFalse(
-            com.mochy.android.lyrics.LyricsRepository.isLrclibCandidateMatch(
+            LyricsRepository.isLrclibCandidateMatch(
                 targetTitle = "Let It Happen",
                 targetArtist = "Tame Impala",
                 candTitle = "Completely Different Song",
@@ -680,10 +679,10 @@ class ParityFixesTest {
 
     @Test
     fun settingsAmbientMotionNormalizesCaseInsensitively() {
-        assertEquals("On", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("on"))
-        assertEquals("Paused", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("paused"))
-        assertEquals("Static", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("STATIC"))
-        assertEquals("On", com.mochy.android.data.SettingsStore.normalizeAmbientMotion(null))
+        assertEquals("On", SettingsStore.normalizeAmbientMotion("on"))
+        assertEquals("Paused", SettingsStore.normalizeAmbientMotion("paused"))
+        assertEquals("Static", SettingsStore.normalizeAmbientMotion("STATIC"))
+        assertEquals("On", SettingsStore.normalizeAmbientMotion(null))
     }
 
     @Test
@@ -735,14 +734,14 @@ class ParityFixesTest {
 
     @Test
     fun dynamicAudioLeadScalesByRouteAndClampsSafely() {
-        val defaultLead = com.mochy.android.ui.components.computeAudioLeadMs(framesPerBuffer = null, sampleRateHz = null)
-        val btLead = com.mochy.android.ui.components.computeAudioLeadMs(framesPerBuffer = 960.0, sampleRateHz = 48_000.0, isBluetoothOutput = true)
-        val usbLead = com.mochy.android.ui.components.computeAudioLeadMs(framesPerBuffer = 960.0, sampleRateHz = 48_000.0, isUsbOutput = true)
+        val defaultLead = computeAudioLeadMs(framesPerBuffer = null, sampleRateHz = null)
+        val btLead = computeAudioLeadMs(framesPerBuffer = 960.0, sampleRateHz = 48_000.0, isBluetoothOutput = true)
+        val usbLead = computeAudioLeadMs(framesPerBuffer = 960.0, sampleRateHz = 48_000.0, isUsbOutput = true)
         assertTrue(defaultLead in 110.0..260.0)
         assertTrue(btLead > defaultLead)
         assertTrue(usbLead < defaultLead)
-        assertEquals(110.0, com.mochy.android.ui.components.computeAudioLeadMs(64.0, 96_000.0, isUsbOutput = true), 0.001)
-        assertEquals(260.0, com.mochy.android.ui.components.computeAudioLeadMs(4096.0, 44_100.0, isBluetoothOutput = true), 0.001)
+        assertEquals(110.0, computeAudioLeadMs(64.0, 96_000.0, isUsbOutput = true), 0.001)
+        assertEquals(260.0, computeAudioLeadMs(4096.0, 44_100.0, isBluetoothOutput = true), 0.001)
     }
 
     @Test
@@ -768,14 +767,14 @@ class ParityFixesTest {
         val gaps = lyrics.computeInterludes()
         assertEquals(0, gaps.size)
 
-        // Incoming line awakening at 14_600 ms (400 ms before word 0 ignites) MUST stay <= 0.44f (never flash 1.0f white!).
+        // Incoming line awakening at 14_600 ms (400 ms before word 0 ignites) stays <= 0.44f (does not flash white).
         val preWake = lyrics.computeFrameSnapshot(14_600.0, "high", gaps, 0, false)
         assertTrue(preWake.states[1].opacity <= 0.45f)
-        // Outgoing line 0 stays held solid #FFFFFF across the 3s gap right until 15_000 ms ignition!
+        // Outgoing line 0 stays solid #FFFFFF across the 3s gap until 15_000 ms ignition.
         assertTrue(preWake.states[0].active)
         assertEquals(1.0f, preWake.states[0].opacity, 0.001f)
 
-        // At 14_900 ms (100 ms before word 0), outgoing line 0 is STILL held bright (zero dead-dim dip!).
+        // At 14_900 ms (100 ms before word 0), outgoing line 0 is still held bright.
         val justBefore = lyrics.computeFrameSnapshot(14_900.0, "high", gaps, 0, false)
         assertTrue(justBefore.states[0].active)
         assertEquals(1.0f, justBefore.states[0].opacity, 0.001f)
@@ -807,17 +806,17 @@ class ParityFixesTest {
     @Test
     fun lyricsRepositoryDetectsCloudflareChallengeHtml() {
         assertTrue(
-            com.mochy.android.lyrics.LyricsRepository.isCloudflareChallenge(
+            LyricsRepository.isCloudflareChallenge(
                 "<!DOCTYPE html><html><title>Just a moment...</title><body>cf-challenge</body></html>",
             ),
         )
         assertFalse(
-            com.mochy.android.lyrics.LyricsRepository.isCloudflareChallenge(
+            LyricsRepository.isCloudflareChallenge(
                 """<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0:01.000">Hello</p></div></body></tt>""",
             ),
         )
         assertFalse(
-            com.mochy.android.lyrics.LyricsRepository.isCloudflareChallenge(
+            LyricsRepository.isCloudflareChallenge(
                 """{"success":true,"data":{"lyrics":"hi"}}""",
             ),
         )

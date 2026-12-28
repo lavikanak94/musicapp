@@ -5,9 +5,7 @@ import com.mochy.android.data.Track
 import kotlin.math.abs
 
 /**
- * Android port of /home/lavi/Musicapp/src/online/LocalTrackMatcher.cpp.
- * Matches an online YouTube Music track against scanned local lossless FLAC/ALAC/WAV masters
- * so Mochy plays the true lossless file on disk whenever available.
+ * Matches an online YouTube Music track against scanned local lossless FLAC/ALAC/WAV files.
  */
 object LocalTrackMatcher {
     private val stripRegex = Regex(

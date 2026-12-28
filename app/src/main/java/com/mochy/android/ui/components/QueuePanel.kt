@@ -53,7 +53,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -95,8 +94,7 @@ import kotlin.math.sin
 private val QueueSlideEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
 
 /**
- * Exact Compose port of desktop `/home/lavi/Musicapp/qml/glass/WaveformBars.qml`:
- * 4 staggered oscillating equalizer bars while [isPlaying], or a crisp play glyph when paused.
+ * Four staggered oscillating equalizer bars while [isPlaying], or a play icon when paused.
  */
 @Composable
 fun WaveformBars(
@@ -573,7 +571,7 @@ fun QueueContentPanel(
                 }
 
                 // Outer non-translated container holds pointerInput + onGloballyPositioned so
-                // translationY on the lifted visual card never perturbs pointer coordinates (0 jitter!).
+                // translationY on the lifted visual card does not perturb pointer coordinates.
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

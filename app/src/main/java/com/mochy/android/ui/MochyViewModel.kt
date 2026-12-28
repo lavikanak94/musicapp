@@ -51,7 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Immutable UI state — strictly excludes 20 Hz `positionMs` so the main UI tree NEVER recomposes per tick!
+ * Immutable UI state — excludes 20 Hz `positionMs` so the main UI tree does not recompose per tick.
  */
 data class MochyUiState(
     val tracks: List<Track> = emptyList(),
@@ -117,7 +117,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     )
     val state: StateFlow<MochyUiState> = _state.asStateFlow()
 
-    // Dedicated high-frequency flow read ONLY by Scrubber, 2 dp progress bar, and active lyric sweep!
+    // Dedicated high-frequency flow read by Scrubber, 2 dp progress bar, and active lyric sweep.
     private val _positionMs = MutableStateFlow(0L)
     val positionMsFlow: StateFlow<Long> = _positionMs.asStateFlow()
 
@@ -294,13 +294,13 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
         val nextUserIdx = cur.queueIndex + 1
         if (nextUserIdx in cur.queue.indices) {
-            // User Queue ("Up Next") ALWAYS plays before Automix!
+            // User Queue ("Up Next") plays before Automix.
             if (cur.currentTrack?.isOnline == true || cur.queue[nextUserIdx].isOnline) {
                 playTracks(cur.queue, nextUserIdx)
             }
             return
         }
-        // User queue finished -> pull seamlessly from Infinite Automix (∞) if enabled!
+        // User queue finished -> pull from Infinite Automix if enabled.
         if (cur.settings.upNextAutoplay && cur.automixTracks.isNotEmpty()) {
             playNextFromAutomix()
         } else if (cur.repeatMode == RepeatModeState.ALL && cur.queue.isNotEmpty()) {
@@ -331,7 +331,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             val headers = auth.authHeaders()
             var vid = seedTrack.ytVideoId
             if (vid.isEmpty()) {
-                // Local track: resolve matching online seed cleanly for endless Automix!
+                // Local track: resolve matching online seed for Automix.
                 val found = YouTubeMusicClient.searchSongs("${seedTrack.title} ${seedTrack.artist}".trim(), headers)
                 vid = found.firstOrNull()?.ytVideoId.orEmpty()
             }
@@ -567,7 +567,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(openLocalPlaylist = null, openLocalPlaylistTracks = emptyList()) }
     }
 
-    // Adding via Play Next / Add to Queue places songs cleanly in User Queue ("Up Next"), ABOVE Automix!
+    // Play Next / Add to Queue places songs in User Queue ("Up Next"), ahead of Automix.
     fun addNextInQueue(track: Track) {
         _state.update { cur ->
             val q = cur.queue.toMutableList()

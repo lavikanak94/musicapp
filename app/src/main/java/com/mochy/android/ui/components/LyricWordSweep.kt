@@ -91,7 +91,7 @@ half4 main(float2 fragCoord) {
 }
 """
 
-/** Exact port of desktop NowPlayingView.qml wordClusterRiseYAt() (-maxLiftDp cubic lift, held until line ends). */
+/** Cubic upward word-cluster lift (-maxLiftDp), held until the line completes. */
 internal fun wordClusterRiseYDp(
     syllables: List<LyricWord>,
     isActiveOrTail: Boolean,
@@ -113,7 +113,7 @@ internal fun wordClusterRiseYDp(
  * Per-syllable horizontal sweep and radiant exterior bloom renderer.
  * - API 33+: AGSL RuntimeShader via RenderEffect.createRuntimeShaderEffect (exact lyric_sweep.frag port).
  * - API 26–32: Compose Brush.horizontalGradient + soft exterior Shadow fallback.
- * Note: zero top padding so baseline matches inactive single-Text lines pixel-for-pixel (no mid-trace shift).
+ * Note: no top padding so baselines match inactive Text lines without shifting.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -234,7 +234,7 @@ private fun AgslSweepSyllable(
             text = text,
             style = baseStyle.copy(color = Color.White.copy(alpha = unsungAlpha * lineAlpha)),
         )
-        // Padded GPU RenderEffect overlay placed at (-padHPx, -padVPx) with zero layout footprint change
+        // Padded RenderEffect overlay placed at (-padHPx, -padVPx) without altering layout footprint
         // so the 3-ring exterior white bloom radiates freely outside every glyph without clipping.
         if (textWidthPx > 0f && textHeightPx > 0f) {
             val padHInt = padHPx.roundToInt()

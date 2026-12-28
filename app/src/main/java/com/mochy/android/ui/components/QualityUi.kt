@@ -90,8 +90,7 @@ fun AudioQualityBadge(
 }
 
 /**
- * Two-tone Apple Music–style Audio Quality modal matching
- * /home/lavi/Musicapp/qml/components/AudioQualityDialog.qml (clean user-facing copy, no dev jargon).
+ * Audio quality dialog showing source format tier and specs.
  */
 @Composable
 fun AudioQualityDialog(
@@ -202,7 +201,6 @@ fun AudioQualityDialog(
                     )
                 }
 
-                // Two-tone bottom action bar (Apple Music style: Settings + OK).
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

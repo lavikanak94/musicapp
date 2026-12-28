@@ -46,8 +46,7 @@ import com.mochy.android.ui.theme.InterFontFamily
 import kotlin.math.roundToInt
 
 /**
- * Redesigned Liquid Glass Settings screen matching desktop SettingsView.qml hierarchy:
- * frosted translucent surfaces, custom pill switches/choices, Automix toggle, Audio DSP Lab, and Mochy mark About card.
+ * Settings screen with appearance, account, library, playback, audio effects, and about sections.
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -82,14 +81,7 @@ fun SettingsScreen(
                         value = s.backdropScrim,
                         onValueChange = { v -> onUpdateSettings { it.copy(backdropScrim = v) } },
                         valueRange = 0f..0.60f,
-                        thumb = {
-                            Box(
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White),
-                            )
-                        },
+                        thumb = { GlassSliderThumb() },
                         colors = SliderDefaults.colors(
                             thumbColor = Color.White,
                             activeTrackColor = Color.White,
@@ -196,7 +188,7 @@ fun SettingsScreen(
                 GlassToggleRow("Official Versions Only", "Prefer official song releases over user uploads.", s.officialVersionsOnly) { v ->
                     onUpdateSettings { it.copy(officialVersionsOnly = v) }
                 }
-                GlassToggleRow("Online Lyrics Lookup", "Fetch word-synced TTML & LRC lyrics with 7-day SQLite miss cache.", s.lyricsOnlineEnabled) { v ->
+                GlassToggleRow("Online Lyrics Lookup", "Fetch synced lyrics online and cache results locally.", s.lyricsOnlineEnabled) { v ->
                     onUpdateSettings { it.copy(lyricsOnlineEnabled = v) }
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
@@ -225,7 +217,7 @@ fun SettingsScreen(
                     ActionPill("Open Audio File", iconRes = R.drawable.ic_folder, onClick = onPickFile)
                 }
                 Text(
-                    "${state.tracks.size} tracks indexed • Player gain locked at 100% (hardware volume keys control output).",
+                    "${state.tracks.size} tracks indexed • Controlled by device volume buttons.",
                     color = Color.White.copy(alpha = 0.64f),
                     fontFamily = InterFontFamily,
                     fontSize = 11.sp,
@@ -234,7 +226,7 @@ fun SettingsScreen(
         }
 
         item {
-            GlassSettingsCard("Audio DSP Lab", "Android Equalizer presets & Loudness Enhancer on ExoPlayer audio session.") {
+            GlassSettingsCard("Audio DSP Lab", "Equalizer presets and loudness boost.") {
                 GlassToggleRow("Enable Equalizer & Loudness", "Applies preset EQ curves in real time.", s.eqEnabled) { v ->
                     onUpdateSettings { it.copy(eqEnabled = v) }
                 }
@@ -271,14 +263,7 @@ fun SettingsScreen(
                     value = s.loudnessBoostMb.toFloat(),
                     onValueChange = { v -> onUpdateSettings { it.copy(loudnessBoostMb = v.roundToInt()) } },
                     valueRange = 0f..1000f,
-                    thumb = {
-                        Box(
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(Color.White),
-                        )
-                    },
+                    thumb = { GlassSliderThumb() },
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
                         activeTrackColor = Color.White,
@@ -289,7 +274,7 @@ fun SettingsScreen(
         }
 
         item {
-            GlassSettingsCard("About Mochy", "GPL-3.0 open-source desktop-parity build.") {
+            GlassSettingsCard("About Mochy", "GPL-3.0 open-source music player.") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White, modifier = Modifier.size(30.dp))
                     Text(
@@ -306,6 +291,16 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun GlassSliderThumb() {
+    Box(
+        modifier = Modifier
+            .size(18.dp)
+            .clip(CircleShape)
+            .background(Color.White),
+    )
+}
+
+@Composable
 private fun GlassSettingsCard(
     title: String,
     subtitle: String,
@@ -317,7 +312,6 @@ private fun GlassSettingsCard(
         tintAlpha = 0.56f,
         tintColor = Color(0xFF141826),
         borderAlpha = 0.30f,
-        elevation = 10.dp,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -345,7 +339,6 @@ private fun GlassToggleRow(title: String, subtitle: String, checked: Boolean, on
             Text(title, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Text(subtitle, color = Color.White.copy(alpha = 0.62f), fontFamily = InterFontFamily, fontSize = 11.sp)
         }
-        // Custom sleek iOS/Apple Music pill switch
         Box(
             modifier = Modifier
                 .width(46.dp)

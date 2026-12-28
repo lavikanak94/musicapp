@@ -56,10 +56,7 @@ import com.mochy.android.ui.theme.InterFontFamily
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Zero-jank crystal-clear Liquid Glass surface matching desktop shaders/liquid_glass.frag:
- * - Translucent frosted backdrop fill (NO ugly black drop-shadow muddying the translucent center!)
- * - Soft directional top-left/bottom-right specular bevel & ambient diagonal glass sheen via drawWithCache
- * - 60/120fps friendly with zero per-card RenderEffect offscreen FBO overhead
+ * Translucent glass surface drawn with cached gradients and rim stroke.
  */
 @Composable
 fun LiquidGlassSurface(

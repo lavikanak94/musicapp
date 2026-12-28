@@ -105,7 +105,7 @@ object YouTubeMusicClient {
     suspend fun searchSongs(query: String, authHeaders: Map<String, String>): List<Track> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
-        // Always fetch the general search first so we capture YouTube Music's #1 musicCardShelfRenderer exact match!
+        // Fetch general search first to capture YouTube Music's top musicCardShelfRenderer match.
         val generalBody = postJson(
             "$ORIGIN/youtubei/v1/search?prettyPrint=false",
             webRemixPayload(mapOf("query" to trimmed)),
@@ -233,7 +233,7 @@ object YouTubeMusicClient {
         }
 
     /**
-     * Exact port of desktop InnerTubeClient::fetchNextRadio() for Infinite Automix (RDAMVM).
+     * Fetches Infinite Automix (RDAMVM) recommendations from the /next endpoint.
      */
     suspend fun fetchAutomixTracks(
         videoId: String,
@@ -317,8 +317,8 @@ object YouTubeMusicClient {
     }
 
     /**
-     * Anonymous direct player fallback — only returns streams that PASS strict un-ranged GET + open-Range verification
-     * with their exact matching client User-Agent (never hands ExoPlayer a known-403 URL!).
+     * Anonymous direct player fallback — only returns streams that pass GET/Range verification
+     * with their matching client User-Agent.
      */
     suspend fun resolveVerifiedAudioStreams(videoId: String): List<ResolvedStream> = withContext(Dispatchers.IO) {
         if (videoId.isBlank()) return@withContext emptyList()

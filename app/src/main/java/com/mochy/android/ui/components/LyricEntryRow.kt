@@ -110,7 +110,7 @@ internal fun LyricEntryRow(
     val mainLetterSpacing = -((if (isStandaloneBg) subFontSp else mainFontSp) * 0.015f).sp
     val mainFontWeight = if (isStandaloneBg) FontWeight.Medium else FontWeight.Bold
 
-    // Standalone background vocal reveal/vanish-back animation (strictly waits until 80 ms before trace starts!).
+    // Standalone background vocal reveal/exit animation (starts 80 ms before trace begins).
     val standaloneEndMs = if (line.endMs > line.startMs) line.endMs else (line.startMs + 3_500L)
     val standaloneVisible = !isStandaloneBg || !isSynced || isManualScroll ||
         (effectivePosDouble >= (line.startMs - 80L).toDouble() &&
@@ -138,7 +138,7 @@ internal fun LyricEntryRow(
         )
 
     // Attached sub-lyric strictly gated to [bgStartMs - 80, bgEndMs + 200] and faded purely via GPU alpha
-    // inside a fixed reserved slot -> zero list reflow pumping and zero horizontal drift on right-aligned rows!
+    // Fixed reserved slot faded via GPU alpha to avoid list reflow and right-edge drift.
     val bgStartMs = line.backgroundWords.firstOrNull()?.startMs ?: line.startMs
     val bgEndMs = line.backgroundWords.lastOrNull()?.endMs
         ?: if (line.endMs > line.startMs) line.endMs else line.startMs + 4_000L

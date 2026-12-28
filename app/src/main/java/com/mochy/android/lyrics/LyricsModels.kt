@@ -91,9 +91,7 @@ data class LyricsFrameSnapshot(
     val states: List<LineFrameState> = emptyList(),
 )
 
-/**
- * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp lineEffectiveEndMs().
- */
+/** Returns the effective end timestamp of a lyric line, including word and background spans. */
 fun ParsedLyrics.lineEffectiveEndMs(index: Int): Long {
     val l = lines.getOrNull(index) ?: return 0L
     var endMs = maxOf(l.startMs, l.endMs)
@@ -102,9 +100,7 @@ fun ParsedLyrics.lineEffectiveEndMs(index: Int): Long {
     return endMs
 }
 
-/**
- * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp lineHasGenuineOverlapWithNext().
- */
+/** Returns true when line [index] genuinely overlaps the next line's start timestamp. */
 fun ParsedLyrics.lineHasGenuineOverlapWithNext(index: Int): Boolean {
     if (index !in 0 until lines.lastIndex) return false
     val cur = lines[index]
@@ -115,9 +111,7 @@ fun ParsedLyrics.lineHasGenuineOverlapWithNext(index: Int): Boolean {
     return if (diffAgent) endMs > nxt.startMs + 80L else endMs > nxt.startMs + 260L
 }
 
-/**
- * Exact port of desktop /home/lavi/Musicapp/src/lyrics/LyricsModel.cpp computeInterludes() (4500 ms threshold).
- */
+/** Finds instrumental interlude gaps of at least [INTERLUDE_MIN_GAP_MS] ms. */
 fun ParsedLyrics.computeInterludes(): List<InterludeGap> {
     if (!isSynced || lines.size < 2) return emptyList()
     val gaps = mutableListOf<InterludeGap>()
@@ -185,9 +179,8 @@ fun ParsedLyrics.interludeStateAt(effectiveMs: Long, cachedGaps: List<InterludeG
 }
 
 /**
- * Exact port of desktop LyricsModel::isLineActiveAt() — supports dual-active overlapping duets
- * and holds gaps < 4500 ms lit until the next vocal actually begins (next.startMs), preventing
- * dead-dim gaps between non-overlapping consecutive lines.
+ * Returns whether line [index] is active at [effectiveMs], supporting overlapping duets
+ * and holding gaps under [INTERLUDE_MIN_GAP_MS] ms until the next line starts.
  */
 fun ParsedLyrics.isLineActiveAt(
     index: Int,
@@ -242,7 +235,7 @@ fun ParsedLyrics.lineExitTailAt(
     if (!isSynced || index !in lines.indices) return 0f
     if (isLineActiveAt(index, effectiveMs, cachedGaps)) return 0f
     // Cross-fade outgoing line over 280 ms starting right when the next line ignites (next.startMs)
-    // or at its own exitMs when followed by an interlude/overlap — never fading out before ignition!
+    // or at its own exitMs when followed by an interlude/overlap so it does not fade out before ignition.
     val ownExitMs = lineEffectiveEndMs(index).toDouble() + 120.0
     val handoffStartMs = if (index + 1 < lines.size && !lineHasGenuineOverlapWithNext(index)) {
         if (hasInterludeAfter(index, cachedGaps)) ownExitMs
@@ -410,7 +403,7 @@ fun ParsedLyrics.computeFrameSnapshot(
         val baseOp = desktopLineTargetOpacity(dist, isPast = i < rawAnchor, isBackground = lines[i].isBackground, isSynced = true)
         val activeOp = if (lines[i].isBackground) 0.84f else 1.0f
         // Pre-sweep incoming word-synced lines awaken to unsungAlpha (0.44f), NEVER flashing 100% solid white
-        // before word 0 ignites! Already-lit outgoing lines (exitTail > 0) fade smoothly from activeOp.
+        // before word 0 ignites. Already-lit outgoing lines (exitTail > 0) fade smoothly from activeOp.
         val isUnsungWordLine = isWordSynced && lines[i].words.isNotEmpty() &&
             effectiveMs < lines[i].words.first().startMs.toDouble()
         val targetOp = if (!act && exitTail <= 0f && isUnsungWordLine) {

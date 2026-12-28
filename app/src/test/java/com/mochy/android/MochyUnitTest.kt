@@ -82,7 +82,7 @@ class MochyUnitTest {
         assertEquals(2, parsed.lines.size)
         assertFalse(parsed.lines[0].isDuetRight)
         assertTrue(parsed.lines[1].isDuetRight)
-        // "un" + "sure" grouped into ONE non-breaking lexical word!
+        // "un" + "sure" grouped into one non-breaking lexical word.
         assertEquals(3, parsed.lines[0].wordGroups.size)
         assertEquals(2, parsed.lines[0].wordGroups[2].syllables.size)
     }

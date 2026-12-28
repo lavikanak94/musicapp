@@ -24,8 +24,7 @@ import com.mochy.android.online.StreamHeadersRegistry
 import java.io.IOException
 
 /**
- * Lightweight bridge allowing Settings DSP Lab (Equalizer presets & Loudness boost)
- * to control the active ExoPlayer audio session without binding hacks.
+ * Bridge allowing Settings equalizer presets and loudness boost to control the active audio session.
  */
 object AudioDspBridge {
     private var equalizer: Equalizer? = null

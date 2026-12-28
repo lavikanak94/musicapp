@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,8 +48,7 @@ import com.mochy.android.data.Track
 import com.mochy.android.ui.theme.InterFontFamily
 
 /**
- * Redesigned Liquid Glass ••• context sheet matching /home/lavi/Musicapp/qml/components/TrackContextMenu.qml:
- * compact cover header + quick frosted action tiles + sleek vector icon list.
+ * Track context bottom sheet with cover header, quick actions, and playlist options.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

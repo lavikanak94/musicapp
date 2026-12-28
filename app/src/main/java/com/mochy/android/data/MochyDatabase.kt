@@ -30,8 +30,7 @@ data class CachedLyricsEntry(
 )
 
 /**
- * SQLite WAL persistence matching /home/lavi/Musicapp/src/db/Database.cpp:
- * likes, playlists, playlist_tracks, play_history, queue_state, recent_searches, lyrics_cache (7-day miss cache + offset_ms).
+ * SQLite WAL persistence for likes, playlists, play history, queue state, recent searches, and lyrics cache.
  */
 class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", null, 1) {
     override fun onConfigure(db: SQLiteDatabase) {

@@ -175,7 +175,7 @@ object NewPipeStreamResolver {
             }
             val durMs = root.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L
             val arr = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return@coroutineScope emptyList()
-            // Score non-DRC streams identically to Desktop StreamResolver.cpp (251/highest Opus > 140 M4A, zero DRC/auto-dub).
+            // Score non-DRC streams (Opus 774/251 > M4A 140, excluding DRC and non-default dubs).
             fun scoreTvAudio(f: JSONObject): Int {
                 val itag = f.optInt("itag", 0)
                 val xtags = f.optString("xtags").lowercase()

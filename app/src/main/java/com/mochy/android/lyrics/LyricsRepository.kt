@@ -22,8 +22,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
- * Parallel multi-provider lyrics racer matching /home/lavi/Musicapp/src/lyrics/LyricsService.cpp,
- * backed by SQLite lyrics_cache with 30-day hit TTL, 7-day miss TTL, and persistent per-track offset_ms.
+ * Parallel multi-provider lyrics fetcher backed by SQLite lyrics_cache
+ * (30-day hit TTL, 7-day miss TTL, and per-track offset_ms).
  */
 object LyricsRepository {
     private const val TAG = "Mochy"
