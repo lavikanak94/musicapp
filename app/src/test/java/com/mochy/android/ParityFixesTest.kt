@@ -336,6 +336,24 @@ class ParityFixesTest {
     }
 
     @Test
+    fun streamClientMatchingIgnoresSubstringsAndHandlesCase() {
+        assertTrue(NewPipeStreamResolver.isMobileSliceClient("https://rr3---sn.googlevideo.com/videoplayback?c=ANDROID&itag=140"))
+        assertTrue(NewPipeStreamResolver.isMobileSliceClient("https://rr3---sn.googlevideo.com/videoplayback?itag=140&C=android_music"))
+        assertTrue(NewPipeStreamResolver.isMobileSliceClient("https://rr3---sn.googlevideo.com/videoplayback?itag=140&C=ios"))
+        assertFalse(NewPipeStreamResolver.isMobileSliceClient("https://rr3---sn.googlevideo.com/videoplayback?sync=ANDROID&itag=251"))
+        assertFalse(NewPipeStreamResolver.isMobileSliceClient("https://rr3---sn.googlevideo.com/C=IOS/videoplayback?itag=251"))
+        assertFalse(NewPipeStreamResolver.isMobileSliceClient("https://rr3---sn.googlevideo.com/videoplayback?c=TVHTML5&sync=ANDROID"))
+        assertEquals(
+            NewPipeStreamResolver.STREAM_UA,
+            NewPipeStreamResolver.headersForUrlClient("https://rr3---sn.googlevideo.com/videoplayback?sync=ANDROID&itag=251").userAgent,
+        )
+        assertEquals(
+            YouTubeMusicClient.IOS_PLAYER_UA,
+            NewPipeStreamResolver.headersForUrlClient("https://rr3---sn.googlevideo.com/videoplayback?itag=140&C=ios").userAgent,
+        )
+    }
+
+    @Test
     fun desktopFrameSnapshotSupportsLeadInAwakeningAndDualActiveDuetOverlap() {
         val ttml = """
             <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">

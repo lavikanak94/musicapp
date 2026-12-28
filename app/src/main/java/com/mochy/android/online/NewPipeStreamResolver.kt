@@ -1,10 +1,14 @@
 package com.mochy.android.online
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.NewPipe
@@ -20,6 +24,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 object NewPipeStreamResolver {
     private const val TAG = "Mochy"
@@ -29,6 +35,39 @@ object NewPipeStreamResolver {
         "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
     private const val VISIONOS_UA =
         "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU OS 25_6_0 like Mac OS X)"
+
+    private val CLIENT_PARAM_REGEX = Regex("""[?&]c=([^&]+)""", RegexOption.IGNORE_CASE)
+
+    private class ConnectionGroup {
+        private val active = Collections.newSetFromMap(ConcurrentHashMap<HttpURLConnection, Boolean>())
+
+        @Volatile
+        private var cancelled = false
+
+        fun register(conn: HttpURLConnection) {
+            active.add(conn)
+            if (cancelled) {
+                active.remove(conn)
+                runCatching { conn.disconnect() }
+                throw IOException("Stream resolution cancelled")
+            }
+        }
+
+        fun unregister(conn: HttpURLConnection) {
+            active.remove(conn)
+        }
+
+        fun cancelAll() {
+            cancelled = true
+            val snapshot = active.toList()
+            active.clear()
+            for (conn in snapshot) {
+                runCatching { conn.disconnect() }
+            }
+        }
+    }
+
+    private val currentConnectionGroup = ThreadLocal<ConnectionGroup?>()
 
     @Volatile
     private var initialized = false
@@ -216,6 +255,8 @@ object NewPipeStreamResolver {
             if (candidates.isEmpty()) {
                 Log.w(TAG, "[TVHTML5] empty candidates vid=$videoId rawAudio=${rawAudio.size} err=$lastDecodeErr")
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "[TVHTML5] failed vid=$videoId err=${t.javaClass.simpleName}: ${t.message}")
         } finally {
@@ -246,10 +287,18 @@ object NewPipeStreamResolver {
 
     private suspend fun resolveViaNewPipeExtractor(videoId: String): List<ResolvedStream> = coroutineScope {
         val candidates = mutableListOf<Pair<ResolvedStream, StreamHttpHeaders>>()
+        val group = ConnectionGroup()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) group.cancelAll()
+        }
+        val prevGroup = currentConnectionGroup.get()
+        currentConnectionGroup.set(group)
         try {
+            currentCoroutineContext().ensureActive()
             val url = "https://www.youtube.com/watch?v=$videoId"
             val extractor = ServiceList.YouTube.getStreamExtractor(url)
             extractor.fetchPage()
+            currentCoroutineContext().ensureActive()
             val durMs = extractor.length.coerceAtLeast(0L) * 1000L
             val audioStreams: List<AudioStream> = extractor.audioStreams
                 .filter { s ->
@@ -276,10 +325,16 @@ object NewPipeStreamResolver {
                 val bps = (stream.averageBitrate.coerceAtLeast(0)) * 1000
                 candidates += ResolvedStream(candidateUrl, mime, bps, hdrs.userAgent, durMs) to hdrs
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "[NewPipe] failed vid=$videoId err=${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            currentConnectionGroup.set(prevGroup)
+            cancelHandle?.dispose()
         }
 
+        currentCoroutineContext().ensureActive()
         if (candidates.isEmpty()) return@coroutineScope emptyList()
         val probed = candidates.map { (stream, hdrs) ->
             async(Dispatchers.IO) {
@@ -301,8 +356,16 @@ object NewPipeStreamResolver {
         verified
     }
 
+    internal fun extractUrlClient(url: String): String =
+        CLIENT_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+
+    internal fun isMobileSliceClient(url: String): Boolean {
+        val c = extractUrlClient(url)
+        return c.startsWith("ANDROID") || c.startsWith("IOS")
+    }
+
     internal fun headersForUrlClient(url: String): StreamHttpHeaders {
-        val c = Regex("""[?&]c=([^&]+)""").find(url)?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+        val c = extractUrlClient(url)
         return when {
             c.startsWith("ANDROID") -> StreamHttpHeaders(userAgent = YouTubeMusicClient.ANDROID_PLAYER_UA)
             c.startsWith("IOS") -> StreamHttpHeaders(userAgent = YouTubeMusicClient.IOS_PLAYER_UA)
@@ -318,11 +381,13 @@ object NewPipeStreamResolver {
      * Tests the EXACT request ExoPlayer DefaultHttpDataSource executes (un-ranged GET reading >=4 KB)
      * plus an open-ended Range check so 403-gated streams never slip through a tiny 2KB slice probe.
      */
-    fun probePlayableCode(urlStr: String, headers: StreamHttpHeaders): Int {
-        fun singleProbe(range: String?): Int {
+    suspend fun probePlayableCode(urlStr: String, headers: StreamHttpHeaders): Int {
+        suspend fun singleProbe(range: String?): Int {
+            currentCoroutineContext().ensureActive()
             var conn: HttpURLConnection? = null
+            var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
             return try {
-                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                val opened = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 3_800
                     readTimeout = 3_800
@@ -332,30 +397,40 @@ object NewPipeStreamResolver {
                     if (headers.referer.isNotEmpty()) setRequestProperty("Referer", headers.referer)
                     if (range != null) setRequestProperty("Range", range)
                 }
-                val code = conn.responseCode
+                conn = opened
+                cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { opened.disconnect() }
+                }
+                currentCoroutineContext().ensureActive()
+                val code = opened.responseCode
                 if (code !in 200..299) return code
                 val buf = ByteArray(8192)
-                val read = conn.inputStream.use { it.read(buf) }
+                val read = opened.inputStream.use { it.read(buf) }
                 if (read > 0) code else -1
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
+                currentCoroutineContext().ensureActive()
                 -1
             } finally {
+                cancelHandle?.dispose()
                 conn?.disconnect()
             }
         }
-        val urlUpper = urlStr.uppercase()
-        if (urlUpper.contains("C=ANDROID") || urlUpper.contains("C=IOS")) {
+        if (isMobileSliceClient(urlStr)) {
             // ANDROID/IOS mobile YouTube endpoints reject open-ended Range/unranged GET but serve bounded slices cleanly.
             return singleProbe("bytes=0-65535")
         }
         val unRanged = singleProbe(null)
         if (unRanged != 200 && unRanged != 206) return unRanged
+        currentCoroutineContext().ensureActive()
         return singleProbe("bytes=0-")
     }
 
     private class SimpleHttpDownloader : Downloader() {
         @Throws(IOException::class)
         override fun execute(request: Request): Response {
+            val group = currentConnectionGroup.get()
             val conn = (URL(request.url()).openConnection() as HttpURLConnection).apply {
                 requestMethod = request.httpMethod()
                 connectTimeout = 8_000
@@ -371,6 +446,7 @@ object NewPipeStreamResolver {
                     outputStream.use { it.write(body) }
                 }
             }
+            group?.register(conn)
             return try {
                 val code = conn.responseCode
                 val msg = conn.responseMessage.orEmpty()
@@ -379,6 +455,7 @@ object NewPipeStreamResolver {
                 val headers = conn.headerFields.filterKeys { it != null }.mapKeys { it.key }
                 Response(code, msg, headers, respBody, conn.url.toString())
             } finally {
+                group?.unregister(conn)
                 conn.disconnect()
             }
         }

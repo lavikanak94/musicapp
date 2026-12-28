@@ -8,6 +8,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -42,8 +43,10 @@ object AudioDspBridge {
         "Late Night" to shortArrayOf(-200, 100, 200, 0, -150),
     )
 
+    @Synchronized
     fun attachSession(sessionId: Int) {
-        if (sessionId <= 0 || sessionId == currentSessionId) return
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+        if (sessionId == currentSessionId) return
         release()
         currentSessionId = sessionId
         runCatching { equalizer = Equalizer(0, sessionId) }
@@ -51,6 +54,7 @@ object AudioDspBridge {
         apply()
     }
 
+    @Synchronized
     fun update(enabled: Boolean, preset: String, boostMb: Int) {
         eqEnabled = enabled
         eqPreset = preset
@@ -58,6 +62,7 @@ object AudioDspBridge {
         apply()
     }
 
+    @Synchronized
     private fun apply() {
         runCatching {
             equalizer?.let { eq ->
@@ -82,6 +87,7 @@ object AudioDspBridge {
         }
     }
 
+    @Synchronized
     fun release() {
         runCatching { equalizer?.release() }
         runCatching { loudness?.release() }
@@ -172,9 +178,8 @@ private class PerUrlHeadersDataSource : DataSource {
         baseUri = dataSpec.uri
         curPos = dataSpec.position
 
-        val urlUpper = url.uppercase()
         chunkedMode = url.contains("googlevideo.com", ignoreCase = true) &&
-            (urlUpper.contains("C=ANDROID") || urlUpper.contains("C=IOS"))
+            NewPipeStreamResolver.isMobileSliceClient(url)
 
         if (!chunkedMode) {
             val ds = factory.createDataSource()
@@ -254,6 +259,12 @@ private class PerUrlHeadersDataSource : DataSource {
 class MochyPlaybackService : MediaSessionService() {
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private val audioSessionListener = object : Player.Listener {
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            Log.i("Mochy", "ExoPlayer audioSessionId changed -> $audioSessionId")
+            AudioDspBridge.attachSession(audioSessionId)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -271,6 +282,7 @@ class MochyPlaybackService : MediaSessionService() {
             .build()
         // Keep volume locked at 1.0 (matches desktop policy; hardware buttons control output level).
         exo.volume = 1.0f
+        exo.addListener(audioSessionListener)
         AudioDspBridge.attachSession(exo.audioSessionId)
         Log.i("Mochy", "ExoPlayer ready audioSessionId=${exo.audioSessionId} volume=1.0")
         player = exo
@@ -299,6 +311,7 @@ class MochyPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        player?.removeListener(audioSessionListener)
         AudioDspBridge.release()
         mediaSession?.run {
             player.release()
