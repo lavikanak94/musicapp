@@ -1,10 +1,12 @@
 package com.mochy.android.ui.components
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.animation.core.CubicBezierEasing
@@ -162,10 +164,52 @@ internal fun computeAudioLeadMs(
     return (halMs * 2.5 + 85.0 + routeBiasMs).coerceIn(110.0, 260.0)
 }
 
+internal fun computeLyricsBottomFadeBand(
+    controlsVisible: Boolean,
+    viewportHeightPx: Int,
+    navInsetPx: Int,
+    blockedBottomPx: Int,
+    topFeatherEnd: Float,
+    hiddenFadeHeightPx: Float,
+    visibleFadeHeightPx: Float,
+): Pair<Float, Float> {
+    val fullH = viewportHeightPx.coerceAtLeast(1).toFloat()
+    val safeH = (viewportHeightPx - navInsetPx.coerceAtLeast(0)).coerceAtLeast(1).toFloat()
+    return if (controlsVisible) {
+        if (blockedBottomPx > 0) {
+            val rawBotEnd = ((fullH - blockedBottomPx.toFloat()) / fullH).coerceIn(0.45f, 0.90f)
+            val rawBotStart = ((fullH - blockedBottomPx.toFloat() - visibleFadeHeightPx.coerceAtLeast(0f)) / fullH)
+                .coerceIn(topFeatherEnd + 0.02f, (rawBotEnd - 0.02f).coerceAtLeast(topFeatherEnd + 0.02f))
+            rawBotStart to rawBotEnd
+        } else {
+            0.56f to 0.69f
+        }
+    } else {
+        val rawBotStart = ((safeH - hiddenFadeHeightPx.coerceAtLeast(0f)) / fullH).coerceIn(0.78f, 0.91f)
+        val rawBotEnd = (safeH / fullH).coerceIn(rawBotStart + 0.03f, 0.99f)
+        rawBotStart to rawBotEnd
+    }
+}
+
 private fun measureCurrentAudioLeadMs(am: AudioManager?): Double {
     val frames = am?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toDoubleOrNull()
     val sr = am?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toDoubleOrNull()
-    val outputs = am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+    val outputs: List<AudioDeviceInfo> = if (am == null) {
+        emptyList()
+    } else {
+        val routed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                am.getAudioDevicesForAttributes(attrs)
+            }.getOrNull().orEmpty()
+        } else {
+            emptyList()
+        }
+        routed.ifEmpty { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }
+    }
     val hasBt = outputs.any {
         it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
             it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
@@ -225,6 +269,11 @@ fun WordSweepLyricsPanel(
         }
         audioManager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
         onDispose { audioManager.unregisterAudioDeviceCallback(callback) }
+    }
+    LaunchedEffect(isPlaying, audioManager) {
+        if (isPlaying && audioManager != null) {
+            audioLeadMs = measureCurrentAudioLeadMs(audioManager)
+        }
     }
 
     // Low-jitter vsync clock compensating AudioTrack HAL output buffer latency without reset jitter.
@@ -312,6 +361,11 @@ fun WordSweepLyricsPanel(
     var viewportHeightPx by remember { mutableIntStateOf(900) }
     var autoFollow by remember { mutableStateOf(true) }
     var lastUserScrollMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(lyrics) {
+        autoFollow = true
+        lastUserScrollMs = 0L
+        listState.scrollToItem(0)
+    }
     val density = LocalDensity.current
     val cfg = LocalConfiguration.current
     // Portrait-tuned lyric scale (Inter Bold 700) with vertical spacing.
@@ -320,6 +374,7 @@ fun WordSweepLyricsPanel(
     val mainFontSp = minOf(screenW * 0.083f, screenH * 0.040f).coerceIn(28f, 34f)
     val entrySpacingDp = (mainFontSp * 0.90f).roundToInt().coerceIn(24, 32).dp
     val maxLiftDp = (mainFontSp * 0.068f).coerceIn(1.8f, 2.5f)
+    val currentAnchorState = rememberUpdatedState(anchorIdx)
 
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     val userScrollWatcher = remember {
@@ -348,11 +403,13 @@ fun WordSweepLyricsPanel(
         }
     }
 
-    val manualCenterIdx by remember {
+    val manualTargetOffsetPx = with(density) { (mainFontSp * 1.4f).sp.toPx() }
+    val manualCenterIdx by remember(manualTargetOffsetPx) {
         derivedStateOf {
             val info = listState.layoutInfo
-            val targetY = info.viewportStartOffset + info.beforeContentPadding + (mainFontSp * 1.4f * density.density)
-            info.visibleItemsInfo.minByOrNull { abs((it.offset + it.size * 0.5f) - targetY) }?.index ?: anchorIdx
+            val targetY = info.viewportStartOffset + info.beforeContentPadding + manualTargetOffsetPx
+            info.visibleItemsInfo.minByOrNull { abs((it.offset + it.size * 0.5f) - targetY) }?.index
+                ?: currentAnchorState.value
         }
     }
 
@@ -361,7 +418,6 @@ fun WordSweepLyricsPanel(
 
     // Non-blocking snapshotFlow.collectLatest scroll follower: anchors active line & intro dots
     // directly beneath the Now Playing header cover art with zero full-line gap above.
-    val currentAnchorState = rememberUpdatedState(anchorIdx)
     LaunchedEffect(lyrics, autoFollow, listHeaderOffset, viewportHeightPx) {
         if (!autoFollow || lyrics == null || !lyrics.isSynced || viewportHeightPx <= 0) return@LaunchedEffect
         var lastTargetItem = Int.MIN_VALUE
@@ -444,13 +500,19 @@ fun WordSweepLyricsPanel(
                     // keeps 100% alpha across the active line and its 10.dp AGSL top bloom while outgoing lines fade cleanly.
                     val navInsetDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
                     val navInsetPx = with(density) { WindowInsets.navigationBars.getBottom(density) }
-                    val safeH = (viewportHeightPx - navInsetPx).coerceAtLeast(1).toFloat()
                     val fullH = viewportHeightPx.coerceAtLeast(1).toFloat()
                     val topPad = 16.dp
                     val botPad = with(density) { (viewportHeightPx * 0.62f).toDp().coerceAtLeast(240.dp) } + navInsetDp
                     val topFeatherEnd = (with(density) { 4.dp.toPx() } / fullH).coerceIn(0.004f, 0.015f)
-                    val rawBotStart = if (controlsVisible) 0.56f else ((safeH - with(density) { 52.dp.toPx() }) / fullH).coerceIn(0.78f, 0.91f)
-                    val rawBotEnd = if (controlsVisible) 0.69f else (safeH / fullH).coerceIn(rawBotStart + 0.03f, 0.99f)
+                    val (rawBotStart, rawBotEnd) = computeLyricsBottomFadeBand(
+                        controlsVisible = controlsVisible,
+                        viewportHeightPx = viewportHeightPx,
+                        navInsetPx = navInsetPx,
+                        blockedBottomPx = blockedBottomPx,
+                        topFeatherEnd = topFeatherEnd,
+                        hiddenFadeHeightPx = with(density) { 52.dp.toPx() },
+                        visibleFadeHeightPx = with(density) { 72.dp.toPx() },
+                    )
                     val maskAnimMs = if (controlsVisible) 400 else 820
                     val maskEasing = if (controlsVisible) OutCubicEasing else InOutCubicEasing
                     val botFadeStart by animateFloatAsState(
@@ -541,46 +603,48 @@ fun WordSweepLyricsPanel(
                             val st = frameSnapshot.states.getOrElse(idx) { LineFrameState() }
                             val isManual = !autoFollow && lyrics.isSynced
                             val manualFocus = if (manualCenterIdx >= listHeaderOffset) manualCenterIdx - listHeaderOffset else maxOf(0, anchorIdx)
-
-                            LyricEntryRow(
-                                line = line,
-                                frameState = st,
-                                anchorDist = if (anchorIdx >= 0) (idx - anchorIdx) else (idx + 1),
-                                manualDist = idx - manualFocus,
-                                isSynced = lyrics.isSynced,
-                                isWordSynced = lyrics.isWordSynced,
-                                isManualScroll = isManual,
-                                staggerSerial = staggerSerial,
-                                autoFollow = autoFollow,
-                                effectivePosDouble = effectivePosDouble,
-                                mainFontSp = mainFontSp,
-                                maxLiftDp = maxLiftDp,
-                                glassQuality = glassQualityStr,
-                                onClick = {
-                                    if (lyrics.isSynced && !st.active) {
-                                        anchorState.lastAnchorEffMs = line.startMs.toDouble()
-                                        anchorState.monotonicAnchor = idx
-                                        autoFollow = true
-                                        onSeek(line.startMs)
-                                        onRevealControls()
-                                    } else {
-                                        onTapSurface()
-                                    }
-                                },
-                            )
-
                             val showMid = interludeState.active && !interludeState.isIntro && interludeState.afterLineIndex == idx
-                            // Decouple fade-out from vertical list collapse so mid-song dots clear softly without a jump.
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = showMid,
-                                enter = fadeIn(tween(340, easing = OutCubicEasing)) + expandVertically(tween(460, easing = GlideEasing)),
-                                exit = fadeOut(tween(280, easing = OutCubicEasing)) + shrinkVertically(tween(360, delayMillis = 220, easing = GlideEasing)),
-                            ) {
-                                InterludeDotsRow(
-                                    rightAligned = interludeState.nextIsSecondary,
-                                    progress = interludeState.progress,
-                                    active = isPlaying,
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                LyricEntryRow(
+                                    line = line,
+                                    frameState = st,
+                                    anchorDist = if (anchorIdx >= 0) (idx - anchorIdx) else (idx + 1),
+                                    manualDist = idx - manualFocus,
+                                    isSynced = lyrics.isSynced,
+                                    isWordSynced = lyrics.isWordSynced,
+                                    isManualScroll = isManual,
+                                    staggerSerial = staggerSerial,
+                                    autoFollow = autoFollow,
+                                    effectivePosDouble = effectivePosDouble,
+                                    mainFontSp = mainFontSp,
+                                    maxLiftDp = maxLiftDp,
+                                    glassQuality = glassQualityStr,
+                                    onClick = {
+                                        if (lyrics.isSynced && !st.active) {
+                                            anchorState.lastAnchorEffMs = line.startMs.toDouble()
+                                            anchorState.monotonicAnchor = idx
+                                            autoFollow = true
+                                            onSeek(line.startMs)
+                                            onRevealControls()
+                                        } else {
+                                            onTapSurface()
+                                        }
+                                    },
                                 )
+
+                                // Decouple fade-out from vertical list collapse so mid-song dots clear softly without a jump.
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = showMid,
+                                    enter = fadeIn(tween(340, easing = OutCubicEasing)) + expandVertically(tween(460, easing = GlideEasing)),
+                                    exit = fadeOut(tween(280, easing = OutCubicEasing)) + shrinkVertically(tween(360, delayMillis = 220, easing = GlideEasing)),
+                                ) {
+                                    InterludeDotsRow(
+                                        rightAligned = interludeState.nextIsSecondary,
+                                        progress = interludeState.progress,
+                                        active = isPlaying,
+                                    )
+                                }
                             }
                         }
                         if (lyrics.songWriters.isNotEmpty() || lyrics.source.contains("Unison", ignoreCase = true) || lyrics.curator.isNotEmpty()) {
@@ -606,7 +670,7 @@ fun WordSweepLyricsPanel(
                                     }
                                     if (lyrics.source.contains("Unison", ignoreCase = true) || lyrics.curator.isNotEmpty()) {
                                         val songUrl = if (lyrics.unisonSongId.isNotEmpty()) {
-                                            "https://unison.betterlyrics.org/song/${lyrics.unisonSongId}"
+                                            "https://unison.betterlyrics.org/song/${Uri.encode(lyrics.unisonSongId)}"
                                         } else {
                                             "https://unison.betterlyrics.org"
                                         }

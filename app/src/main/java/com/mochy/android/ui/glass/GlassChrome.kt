@@ -28,11 +28,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,7 +55,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.ui.theme.InterFontFamily
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.abs
 
 /**
  * Translucent glass surface drawn with cached gradients and rim stroke.
@@ -99,10 +103,26 @@ fun LiquidGlassSurface(
                     end = Offset(size.width, size.height),
                 )
                 val rimWidth = 1.dp.toPx()
+                val halfRim = rimWidth / 2f
+                val strokeTopLeft = Offset(halfRim, halfRim)
+                val strokeSize = Size(
+                    (size.width - rimWidth).coerceAtLeast(0f),
+                    (size.height - rimWidth).coerceAtLeast(0f),
+                )
+                val strokeCr = CornerRadius(
+                    (rPx - halfRim).coerceAtLeast(0f),
+                    (rPx - halfRim).coerceAtLeast(0f),
+                )
                 onDrawBehind {
                     drawRoundRect(brush = glassBg, cornerRadius = cr)
                     drawRoundRect(brush = sheen, cornerRadius = cr)
-                    drawRoundRect(brush = rimStrokeBrush, cornerRadius = cr, style = Stroke(width = rimWidth))
+                    drawRoundRect(
+                        brush = rimStrokeBrush,
+                        topLeft = strokeTopLeft,
+                        size = strokeSize,
+                        cornerRadius = strokeCr,
+                        style = Stroke(width = rimWidth),
+                    )
                 }
             },
         content = content,
@@ -198,12 +218,35 @@ fun AppleScrubber(
     modifier: Modifier = Modifier,
 ) {
     val positionMs by positionMsFlow.collectAsState()
+    val seekable = durationMs > 0L
     val safeDur = durationMs.coerceAtLeast(1L)
+    val currentOnSeek by rememberUpdatedState(onSeek)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
+    var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
 
-    val liveFraction = (positionMs.toFloat() / safeDur).coerceIn(0f, 1f)
-    val shownFraction = if (dragging) dragFraction else liveFraction
+    LaunchedEffect(durationMs) {
+        pendingSeekMs = null
+    }
+    LaunchedEffect(pendingSeekMs, positionMs) {
+        val target = pendingSeekMs ?: return@LaunchedEffect
+        if (abs(positionMs - target) <= 1_500L) {
+            pendingSeekMs = null
+        }
+    }
+    LaunchedEffect(pendingSeekMs) {
+        if (pendingSeekMs != null) {
+            delay(600L)
+            pendingSeekMs = null
+        }
+    }
+
+    val liveFraction = when {
+        !seekable -> 0f
+        pendingSeekMs != null -> (pendingSeekMs!!.toFloat() / safeDur).coerceIn(0f, 1f)
+        else -> (positionMs.toFloat() / safeDur).coerceIn(0f, 1f)
+    }
+    val shownFraction = if (dragging && seekable) dragFraction else liveFraction
     val trackHeight by animateDpAsState(
         targetValue = if (dragging) 12.dp else 6.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.78f),
@@ -219,20 +262,27 @@ fun AppleScrubber(
         modifier = modifier
             .fillMaxWidth()
             .height(28.dp)
-            .pointerInput(safeDur) {
+            .pointerInput(safeDur, seekable) {
+                if (!seekable) return@pointerInput
                 detectTapGestures { offset ->
                     val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    onSeek((frac * safeDur).toLong())
+                    val targetMs = (frac * safeDur).toLong()
+                    pendingSeekMs = targetMs
+                    currentOnSeek(targetMs)
                 }
             }
-            .pointerInput(safeDur) {
+            .pointerInput(safeDur, seekable) {
+                if (!seekable) return@pointerInput
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
+                        pendingSeekMs = null
                         dragging = true
                         dragFraction = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                     },
                     onDragEnd = {
-                        onSeek((dragFraction * safeDur).toLong())
+                        val targetMs = (dragFraction * safeDur).toLong()
+                        pendingSeekMs = targetMs
+                        currentOnSeek(targetMs)
                         dragging = false
                     },
                     onDragCancel = { dragging = false },

@@ -25,6 +25,7 @@ import com.mochy.android.ui.BackAction
 import com.mochy.android.ui.BackNavSnapshot
 import com.mochy.android.ui.components.computeAndroidTopAnchorOffsetPx
 import com.mochy.android.ui.components.computeAudioLeadMs
+import com.mochy.android.ui.components.computeLyricsBottomFadeBand
 import com.mochy.android.ui.components.computeLyricsTargetOffsetPx
 import com.mochy.android.ui.components.isInControlsTouchZone
 import com.mochy.android.ui.resolveBackAction
@@ -1037,5 +1038,48 @@ class ParityFixesTest {
         assertFalse(encoded.contains("+"))
         assertFalse(encoded.contains("/"))
         assertFalse(encoded.contains("="))
+    }
+
+    @Test
+    fun lyricsBottomFadeBandTiesToBlockedBottomPx() {
+        // Fallback when controls are visible and blockedBottomPx is unset.
+        assertEquals(
+            0.56f to 0.69f,
+            computeLyricsBottomFadeBand(
+                controlsVisible = true,
+                viewportHeightPx = 1400,
+                navInsetPx = 60,
+                blockedBottomPx = 0,
+                topFeatherEnd = 0.006f,
+                hiddenFadeHeightPx = 104f,
+                visibleFadeHeightPx = 144f,
+            ),
+        )
+        // Measured blockedBottomPx anchors fade end directly above controls, start ~72dp above end.
+        val (visStart, visEnd) = computeLyricsBottomFadeBand(
+            controlsVisible = true,
+            viewportHeightPx = 1400,
+            navInsetPx = 60,
+            blockedBottomPx = 350,
+            topFeatherEnd = 0.006f,
+            hiddenFadeHeightPx = 104f,
+            visibleFadeHeightPx = 140f,
+        )
+        assertEquals(0.75f, visEnd, 0.001f)
+        assertEquals(0.65f, visStart, 0.001f)
+        assertTrue(visStart < visEnd)
+
+        // Hidden controls preserve bottom fade near safeH.
+        val (hidStart, hidEnd) = computeLyricsBottomFadeBand(
+            controlsVisible = false,
+            viewportHeightPx = 1400,
+            navInsetPx = 60,
+            blockedBottomPx = 350,
+            topFeatherEnd = 0.006f,
+            hiddenFadeHeightPx = 104f,
+            visibleFadeHeightPx = 140f,
+        )
+        assertTrue(hidStart in 0.78f..0.91f)
+        assertTrue(hidEnd in (hidStart + 0.03f)..0.99f)
     }
 }
