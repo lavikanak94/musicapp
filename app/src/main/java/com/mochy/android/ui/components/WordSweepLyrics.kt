@@ -316,7 +316,7 @@ fun WordSweepLyricsPanel(
     var lastUserScrollMs by remember { mutableLongStateOf(0L) }
     val density = LocalDensity.current
     val cfg = LocalConfiguration.current
-    // Portrait-tuned scale matching Desktop visual weight (Inter SemiBold) and generous vertical breathing room.
+    // Portrait-tuned scale matching Desktop visual weight (Inter Bold 700) and generous vertical breathing room.
     val screenW = cfg.screenWidthDp
     val screenH = cfg.screenHeightDp
     val mainFontSp = minOf(screenW * 0.083f, screenH * 0.040f).coerceIn(28f, 34f)

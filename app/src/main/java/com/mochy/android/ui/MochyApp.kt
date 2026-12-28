@@ -526,21 +526,23 @@ fun MochyApp(
             val src = miniArtRect
             val dst = npArtRect ?: fallbackDstRect
             val heroArt = state.artwork
-            if (heroFlyActive && src != null && dst != null && heroArt != null) {
+            if (heroFlyActive && src != null && dst != null) {
                 val x = lerpFloat(src.left, dst.left, heroProgress)
                 val y = lerpFloat(src.top, dst.top, heroProgress)
                 val w = lerpFloat(src.width, dst.width, heroProgress).coerceAtLeast(1f)
                 val h = lerpFloat(src.height, dst.height, heroProgress).coerceAtLeast(1f)
                 val radDp = lerpFloat(12f, 14f, heroProgress)
-                Image(
-                    bitmap = heroArt.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
-                        .size(with(density) { w.toDp() }, with(density) { h.toDp() })
-                        .clip(RoundedCornerShape(radDp.dp)),
-                )
+                heroArt?.let { art ->
+                    Image(
+                        bitmap = art.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                            .size(with(density) { w.toDp() }, with(density) { h.toDp() })
+                            .clip(RoundedCornerShape(radDp.dp)),
+                    )
+                }
             }
 
             AudioQualityDialog(

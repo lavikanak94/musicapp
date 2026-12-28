@@ -930,7 +930,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         c.seekTo(clamped)
         _positionMs.value = clamped
         _state.update { it.copy(isEnded = false) }
-        Log.i(TAG, "seekTo posMs=$clamped")
     }
 
     fun next() {

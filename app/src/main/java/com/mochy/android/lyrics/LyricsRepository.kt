@@ -7,6 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -30,6 +33,11 @@ object LyricsRepository {
     private val nonWordRegex = Regex("""[^a-z0-9\s]""")
     private val multiSpaceRegex = Regex("""\s+""")
     private val memoryCache = ConcurrentHashMap<String, ParsedLyrics>()
+    private val unisonEtags = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var simpBackoffUntilMs: Long = 0L
+    @Volatile
+    private var simpBackoffStepMs: Long = 60_000L
     @Volatile
     private var db: MochyDatabase? = null
 
@@ -120,12 +128,18 @@ object LyricsRepository {
         if (title.isEmpty()) return@withContext null
 
         val candidates = coroutineScope {
+            // Query canonical primary endpoints in parallel; fall back to mirrors only on miss/failure
+            // to keep authoritative TTML revisions consistent and avoid redundant network churn.
             listOf(
-                async { fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec) },
-                async { fetchUnison("https://unison.boidu.dev/lyrics", title, artist, album, durSec) },
+                async {
+                    fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec)
+                        ?: fetchUnison("https://unison.boidu.dev/lyrics", title, artist, album, durSec)
+                },
                 async { fetchBetterLyrics(title, artist, album, durSec) },
-                async { fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec) },
-                async { fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec) },
+                async {
+                    fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec)
+                        ?: fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec)
+                },
                 async { fetchBiniLyrics(title, artist, album, durSec) },
                 async { fetchSimpMusic(track.ytVideoId, title, artist, durSec) },
                 async { fetchLrclib(title, artist, album, durSec) },
@@ -188,7 +202,7 @@ object LyricsRepository {
         return score
     }
 
-    private fun fetchLyricsPlus(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private suspend fun fetchLyricsPlus(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
         val q = buildString {
             append("title=").append(enc(title))
             if (artist.isNotEmpty()) append("&artist=").append(enc(artist))
@@ -200,7 +214,7 @@ object LyricsRepository {
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "lyricsplus", body) else null
     }
 
-    private fun fetchBetterLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private suspend fun fetchBetterLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
         if (artist.isEmpty()) return null
         fun buildQ(withDur: Boolean) = buildString {
             append("s=").append(enc(title))
@@ -234,7 +248,7 @@ object LyricsRepository {
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", raw) else null
     }
 
-    private fun fetchUnison(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private suspend fun fetchUnison(base: String, title: String, artist: String, album: String, durSec: Long): Candidate? {
         if (artist.isEmpty()) return null
         val q = buildString {
             append("song=").append(enc(title))
@@ -242,7 +256,8 @@ object LyricsRepository {
             if (album.isNotEmpty()) append("&album=").append(enc(album))
             if (durSec > 0L) append("&duration=").append(durSec)
         }
-        val body = httpGet("$base?$q") ?: return null
+        val url = "$base?$q"
+        val body = httpGet(url, etagKey = url) ?: return null
         val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
         if (obj.has("success") && !obj.optBoolean("success", true)) return null
         val data = obj.optJSONObject("data") ?: obj
@@ -279,7 +294,7 @@ object LyricsRepository {
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", ttml) else null
     }
 
-    private fun fetchBiniLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private suspend fun fetchBiniLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
         if (artist.isEmpty()) return null
         val q = buildString {
             append("track=").append(enc(title))
@@ -307,13 +322,14 @@ object LyricsRepository {
         return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", xml) else null
     }
 
-    private fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): Candidate? {
+    private suspend fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): Candidate? {
+        if (System.currentTimeMillis() < simpBackoffUntilMs) return null
         val url = if (videoId.isNotEmpty()) {
             "https://api-lyrics.simpmusic.org/v1/$videoId"
         } else {
             "https://api-lyrics.simpmusic.org/v1/search?q=${enc("$title $artist".trim())}"
         }
-        val body = httpGet(url) ?: return null
+        val body = httpGet(url, isSimpMusic = true) ?: return null
         val arr = runCatching { JSONObject(body).optJSONArray("data") }.getOrNull() ?: return null
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -333,7 +349,7 @@ object LyricsRepository {
         return null
     }
 
-    private fun fetchLrclib(title: String, artist: String, album: String, durSec: Long): Candidate? {
+    private suspend fun fetchLrclib(title: String, artist: String, album: String, durSec: Long): Candidate? {
         val q = buildString {
             append("track_name=").append(enc(title))
             if (artist.isNotEmpty()) append("&artist_name=").append(enc(artist))
@@ -383,20 +399,62 @@ object LyricsRepository {
         }
     }
 
-    private fun httpGet(urlStr: String): String? {
+    internal fun isCloudflareChallenge(body: String): Boolean {
+        val head = body.take(512).lowercase(Locale.US)
+        if (!head.contains("<html") && !head.contains("<!doctype html")) return false
+        return head.contains("cf-challenge") ||
+            head.contains("just a moment") ||
+            head.contains("attention required") ||
+            head.contains("cloudflare")
+    }
+
+    private suspend fun httpGet(
+        urlStr: String,
+        etagKey: String? = null,
+        isSimpMusic: Boolean = false,
+    ): String? {
+        val job = currentCoroutineContext().job
         var conn: HttpURLConnection? = null
+        val cancelHandle = job.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { conn?.disconnect() }
+        }
         return try {
+            currentCoroutineContext().ensureActive()
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 setRequestProperty("User-Agent", USER_AGENT)
+                if (etagKey != null) {
+                    unisonEtags[etagKey]?.let { setRequestProperty("If-None-Match", it) }
+                }
             }
-            if (conn.responseCode !in 200..299) return null
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val code = conn.responseCode
+            if (isSimpMusic) {
+                if (code == 429 || code in 500..599) {
+                    simpBackoffUntilMs = System.currentTimeMillis() + simpBackoffStepMs
+                    simpBackoffStepMs = (simpBackoffStepMs * 2L).coerceAtMost(10 * 60_000L)
+                    Log.w(TAG, "[lyrics] SimpMusic backoff ${simpBackoffStepMs / 1000L}s (http=$code)")
+                    return null
+                } else if (code in 200..299) {
+                    simpBackoffStepMs = 60_000L
+                    simpBackoffUntilMs = 0L
+                }
+            }
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED || code !in 200..299) return null
+            etagKey?.let { key ->
+                conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }?.let { unisonEtags[key] = it }
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (isCloudflareChallenge(text)) {
+                Log.w(TAG, "[lyrics] rejected Cloudflare HTML challenge from $urlStr")
+                return null
+            }
+            text
         } catch (_: Throwable) {
             null
         } finally {
+            cancelHandle.dispose()
             conn?.disconnect()
         }
     }

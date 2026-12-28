@@ -786,4 +786,40 @@ class ParityFixesTest {
         assertTrue(crossFade.states[0].opacity > 0.70f)
         assertTrue(crossFade.states[1].active)
     }
+
+    @Test
+    fun flacStreamInfoParserExtracts24Bit96KhzAndRejectsNonFlac() {
+        val header = ByteArray(26)
+        header[0] = 'f'.code.toByte()
+        header[1] = 'L'.code.toByte()
+        header[2] = 'a'.code.toByte()
+        header[3] = 'C'.code.toByte()
+        header[4] = 0x00 // STREAMINFO block (type 0)
+        // Encode sampleRate = 96000 (0x17700), channels = 2 (ch-1 = 1), bps = 24 (bps-1 = 23 = 0x17).
+        header[18] = 0x17.toByte()
+        header[19] = 0x70.toByte()
+        header[20] = 0x03.toByte() // upper 4 bits 0x0 (rate), 001 (2 ch), bit 0 = 1 (top bit of 0x17)
+        header[21] = 0x70.toByte() // upper 4 bits = 0x7 -> bps-1 = 0x17 = 23 -> 24-bit
+        assertEquals(96_000 to 24, MediaScanner.parseFlacStreamInfo(header))
+        assertNull(MediaScanner.parseFlacStreamInfo(ByteArray(26)))
+    }
+
+    @Test
+    fun lyricsRepositoryDetectsCloudflareChallengeHtml() {
+        assertTrue(
+            com.mochy.android.lyrics.LyricsRepository.isCloudflareChallenge(
+                "<!DOCTYPE html><html><title>Just a moment...</title><body>cf-challenge</body></html>",
+            ),
+        )
+        assertFalse(
+            com.mochy.android.lyrics.LyricsRepository.isCloudflareChallenge(
+                """<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="0:01.000">Hello</p></div></body></tt>""",
+            ),
+        )
+        assertFalse(
+            com.mochy.android.lyrics.LyricsRepository.isCloudflareChallenge(
+                """{"success":true,"data":{"lyrics":"hi"}}""",
+            ),
+        )
+    }
 }
