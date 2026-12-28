@@ -18,7 +18,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // Intentional: sign with debug key for personal in-place upgrades over v0.3.1 until a release keystore is configured.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
