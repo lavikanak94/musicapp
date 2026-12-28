@@ -432,7 +432,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         progressJob = viewModelScope.launch {
             while (isActive) {
                 val c = controller
-                if (c != null && c.currentMediaItem != null) {
+                if (c != null && c.currentMediaItem != null && !_state.value.isResolvingStream) {
                     val pos = c.currentPosition.coerceAtLeast(0L)
                     if (c.playbackState == Player.STATE_READY) {
                         recovery.noteValidPosition(pos)
@@ -820,7 +820,20 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         dismissError()
         _positionMs.value = 0L
         recovery.resetForNewTrack()
-        _state.update { it.copy(queue = tracks, queueIndex = safeIndex, isEnded = false, isResolvingStream = false) }
+        val switchingTrack = trackKey(target) != lastActivatedKey
+        _state.update {
+            it.copy(
+                queue = tracks,
+                queueIndex = safeIndex,
+                durationMs = target.durationMs,
+                isEnded = false,
+                isResolvingStream = false,
+                lyrics = if (switchingTrack) null else it.lyrics,
+                lyricsLoading = if (switchingTrack) true else it.lyricsLoading,
+                lyricsMessage = if (switchingTrack) "" else it.lyricsMessage,
+                lyricOffsetMs = if (switchingTrack) 0L else it.lyricOffsetMs,
+            )
+        }
         c.setMediaItems(items, safeIndex, 0L)
         c.prepare()
         c.play()
@@ -830,14 +843,25 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playOnlineTrack(track: Track, contextList: List<Track> = listOf(track), indexInList: Int = 0) {
         dismissError()
+        // Immediately stop previous song and reset timestamp/lyrics atomically so old song state
+        // never flashes under "Resolving..." while NewPipe resolves the new stream.
+        controller?.stop()
+        controller?.clearMediaItems()
         _positionMs.value = 0L
         _state.update {
             it.copy(
                 currentTrack = track,
                 queue = contextList,
                 queueIndex = indexInList.coerceIn(0, contextList.lastIndex.coerceAtLeast(0)),
+                durationMs = track.durationMs,
+                isPlaying = false,
+                isPlayIntended = true,
                 isResolvingStream = true,
                 isEnded = false,
+                lyrics = null,
+                lyricsLoading = true,
+                lyricsMessage = "",
+                lyricOffsetMs = 0L,
             )
         }
         activateTrackMetadata(track)

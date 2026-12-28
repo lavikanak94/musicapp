@@ -12,6 +12,7 @@ import com.mochy.android.lyrics.interludeStateAt
 import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.ui.components.computeAndroidTopAnchorOffsetPx
 import com.mochy.android.ui.components.computeLyricsTargetOffsetPx
 import com.mochy.android.ui.components.isInControlsTouchZone
 import org.junit.Assert.assertEquals
@@ -214,9 +215,12 @@ class ParityFixesTest {
 
     @Test
     fun activeLyricAnchorsNearDesktopFocalRatio() {
-        // Matches Desktop NowPlayingView.qml activeAnchorRatio = 0.34 (~34% down the lyrics viewport)
-        val offset = computeLyricsTargetOffsetPx(1800)
-        assertEquals(612, offset)
+        // Desktop NowPlayingView.qml keeps activeAnchorRatio = 0.34 (~34% down the lyrics viewport).
+        val desktopOffset = computeLyricsTargetOffsetPx(1800)
+        assertEquals(612, desktopOffset)
+        // MochyAndroid anchors directly beneath the Now Playing header cover art (minimal top padding).
+        assertEquals(32, computeAndroidTopAnchorOffsetPx(beforeContentPaddingPx = 32))
+        assertEquals(0, computeAndroidTopAnchorOffsetPx(beforeContentPaddingPx = -10))
     }
 
     @Test
@@ -355,10 +359,11 @@ class ParityFixesTest {
         assertTrue(snapAwake.states[0].awakening > 0.1f)
 
         // At 12800 ms, BOTH overlapping duet lines stay active simultaneously (dual-active!)
+        // and the FIRST active line stays anchored at the top slot so both remain visible below the header.
         val snapOverlap = parsed.computeFrameSnapshot(12800.0, "high", gaps, 0, false)
         assertTrue(snapOverlap.states[0].active)
         assertTrue(snapOverlap.states[1].active)
-        assertEquals(1, snapOverlap.anchorIndex)
+        assertEquals(0, snapOverlap.anchorIndex)
     }
 
     @Test

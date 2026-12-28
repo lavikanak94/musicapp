@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
@@ -78,6 +79,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 internal val HeroEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+private val ControlsFadeInEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
 private val ControlsFadeOutEase = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)
 internal val NowPlayingPagePadX = 24.dp
 
@@ -119,13 +121,15 @@ internal fun NowPlayingScreen(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
         label = "artScale",
     )
+    // Artwork overlaps homeReveal (0.72) smoothly so zero dark void appears behind the shrinking cover.
+    // Lyrics/Queue fade out cleanly above 0.68 so translucent header/lyrics never ghost over Search/Home.
     val stageFade = if (morphedCompact) {
-        ((heroProgress - 0.28f) / 0.68f).coerceIn(0f, 1f)
+        ((heroProgress - 0.68f) / 0.32f).coerceIn(0f, 1f)
     } else {
-        ((heroProgress - 0.62f) / 0.38f).coerceIn(0f, 1f)
+        ((heroProgress - 0.50f) / 0.50f).coerceIn(0f, 1f)
     }
     val sheetSlideYPx = if (morphedCompact) {
-        with(LocalDensity.current) { ((1f - heroProgress) * 44.dp.toPx()).roundToInt() }
+        with(LocalDensity.current) { ((1f - heroProgress) * 16.dp.toPx()).roundToInt() }
     } else {
         0
     }
@@ -173,9 +177,9 @@ internal fun NowPlayingScreen(
                     fadeIn(tween(180))
                 },
                 exit = if (heroProgress >= 0.96f) {
-                    fadeOut(tween(180)) + shrinkVertically(tween(240, easing = HeroEase))
+                    fadeOut(tween(140)) + shrinkVertically(tween(220, delayMillis = 120, easing = HeroEase))
                 } else {
-                    fadeOut(tween(160))
+                    fadeOut(tween(140))
                 },
             ) {
                 Row(
@@ -238,7 +242,8 @@ internal fun NowPlayingScreen(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .clipToBounds(),
             ) {
                 AnimatedContent(
                     targetState = activePage,
@@ -292,10 +297,10 @@ internal fun NowPlayingScreen(
                                     controlsGuardHeightPx = guardZoneHeightPx,
                                 )
 
-                                // Bottom-anchored slow auto-fading controls + seamless gradient scrim (400ms OutCubic reveal, 820ms hide).
+                                // Bottom-anchored slow auto-fading controls + seamless gradient scrim (420ms eased reveal, 820ms hide).
                                 androidx.compose.animation.AnimatedVisibility(
                                     visible = showLyricsControls,
-                                    enter = fadeIn(tween(400, easing = OutCubicEasing)),
+                                    enter = fadeIn(tween(420, easing = ControlsFadeInEase)),
                                     exit = fadeOut(tween(820, easing = ControlsFadeOutEase)),
                                     modifier = Modifier.align(Alignment.BottomCenter),
                                 ) {

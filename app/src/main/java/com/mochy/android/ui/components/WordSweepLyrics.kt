@@ -114,11 +114,15 @@ internal val OutCubicEasing = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
 
 /**
  * Computes Desktop's 34% focal offset (activeAnchorRatio = 0.34).
- * Note: the scroll follower in [WordSweepLyricsPanel] currently clamps the rendered
- * anchor to `viewportHeightPx * 0.25f` to preserve the current visual placement.
+ * MochyAndroid uses [computeAndroidTopAnchorOffsetPx] instead to seat the active line directly
+ * beneath the Now Playing header cover art; Desktop remains untouched at 0.34f.
  */
 fun computeLyricsTargetOffsetPx(viewportHeightPx: Int): Int =
     (viewportHeightPx.coerceAtLeast(0) * 0.34f).roundToInt()
+
+/** Android top-anchor offset: seats active line / intro dots directly beneath the header padding. */
+fun computeAndroidTopAnchorOffsetPx(beforeContentPaddingPx: Int): Int =
+    beforeContentPaddingPx.coerceAtLeast(0)
 
 /**
  * Returns true if a tap at [tapY] falls inside the protected bottom controls zone:
@@ -359,7 +363,7 @@ fun WordSweepLyricsPanel(
     val manualCenterIdx by remember {
         derivedStateOf {
             val info = listState.layoutInfo
-            val targetY = info.viewportStartOffset + ((info.viewportEndOffset - info.viewportStartOffset) * 0.25f)
+            val targetY = info.viewportStartOffset + info.beforeContentPadding + (mainFontSp * 1.4f * density.density)
             info.visibleItemsInfo.minByOrNull { abs((it.offset + it.size * 0.5f) - targetY) }?.index ?: anchorIdx
         }
     }
@@ -367,7 +371,8 @@ fun WordSweepLyricsPanel(
     val hasIntroSlot = (lyrics?.lines?.firstOrNull()?.startMs ?: 0L) >= 2_000L
     val listHeaderOffset = if (hasIntroSlot) 1 else 0
 
-    // Non-blocking snapshotFlow.collectLatest scroll follower: keeps idx <= 0 right under header and ~25% afterward.
+    // Non-blocking snapshotFlow.collectLatest scroll follower: anchors active line & intro dots
+    // directly beneath the Now Playing header cover art with zero full-line gap above.
     val currentAnchorState = rememberUpdatedState(anchorIdx)
     LaunchedEffect(lyrics, autoFollow, listHeaderOffset, viewportHeightPx) {
         if (!autoFollow || lyrics == null || !lyrics.isSynced || viewportHeightPx <= 0) return@LaunchedEffect
@@ -377,17 +382,7 @@ fun WordSweepLyricsPanel(
             if (desiredItem == lastTargetItem) return@collectLatest
             lastTargetItem = desiredItem
             val info = listState.layoutInfo
-            val targetFromTop = if (idx <= 0) {
-                info.beforeContentPadding
-            } else {
-                maxOf(
-                    info.beforeContentPadding,
-                    minOf(
-                        computeLyricsTargetOffsetPx(viewportHeightPx),
-                        (viewportHeightPx * 0.25f).roundToInt(),
-                    ),
-                )
-            }
+            val targetFromTop = computeAndroidTopAnchorOffsetPx(info.beforeContentPadding)
             val desiredOffset = targetFromTop - info.beforeContentPadding
             val visible = info.visibleItemsInfo.firstOrNull { it.index == desiredItem }
             if (visible != null) {
@@ -400,17 +395,7 @@ fun WordSweepLyricsPanel(
                 withFrameNanos { }
                 val afterInfo = listState.layoutInfo
                 val laidOut = afterInfo.visibleItemsInfo.firstOrNull { it.index == desiredItem }
-                val afterTarget = if (idx <= 0) {
-                    afterInfo.beforeContentPadding
-                } else {
-                    maxOf(
-                        afterInfo.beforeContentPadding,
-                        minOf(
-                            computeLyricsTargetOffsetPx(viewportHeightPx),
-                            (viewportHeightPx * 0.25f).roundToInt(),
-                        ),
-                    )
-                }
+                val afterTarget = computeAndroidTopAnchorOffsetPx(afterInfo.beforeContentPadding)
                 val afterDesired = afterTarget - afterInfo.beforeContentPadding
                 if (laidOut != null && abs(laidOut.offset - afterDesired) > 6) {
                     listState.animateScrollBy(
@@ -467,14 +452,15 @@ fun WordSweepLyricsPanel(
                     }
                 }
                 else -> {
-                    // Anchor lyrics right below the compact header (14.dp) at 0:00 and scroll active lines near ~25%.
+                    // Minimal 16.dp breathing room beneath the header cover art; narrow 4.dp top edge feather
+                    // keeps 100% alpha across the active line and its 10.dp AGSL top bloom while outgoing lines fade cleanly.
                     val navInsetDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
                     val navInsetPx = with(density) { WindowInsets.navigationBars.getBottom(density) }
                     val safeH = (viewportHeightPx - navInsetPx).coerceAtLeast(1).toFloat()
                     val fullH = viewportHeightPx.coerceAtLeast(1).toFloat()
-                    val topPad = 14.dp
+                    val topPad = 16.dp
                     val botPad = with(density) { (viewportHeightPx * 0.62f).toDp().coerceAtLeast(240.dp) } + navInsetDp
-                    val topFeatherEnd = (with(density) { 12.dp.toPx() } / fullH).coerceIn(0.015f, 0.05f)
+                    val topFeatherEnd = (with(density) { 4.dp.toPx() } / fullH).coerceIn(0.004f, 0.015f)
                     val rawBotStart = if (controlsVisible) 0.56f else ((safeH - with(density) { 52.dp.toPx() }) / fullH).coerceIn(0.78f, 0.91f)
                     val rawBotEnd = if (controlsVisible) 0.69f else (safeH / fullH).coerceIn(rawBotStart + 0.03f, 0.99f)
                     val maskAnimMs = if (controlsVisible) 400 else 820

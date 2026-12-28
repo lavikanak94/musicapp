@@ -133,8 +133,10 @@ fun MochyApp(
         animationSpec = tween(durationMillis = 360, easing = HeroEase),
         label = "heroProgress",
     )
-    // Strictly disjoint ranges: Home fades out cleanly by 0.56; Now Playing stage fades in after 0.62 -> zero ghost overlap.
-    val homeReveal = ((0.56f - heroProgress) / 0.56f).coerceIn(0f, 1f)
+    // Match Desktop Main.qml:106 homeReveal = clamp((0.72 - heroProgress) / 0.72, 0, 1)
+    // so underlying screens reveal smoothly behind the flying cover with zero dark void.
+    val homeReveal = ((0.72f - heroProgress) / 0.72f).coerceIn(0f, 1f)
+    val homeScale = 0.97f + 0.03f * homeReveal
     val useHeroCoverFlight = npPage == "artwork" && state.artwork != null && miniArtRect != null &&
         (npArtRect != null || (rootSizePx.width > 0 && rootSizePx.height > 0))
     val heroFlyActive = useHeroCoverFlight && heroProgress in 0.005f..0.995f
@@ -228,7 +230,11 @@ fun MochyApp(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { alpha = homeReveal }
+                        .graphicsLayer {
+                            alpha = homeReveal
+                            scaleX = homeScale
+                            scaleY = homeScale
+                        }
                         .statusBarsPadding(),
                 ) {
                     if (state.openPlaylist == null && state.openLocalPlaylist == null) {

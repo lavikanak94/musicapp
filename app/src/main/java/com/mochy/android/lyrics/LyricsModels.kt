@@ -373,8 +373,10 @@ fun ParsedLyrics.computeFrameSnapshot(
         firstMs >= 2_000L && effectiveMs < (firstMs - LYRIC_LINE_LEAD_IN_MS).toDouble() -> -1
         gapAfter >= 0 -> if (!soughtBackward && prevAnchor > gapAfter) prevAnchor else gapAfter
         activeIndices.isNotEmpty() -> {
-            val latest = activeIndices.last()
-            if (!soughtBackward && prevAnchor > latest) prevAnchor else latest
+            // Keep the first active line anchored at the top slot during dual-active overlaps
+            // so both blocks remain visible beneath the header until both complete.
+            val earliest = activeIndices.minOrNull() ?: activeIndices.first()
+            if (!soughtBackward && prevAnchor > earliest) prevAnchor else earliest
         }
         else -> {
             var fb = -1

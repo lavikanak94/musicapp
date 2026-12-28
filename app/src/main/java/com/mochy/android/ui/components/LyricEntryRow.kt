@@ -72,14 +72,13 @@ internal fun LyricEntryRow(
         tween(durationMillis = if (isActive) 220 else 280, easing = OutCubicEasing),
         label = "lAlpha",
     )
-    // Quantize blur to 4 fixed discrete bands (0, 1.5, 3.0, 4.5 dp) directly on target value
-    // so Mali-G57 caches RenderEffects instead of regenerating blur kernels every frame during transitions.
+    // Two lightweight cached blur tiers (1.5 / 2.6 dp) and skip offscreen blur completely on very dim
+    // rows (alpha <= 0.14f) where blur is visually indistinguishable — cuts Mali-G57 GPU work dramatically.
     val steppedBlurDp = when {
-        !isSynced || isActive -> 0.dp
+        !isSynced || isActive || targetAlpha <= 0.14f -> 0.dp
         rawTargetBlurDp < 0.75f -> 0.dp
         rawTargetBlurDp < 2.25f -> 1.5.dp
-        rawTargetBlurDp < 3.75f -> 3.0.dp
-        else -> 4.5.dp
+        else -> 2.6.dp
     }
 
     // Exact desktop scale (0.96 + 0.08 * awakening -> 1.04) with 520 ms GlideEasing + activeLiftEnvelope (420 ms InOutCubic).
