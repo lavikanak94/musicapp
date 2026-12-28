@@ -738,7 +738,7 @@ object YouTubeMusicClient {
         return (hours * 3600L + mins * 60L + secs) * 1000L
     }
 
-    private fun webRemixPayload(
+    internal fun webRemixPayload(
         extra: Map<String, String> = emptyMap(),
         onBehalfOfUser: String = "",
     ): String {

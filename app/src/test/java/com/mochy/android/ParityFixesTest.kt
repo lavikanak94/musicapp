@@ -1082,4 +1082,52 @@ class ParityFixesTest {
         assertTrue(hidStart in 0.78f..0.91f)
         assertTrue(hidEnd in (hidStart + 0.03f)..0.99f)
     }
+
+    @Test
+    fun webRemixPayloadIncludesOnBehalfOfUserOnlyWhenNonBlank() {
+        val withoutUser = org.json.JSONObject(YouTubeMusicClient.webRemixPayload(mapOf("browseId" to "FEmusic_home"), onBehalfOfUser = "   "))
+        assertFalse(withoutUser.getJSONObject("context").has("user"))
+
+        val withUser = org.json.JSONObject(YouTubeMusicClient.webRemixPayload(mapOf("browseId" to "FEmusic_home"), onBehalfOfUser = "PAGE_42"))
+        assertEquals("PAGE_42", withUser.getJSONObject("context").getJSONObject("user").getString("onBehalfOfUser"))
+    }
+
+    @Test
+    fun flacStreamInfoParserRejectsTruncatedAndNonStreamInfoBlocks() {
+        assertNull(MediaScanner.parseFlacStreamInfo(ByteArray(10)))
+        val nonStreamInfo = ByteArray(26)
+        nonStreamInfo[0] = 'f'.code.toByte()
+        nonStreamInfo[1] = 'L'.code.toByte()
+        nonStreamInfo[2] = 'a'.code.toByte()
+        nonStreamInfo[3] = 'C'.code.toByte()
+        nonStreamInfo[4] = 0x04 // VORBIS_COMMENT, not STREAMINFO (0x00)
+        assertNull(MediaScanner.parseFlacStreamInfo(nonStreamInfo))
+    }
+
+    @Test
+    fun queueMoveItemHandlesNoOpAndOutOfBoundsSafely() {
+        val tracks = (0..2).map { i ->
+            Track(
+                id = i.toLong() + 1L,
+                uriString = "file:///music/$i.flac",
+                title = "T$i",
+                artist = "A",
+                album = "Al",
+                durationMs = 100_000L,
+                mimeType = "audio/flac",
+                sizeBytes = 1_000L,
+            )
+        }
+        assertEquals(tracks to 1, QueueLogic.moveItem(tracks, currentIndex = 1, fromIndex = 1, toIndex = 1))
+        assertEquals(tracks to 1, QueueLogic.moveItem(tracks, currentIndex = 1, fromIndex = -1, toIndex = 2))
+        assertEquals(tracks to 1, QueueLogic.moveItem(tracks, currentIndex = 1, fromIndex = 0, toIndex = 99))
+    }
+
+    @Test
+    fun authHeadersAndOffsetBoundariesReturnSafeDefaults() {
+        assertTrue(YouTubeAuthManager.buildAuthHeaders("SAPISID=abc; SID=xyz", sapisid = "", authUserIndex = 1).isEmpty())
+        val candidates = listOf("v5|artist|song|180", "v4|artist|song|180")
+        assertEquals(0L, LyricsRepository.resolveSavedOffset(candidates) { null })
+        assertEquals(0L, LyricsRepository.resolveSavedOffset(candidates) { if (it.startsWith("v4|")) 0L else null })
+    }
 }
