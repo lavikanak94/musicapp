@@ -22,11 +22,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.painterResource
@@ -102,7 +102,7 @@ internal fun MiniPlayerBar(
                 Box(
                     modifier = Modifier
                         .onGloballyPositioned { onArtPositioned(it.boundsInRoot()) }
-                        .alpha(if (hideThumbForHero) 0f else 1f),
+                        .graphicsLayer { alpha = if (hideThumbForHero) 0f else 1f },
                 ) {
                     ArtworkBox(bitmap = state.artwork, size = 44.dp, corner = 12.dp)
                 }

@@ -1141,18 +1141,24 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         val sameTrack = key.isNotEmpty() && key == lastActivatedKey
         lastActivatedKey = key
         val instantArt = if (track.isOnline) ArtworkLoader.getMemoryCached(track.artUrl) else null
-        val instantPalette = instantArt?.let { ArtworkPaletteExtractor.extract(it) }
 
         _state.update {
             it.copy(
                 currentTrack = track,
                 artwork = if (sameTrack) (instantArt ?: it.artwork) else instantArt,
-                palette = instantPalette ?: it.palette,
                 durationMs = if (track.durationMs > 0L) track.durationMs else it.durationMs,
                 lyrics = if (sameTrack) it.lyrics else null,
                 lyricsLoading = if (sameTrack) it.lyricsLoading else true,
                 lyricsMessage = if (sameTrack) it.lyricsMessage else "",
             )
+        }
+        if (instantArt != null && !sameTrack) {
+            viewModelScope.launch {
+                val instantPalette = withContext(Dispatchers.Default) { ArtworkPaletteExtractor.extract(instantArt) }
+                _state.update { cur ->
+                    if (trackKey(cur.currentTrack) == key) cur.copy(palette = instantPalette) else cur
+                }
+            }
         }
         if (!sameTrack) {
             viewModelScope.launch(Dispatchers.IO) {

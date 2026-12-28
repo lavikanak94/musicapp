@@ -1,17 +1,14 @@
 package com.mochy.android.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -46,14 +43,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -70,7 +68,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.R
 import com.mochy.android.data.Track
-import com.mochy.android.ui.components.OutCubicEasing
 import com.mochy.android.ui.components.QueueContentPanel
 import com.mochy.android.ui.components.WordSweepLyricsPanel
 import com.mochy.android.ui.theme.InterFontFamily
@@ -79,6 +76,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 internal val HeroEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+private val OutCubicEase = Easing { t -> val inv = 1f - t; 1f - inv * inv * inv }
 private val ControlsFadeInEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
 private val ControlsFadeOutEase = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)
 internal val NowPlayingPagePadX = 24.dp
@@ -115,21 +113,31 @@ internal fun NowPlayingScreen(
     onPlayAutomixIndex: (Int) -> Unit,
     onMoreTrack: (Track) -> Unit,
 ) {
-    val morphedCompact = activePage == "lyrics" || activePage == "queue"
+    val isMorphed = activePage == "lyrics" || activePage == "queue"
+    var lastMorphedPage by remember { mutableStateOf("lyrics") }
+    if (isMorphed && lastMorphedPage != activePage) {
+        lastMorphedPage = activePage
+    }
+    val displayedMorphedPage = if (isMorphed) activePage else lastMorphedPage
+
+    // Desktop NowPlayingView.qml:59-62: 420 ms OutCubic cross-morph between full artwork and compact header stages.
+    val morphProgress by animateFloatAsState(
+        targetValue = if (isMorphed) 1f else 0f,
+        animationSpec = tween(durationMillis = 420, easing = OutCubicEase),
+        label = "npMorph",
+    )
+    // Desktop NowPlayingView.qml:37-47, 588-591: narrow play/pause cover scale (1.0 <-> 0.95 over 300 ms OutCubic).
     val artScale by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.0f else 0.94f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.78f),
+        targetValue = if (state.isPlaying) 1.0f else 0.95f,
+        animationSpec = tween(durationMillis = 300, easing = OutCubicEase),
         label = "artScale",
     )
-    // Artwork overlaps homeReveal (0.72) so the mosaic stays visible behind the shrinking cover.
-    // Lyrics/Queue fade out cleanly above 0.68 so translucent header/lyrics never ghost over Search/Home.
-    val stageFade = if (morphedCompact) {
-        ((heroProgress - 0.68f) / 0.32f).coerceIn(0f, 1f)
-    } else {
-        ((heroProgress - 0.50f) / 0.50f).coerceIn(0f, 1f)
-    }
-    val sheetSlideYPx = if (morphedCompact) {
-        with(LocalDensity.current) { ((1f - heroProgress) * 16.dp.toPx()).roundToInt() }
+
+    // Desktop NowPlayingView.qml:708, 1129: fade stage cleanly above 0.68 so translucent chrome never ghosts over Home.
+    val stageFade = ((heroProgress - 0.68f) / 0.32f).coerceIn(0f, 1f)
+    val density = LocalDensity.current
+    val sheetSlideYPx = if (isMorphed) {
+        with(density) { ((1f - heroProgress) * 16.dp.toPx()).roundToInt() }
     } else {
         0
     }
@@ -143,66 +151,182 @@ internal fun NowPlayingScreen(
         }
     }
 
+    val showLyricsControls = controlsVisible || !state.settings.autoHideLyricsControls
+    val showBottomControls = activePage != "lyrics" || showLyricsControls
+    // Preserve Step 3/4 420ms eased reveal and 820ms hide on Lyrics; always 1f on Artwork & Queue.
+    val controlsAlpha by animateFloatAsState(
+        targetValue = if (showBottomControls) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (showBottomControls) 420 else 820,
+            easing = if (showBottomControls) ControlsFadeInEase else ControlsFadeOutEase,
+        ),
+        label = "npControlsAlpha",
+    )
+    // Desktop NowPlayingView.qml:1209-1213: 280 ms OutCubic subtle vertical settle for lyrics scrim/chrome.
+    val lyricsChromeShift by animateFloatAsState(
+        targetValue = if (activePage == "lyrics" && !showLyricsControls) 1f else 0f,
+        animationSpec = tween(durationMillis = 280, easing = OutCubicEase),
+        label = "lyricsChromeShift",
+    )
+
+    var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
+    val fallbackBlockPx = with(density) { 235.dp.roundToPx() }
+    val featherTopPx = with(density) { 30.dp.roundToPx() }
+    val scrimLeadPx = with(density) { 56.dp.roundToPx() }
+    val effectiveControlsPx = if (controlsPanelHeightPx > 0) controlsPanelHeightPx else fallbackBlockPx
+    val controlsReserveDp = with(density) { (effectiveControlsPx - scrimLeadPx).coerceAtLeast(0).toDp() }
+    val blockedBottomPx = if (controlsPanelHeightPx > 0) {
+        (controlsPanelHeightPx - featherTopPx).coerceAtLeast(fallbackBlockPx / 2)
+    } else {
+        fallbackBlockPx
+    }
+    val guardZoneHeightPx = maxOf(controlsPanelHeightPx, fallbackBlockPx)
+    val hideShiftPx = with(density) { 10.dp.toPx() }
+    val bottomScrimTarget = if (activePage == "lyrics") 1f else 0f
+    val bottomScrimAlpha by animateFloatAsState(
+        targetValue = bottomScrimTarget,
+        animationSpec = tween(durationMillis = 280, easing = OutCubicEase),
+        label = "bottomScrimAlpha",
+    )
+
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var isDismissing by remember { mutableStateOf(false) }
+    val isHeroClosed = heroProgress <= 0.01f
+    LaunchedEffect(isHeroClosed) {
+        if (isHeroClosed) {
+            dragOffsetY = 0f
+            isDismissing = false
+        }
+    }
     val animatedDragY by animateFloatAsState(dragOffsetY, spring(stiffness = Spring.StiffnessMedium), label = "dragY")
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .offset { IntOffset(0, (animatedDragY.roundToInt().coerceAtLeast(0)) + sheetSlideYPx) }
+            .graphicsLayer { alpha = stageFade }
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragEnd = {
-                        if (dragOffsetY > 170f) onClose()
-                        dragOffsetY = 0f
+                        if (isDismissing) return@detectVerticalDragGestures
+                        if (dragOffsetY > 170f) {
+                            isDismissing = true
+                            onClose()
+                        } else {
+                            dragOffsetY = 0f
+                        }
                     },
-                    onDragCancel = { dragOffsetY = 0f },
+                    onDragCancel = {
+                        if (!isDismissing) dragOffsetY = 0f
+                    },
                     onVerticalDrag = { _, dragAmount ->
-                        if (dragAmount > 0f || dragOffsetY > 0f) dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
+                        if (!isDismissing && (dragAmount > 0f || dragOffsetY > 0f)) {
+                            dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
+                        }
                     },
                 )
             },
     ) {
-        Column(
+        // Single overlaid stage hosting both Artwork (featheredCoverWrap parity) and Morphed header+Lyrics/Queue (rightStage parity).
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = stageFade }
-                .statusBarsPadding(),
+                .statusBarsPadding()
+                .clipToBounds(),
         ) {
-            AnimatedVisibility(
-                visible = morphedCompact,
-                enter = if (heroProgress >= 0.96f) {
-                    fadeIn(tween(260, easing = HeroEase)) + expandVertically(tween(320, easing = HeroEase))
-                } else {
-                    fadeIn(tween(180))
-                },
-                exit = if (heroProgress >= 0.96f) {
-                    fadeOut(tween(140)) + shrinkVertically(tween(220, delayMillis = 120, easing = HeroEase))
-                } else {
-                    fadeOut(tween(140))
-                },
+            // (a) Artwork stage: always kept mounted for zero-jank morph, faded strictly via graphicsLayer and skipped from draw when hidden.
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        if (morphProgress < 0.995f) drawContent()
+                    }
+                    .graphicsLayer {
+                        alpha = (1f - morphProgress).coerceIn(0f, 1f)
+                    }
+                    .padding(bottom = controlsReserveDp),
             ) {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = NowPlayingPagePadX),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val cardSize = minOf(maxWidth, (maxHeight - 20.dp).coerceAtLeast(160.dp))
+                    // Outer unscaled wrapper captures the true resting target rect regardless of paused artScale (0.95f).
+                    Box(
+                        modifier = Modifier
+                            .size(cardSize)
+                            .onGloballyPositioned {
+                                if (!heroFlyActive && !isMorphed) {
+                                    onArtPositioned(it.boundsInRoot())
+                                }
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = artScale
+                                    scaleY = artScale
+                                    alpha = if (heroFlyActive && activePage == "artwork") 0f else 1f
+                                }
+                                .shadow(22.dp, RoundedCornerShape(14.dp), clip = false)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x44181C2C)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (state.artwork != null) {
+                                Image(
+                                    bitmap = state.artwork.asImageBitmap(),
+                                    contentDescription = track.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Icon(
+                                    painterResource(R.drawable.ic_mochy_mark),
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.25f),
+                                    modifier = Modifier.size(86.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Artwork-mode large title row sits directly above the single persistent transport block.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = NowPlayingPagePadX, vertical = 10.dp),
+                        .padding(horizontal = NowPlayingPagePadX)
+                        .padding(bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clickable { onPageChange("artwork") }
-                            .shadow(10.dp, RoundedCornerShape(11.dp), clip = false),
-                    ) {
-                        ArtworkBox(bitmap = state.artwork, size = 58.dp, corner = 11.dp)
-                    }
-                    Spacer(Modifier.width(14.dp))
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { onPageChange("artwork") },
-                    ) {
-                        Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(track.artist, color = Color.White.copy(alpha = 0.74f), fontFamily = InterFontFamily, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            track.title,
+                            color = Color.White,
+                            fontFamily = InterFontFamily,
+                            fontSize = 23.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.5).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val sub = listOf(track.artist, track.album.takeIf { it.isNotEmpty() && it != "Unknown Album" }.orEmpty())
+                            .filter { it.isNotEmpty() }
+                            .joinToString(" • ")
+                        Text(
+                            sub,
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontFamily = InterFontFamily,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Spacer(Modifier.width(8.dp))
                     Box(
@@ -210,7 +334,7 @@ internal fun NowPlayingScreen(
                             .size(36.dp)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.14f))
-                            .clickable(onClick = onToggleLike),
+                            .clickable(enabled = !isMorphed && morphProgress < 0.5f, onClick = onToggleLike),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -226,7 +350,7 @@ internal fun NowPlayingScreen(
                             .size(36.dp)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.14f))
-                            .clickable(onClick = onOpenMenu),
+                            .clickable(enabled = !isMorphed && morphProgress < 0.5f, onClick = onOpenMenu),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -239,36 +363,151 @@ internal fun NowPlayingScreen(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clipToBounds(),
-            ) {
-                AnimatedContent(
-                    targetState = activePage,
-                    transitionSpec = {
-                        (fadeIn(tween(240, easing = HeroEase)) +
-                            scaleIn(initialScale = 0.975f, animationSpec = tween(240, easing = HeroEase)))
-                            .togetherWith(fadeOut(tween(180)))
-                    },
-                    label = "nowPlayingPageTransition",
-                ) { page ->
-                    when (page) {
-                        "lyrics" -> {
-                            val showLyricsControls = controlsVisible || !state.settings.autoHideLyricsControls
-                            val density = LocalDensity.current
-                            var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
-                            val fallbackBlockPx = with(density) { 235.dp.roundToPx() }
-                            val featherTopPx = with(density) { 30.dp.roundToPx() }
-                            val blockedBottomPx = if (controlsPanelHeightPx > 0) {
-                                (controlsPanelHeightPx - featherTopPx).coerceAtLeast(fallbackBlockPx / 2)
+            // (b) Morphed stage (rightStage parity): compact header + Lyrics or Queue, mounted only while visible/fading so
+            // hit-testing and lyrics clock stay completely disabled on Artwork mode.
+            if (isMorphed || morphProgress > 0.005f) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            alpha = morphProgress.coerceIn(0f, 1f)
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = NowPlayingPagePadX, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clickable(enabled = isMorphed) { onPageChange("artwork") }
+                                .shadow(10.dp, RoundedCornerShape(11.dp), clip = false),
+                        ) {
+                            ArtworkBox(bitmap = state.artwork, size = 58.dp, corner = 11.dp)
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(enabled = isMorphed) { onPageChange("artwork") },
+                        ) {
+                            Text(
+                                track.title,
+                                color = Color.White,
+                                fontFamily = InterFontFamily,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                track.artist,
+                                color = Color.White.copy(alpha = 0.74f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .clickable(enabled = isMorphed, onClick = onToggleLike),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart),
+                                contentDescription = "Like",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .clickable(enabled = isMorphed, onClick = onOpenMenu),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_more),
+                                contentDescription = "Options",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clipToBounds(),
+                    ) {
+                        AnimatedContent(
+                            targetState = displayedMorphedPage,
+                            transitionSpec = {
+                                fadeIn(tween(220, easing = OutCubicEase))
+                                    .togetherWith(fadeOut(tween(160, easing = OutCubicEase)))
+                            },
+                            label = "morphedSubPage",
+                        ) { subPage ->
+                            if (subPage == "queue") {
+                                QueueContentPanel(
+                                    state = state,
+                                    bottomPad = 44.dp,
+                                    showNowPlayingCard = false,
+                                    onOpenNowPlaying = { onPageChange("artwork") },
+                                    onToggleShuffle = onToggleShuffle,
+                                    onCycleRepeat = onCycleRepeat,
+                                    onToggleAutomix = onToggleAutomix,
+                                    onClearQueue = onClearQueue,
+                                    onClearHistory = onClearHistory,
+                                    onPlayQueueIndex = onPlayQueueIndex,
+                                    onRemoveQueueIndex = onRemoveQueueIndex,
+                                    onMoveQueueItem = onMoveQueueItem,
+                                    onPlayAutomixIndex = onPlayAutomixIndex,
+                                    onPlayHistory = onPlayHistory,
+                                    onMoreTrack = onMoreTrack,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(bottom = controlsReserveDp + 8.dp)
+                                        .clipToBounds()
+                                        .graphicsLayer {
+                                            compositingStrategy = CompositingStrategy.Offscreen
+                                        }
+                                        .drawWithContent {
+                                            drawContent()
+                                            val topFadePx = 24.dp.toPx().coerceAtMost(size.height * 0.15f)
+                                            val topFadeEnd = if (size.height > 0f) {
+                                                (topFadePx / size.height).coerceIn(0f, 0.25f)
+                                            } else {
+                                                0f
+                                            }
+                                            val botFadePx = 40.dp.toPx().coerceAtMost(size.height * 0.35f)
+                                            val botFadeStart = if (size.height > 0f) {
+                                                ((size.height - botFadePx) / size.height).coerceIn(topFadeEnd, 1f)
+                                            } else {
+                                                1f
+                                            }
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    0.0f to Color.Transparent,
+                                                    topFadeEnd to Color.White,
+                                                    botFadeStart to Color.White,
+                                                    1.0f to Color.Transparent,
+                                                ),
+                                                blendMode = BlendMode.DstIn,
+                                            )
+                                        },
+                                )
                             } else {
-                                fallbackBlockPx
-                            }
-                            val guardZoneHeightPx = maxOf(controlsPanelHeightPx, fallbackBlockPx)
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                // Full-height lyrics aligned strictly to NowPlayingPagePadX; soft alpha masks above controls or gesture bar.
                                 WordSweepLyricsPanel(
                                     lyrics = state.lyrics,
                                     loading = state.lyricsLoading,
@@ -296,170 +535,70 @@ internal fun NowPlayingScreen(
                                     blockedBottomPx = blockedBottomPx,
                                     controlsGuardHeightPx = guardZoneHeightPx,
                                 )
-
-                                // Bottom-anchored slow auto-fading controls + seamless gradient scrim (420ms eased reveal, 820ms hide).
-                                androidx.compose.animation.AnimatedVisibility(
-                                    visible = showLyricsControls,
-                                    enter = fadeIn(tween(420, easing = ControlsFadeInEase)),
-                                    exit = fadeOut(tween(820, easing = ControlsFadeOutEase)),
-                                    modifier = Modifier.align(Alignment.BottomCenter),
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .onSizeChanged { if (it.height > 0) controlsPanelHeightPx = it.height }
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    0.0f to Color.Transparent,
-                                                    0.28f to Color(0x3606070B),
-                                                    0.64f to Color(0x8406070B),
-                                                    1.0f to Color(0xB806070B),
-                                                ),
-                                            )
-                                            .clickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null,
-                                            ) {
-                                                controlsVisible = true
-                                                controlsPokeCount++
-                                            }
-                                            .navigationBarsPadding()
-                                            .padding(horizontal = NowPlayingPagePadX)
-                                            .padding(top = 56.dp, bottom = 12.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                    ) {
-                                        NowPlayingTransportBlock(
-                                            track = track,
-                                            state = state,
-                                            positionMsFlow = positionMsFlow,
-                                            activePage = page,
-                                            onSeek = onSeek,
-                                            onOpenQualityDialog = onOpenQualityDialog,
-                                            onToggleShuffle = onToggleShuffle,
-                                            onPrevious = onPrevious,
-                                            onPlayPause = onPlayPause,
-                                            onNext = onNext,
-                                            onCycleRepeat = onCycleRepeat,
-                                            onPageChange = onPageChange,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        "queue" -> {
-                            QueueContentPanel(
-                                state = state,
-                                bottomPad = 12.dp,
-                                showNowPlayingCard = false,
-                                onOpenNowPlaying = { onPageChange("artwork") },
-                                onToggleShuffle = onToggleShuffle,
-                                onCycleRepeat = onCycleRepeat,
-                                onToggleAutomix = onToggleAutomix,
-                                onClearQueue = onClearQueue,
-                                onClearHistory = onClearHistory,
-                                onPlayQueueIndex = onPlayQueueIndex,
-                                onRemoveQueueIndex = onRemoveQueueIndex,
-                                onMoveQueueItem = onMoveQueueItem,
-                                onPlayAutomixIndex = onPlayAutomixIndex,
-                                onPlayHistory = onPlayHistory,
-                                onMoreTrack = onMoreTrack,
-                            )
-                        }
-                        else -> {
-                            BoxWithConstraints(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = NowPlayingPagePadX),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                val cardSize = minOf(maxWidth, (maxHeight - 20.dp).coerceAtLeast(160.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(cardSize)
-                                        .onGloballyPositioned { if (activePage == "artwork" && !heroFlyActive) onArtPositioned(it.boundsInRoot()) }
-                                        .alpha(if (heroFlyActive && activePage == "artwork") 0f else 1f)
-                                        .scale(artScale)
-                                        .shadow(22.dp, RoundedCornerShape(14.dp), clip = false)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(Color(0x44181C2C)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (state.artwork != null) {
-                                        Image(
-                                            bitmap = state.artwork.asImageBitmap(),
-                                            contentDescription = track.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize(),
-                                        )
-                                    } else {
-                                        Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.25f), modifier = Modifier.size(86.dp))
-                                    }
-                                }
                             }
                         }
                     }
                 }
             }
+        }
 
-            if (activePage != "lyrics") {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = NowPlayingPagePadX)
-                        .padding(bottom = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    if (activePage == "artwork") {
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 23.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.5).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                val sub = listOf(track.artist, track.album.takeIf { it.isNotEmpty() && it != "Unknown Album" }.orEmpty())
-                                    .filter { it.isNotEmpty() }
-                                    .joinToString(" • ")
-                                Text(sub, color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.14f))
-                                    .clickable(onClick = onToggleLike),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(painterResource(if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart), contentDescription = "Like", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.14f))
-                                    .clickable(onClick = onOpenMenu),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White, modifier = Modifier.size(18.dp))
-                            }
+        // Single persistent bottom transport block shared seamlessly across Artwork, Lyrics, and Queue.
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .graphicsLayer {
+                    alpha = controlsAlpha
+                    translationY = lyricsChromeShift * hideShiftPx
+                },
+        ) {
+            // Seamless gradient scrim rendered in Lyrics mode so scrolled lines stay legible behind transport icons.
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { alpha = bottomScrimAlpha }
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.28f to Color(0x3606070B),
+                            0.64f to Color(0x8406070B),
+                            1.0f to Color(0xB806070B),
+                        ),
+                    ),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { if (it.height > 0) controlsPanelHeightPx = it.height }
+                    .clickable(
+                        enabled = showBottomControls,
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        if (activePage == "lyrics") {
+                            controlsVisible = true
+                            controlsPokeCount++
                         }
-                        Spacer(Modifier.height(14.dp))
                     }
-
-                    NowPlayingTransportBlock(
-                        track = track,
-                        state = state,
-                        positionMsFlow = positionMsFlow,
-                        activePage = activePage,
-                        onSeek = onSeek,
-                        onOpenQualityDialog = onOpenQualityDialog,
-                        onToggleShuffle = onToggleShuffle,
-                        onPrevious = onPrevious,
-                        onPlayPause = onPlayPause,
-                        onNext = onNext,
-                        onCycleRepeat = onCycleRepeat,
-                        onPageChange = onPageChange,
-                    )
-                }
+                    .navigationBarsPadding()
+                    .padding(horizontal = NowPlayingPagePadX)
+                    .padding(top = 56.dp, bottom = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                NowPlayingTransportBlock(
+                    track = track,
+                    state = state,
+                    positionMsFlow = positionMsFlow,
+                    activePage = activePage,
+                    onSeek = onSeek,
+                    onOpenQualityDialog = onOpenQualityDialog,
+                    onToggleShuffle = onToggleShuffle,
+                    onPrevious = onPrevious,
+                    onPlayPause = onPlayPause,
+                    onNext = onNext,
+                    onCycleRepeat = onCycleRepeat,
+                    onPageChange = onPageChange,
+                )
             }
         }
     }

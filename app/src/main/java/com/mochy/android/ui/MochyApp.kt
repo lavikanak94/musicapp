@@ -58,10 +58,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -130,15 +134,16 @@ fun MochyApp(
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     val heroProgress by animateFloatAsState(
         targetValue = if (nowPlayingOpen && state.currentTrack != null) 1f else 0f,
-        animationSpec = tween(durationMillis = 360, easing = HeroEase),
+        animationSpec = tween(durationMillis = 390, easing = HeroEase),
         label = "heroProgress",
     )
-    // Matches homeReveal = clamp((0.72 - heroProgress) / 0.72, 0, 1) so underlying screens reveal behind the flying cover.
+    // Matches Desktop Main.qml:106-109 homeReveal = clamp((0.72 - heroProgress) / 0.72, 0, 1).
     val homeReveal = ((0.72f - heroProgress) / 0.72f).coerceIn(0f, 1f)
     val homeScale = 0.97f + 0.03f * homeReveal
-    val useHeroCoverFlight = npPage == "artwork" && state.artwork != null && miniArtRect != null &&
-        (npArtRect != null || (rootSizePx.width > 0 && rootSizePx.height > 0))
-    val heroFlyActive = useHeroCoverFlight && heroProgress in 0.005f..0.995f
+    val useHeroCoverFlight = npPage == "artwork" && state.artwork != null &&
+        miniArtRect != null && !miniArtRect!!.isEmpty &&
+        (npArtRect?.takeIf { !it.isEmpty } != null || (rootSizePx.width > 0 && rootSizePx.height > 0))
+    val heroFlyActive = useHeroCoverFlight && heroProgress in 0.01f..0.99f
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -224,13 +229,23 @@ fun MochyApp(
                 ambientMotion = state.settings.ambientMotion,
             )
 
-            // Main content shell fades smoothly during hero open/close with a clean bottom edge fade under dock.
-            if (homeReveal > 0.01f) {
+            // Share a single homeReveal alpha layer between Home and MochyBottomDock so translucent
+            // MiniPlayer glass never exposes brighter scrolled text ("Song mixes") during fade.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        if (homeReveal > 0.005f) drawContent()
+                    }
+                    .graphicsLayer {
+                        alpha = homeReveal
+                    },
+            ) {
+                // Keep main content shell mounted (preserves Home state & prevents Liked Music heart card reload blink).
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            alpha = homeReveal
                             scaleX = homeScale
                             scaleY = homeScale
                         }
@@ -436,26 +451,16 @@ fun MochyApp(
                             }
                         }
                     }
-                }
             }
 
-            // Dismissible Liquid Glass error toast (clears NowPlaying header cleanly when open).
-            MochyErrorToast(
-                errorText = state.statusError,
-                nowPlayingOpen = nowPlayingOpen,
-                onDismiss = viewModel::dismissError,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
-
-            // Floating Liquid Glass bottom dock: Mini-Player Pill + 5-tab Capsule
-            if (homeReveal > 0.01f) {
+                // Keep bottom dock mounted so miniArtRect stays fresh; alpha is owned by the shared homeReveal Box above.
                 MochyBottomDock(
                     state = state,
                     positionMsFlow = positionMsFlow,
                     navItems = navItems,
                     activeTab = activeTab,
-                    homeReveal = homeReveal,
-                    hideThumbForHero = useHeroCoverFlight && heroProgress > 0.005f,
+                    homeReveal = 1f,
+                    hideThumbForHero = useHeroCoverFlight && heroProgress > 0.01f,
                     onArtPositioned = { miniArtRect = it },
                     onOpenNowPlaying = { nowPlayingOpen = true },
                     onPlayPause = viewModel::playPause,
@@ -472,6 +477,30 @@ fun MochyApp(
                         viewModel.closeLocalPlaylist()
                     },
                     modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
+
+            // Dismissible Liquid Glass error toast (remains visible even when Now Playing is open).
+            MochyErrorToast(
+                errorText = state.statusError,
+                nowPlayingOpen = nowPlayingOpen,
+                onDismiss = viewModel::dismissError,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+
+            // Block any unconsumed touches from bleeding through to Home or MochyBottomDock while Now Playing is open.
+            if (homeReveal <= 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        },
                 )
             }
 
@@ -522,26 +551,41 @@ fun MochyApp(
             } else {
                 null
             }
-            val src = miniArtRect
-            val dst = npArtRect ?: fallbackDstRect
+            val src = miniArtRect?.takeIf { !it.isEmpty }
+            val dst = npArtRect?.takeIf { !it.isEmpty } ?: fallbackDstRect?.takeIf { !it.isEmpty }
             val heroArt = state.artwork
-            if (heroFlyActive && src != null && dst != null) {
-                val x = lerpFloat(src.left, dst.left, heroProgress)
-                val y = lerpFloat(src.top, dst.top, heroProgress)
-                val w = lerpFloat(src.width, dst.width, heroProgress).coerceAtLeast(1f)
-                val h = lerpFloat(src.height, dst.height, heroProgress).coerceAtLeast(1f)
-                val radDp = lerpFloat(12f, 14f, heroProgress)
-                heroArt?.let { art ->
-                    Image(
-                        bitmap = art.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
-                            .size(with(density) { w.toDp() }, with(density) { h.toDp() })
-                            .clip(RoundedCornerShape(radDp.dp)),
-                    )
-                }
+            if (useHeroCoverFlight && src != null && dst != null) {
+                val dstW = dst.width.coerceAtLeast(1f)
+                val dstH = dst.height.coerceAtLeast(1f)
+                val srcCornerPx = with(density) { 12.dp.toPx() }
+                val dstCornerPx = with(density) { 14.dp.toPx() }
+                // Fixed-size dstRect layout with deferred graphicsLayer transforms: zero per-frame relayouts or clip reallocs.
+                Image(
+                    bitmap = heroArt.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(with(density) { dstW.toDp() }, with(density) { dstH.toDp() })
+                        .drawWithContent {
+                            if (heroFlyActive) drawContent()
+                        }
+                        .graphicsLayer {
+                            val p = heroProgress
+                            val curW = lerpFloat(src.width, dstW, p).coerceAtLeast(1f)
+                            val curH = lerpFloat(src.height, dstH, p).coerceAtLeast(1f)
+                            val sX = (curW / dstW).coerceAtLeast(0.01f)
+                            val sY = (curH / dstH).coerceAtLeast(0.01f)
+                            val invScale = 1f / minOf(sX, sY).coerceAtLeast(0.01f)
+                            transformOrigin = TransformOrigin(0f, 0f)
+                            translationX = lerpFloat(src.left, dst.left, p)
+                            translationY = lerpFloat(src.top, dst.top, p)
+                            scaleX = sX
+                            scaleY = sY
+                            shape = RoundedCornerShape(lerpFloat(srcCornerPx, dstCornerPx, p) * invScale)
+                            clip = true
+                            alpha = if (heroFlyActive) 1f else 0f
+                        },
+                )
             }
 
             AudioQualityDialog(

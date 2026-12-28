@@ -54,6 +54,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -623,7 +624,7 @@ fun QueueContentPanel(
                                     Modifier
                                         .shadow(16.dp, RoundedCornerShape(14.dp))
                                         .clip(RoundedCornerShape(14.dp))
-                                        .background(liftedSurfaceColor)
+                                        .drawBehind { drawRect(color = liftedSurfaceColor) }
                                         .border(1.dp, Color.White.copy(alpha = 0.36f), RoundedCornerShape(14.dp))
                                 } else {
                                     Modifier

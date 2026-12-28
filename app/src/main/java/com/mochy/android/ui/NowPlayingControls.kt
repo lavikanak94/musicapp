@@ -28,8 +28,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -261,9 +262,16 @@ internal fun TransportGlyphButton(
     Box(
         modifier = Modifier
             .size(size)
-            .scale(pressScale)
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(CircleShape)
-            .background(Color.White.copy(alpha = pressAlpha))
+            .drawBehind {
+                if (pressAlpha > 0.002f) {
+                    drawRect(color = Color.White, alpha = pressAlpha)
+                }
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,

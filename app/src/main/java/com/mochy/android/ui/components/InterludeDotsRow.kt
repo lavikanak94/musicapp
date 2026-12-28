@@ -7,7 +7,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -24,8 +22,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -117,14 +115,17 @@ internal fun InterludeDotsSlot(
             for (i in 0..2) {
                 val sliceStart = i / 3.0f
                 val lit = ((displayProgress - sliceStart) * 3.0f / 0.65f).coerceIn(0f, 1f)
-                val bobDp = if (active && visible) sin((clock * PI * 2.0) - i * 0.9).toFloat() * bobAmpDp else 0f
                 val dotAlpha = 0.30f + 0.70f * lit
                 Box(
                     modifier = Modifier
-                        .graphicsLayer { translationY = bobDp * density }
+                        .graphicsLayer {
+                            val bobDp = if (active && visible) sin((clock * PI * 2.0) - i * 0.9).toFloat() * bobAmpDp else 0f
+                            translationY = bobDp * density
+                        }
                         .size(dotSizeDp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = dotAlpha)),
+                        .drawBehind {
+                            drawCircle(color = Color.White, alpha = dotAlpha)
+                        },
                 )
             }
         }
