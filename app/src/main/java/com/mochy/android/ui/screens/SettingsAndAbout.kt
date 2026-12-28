@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -28,11 +31,17 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -43,6 +52,7 @@ import com.mochy.android.playback.AudioDspBridge
 import com.mochy.android.ui.MochyUiState
 import com.mochy.android.ui.glass.LiquidGlassSurface
 import com.mochy.android.ui.theme.InterFontFamily
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -63,7 +73,9 @@ fun SettingsScreen(
     onPickFile: () -> Unit,
 ) {
     val s = state.settings
-    val cacheMb = String.format("%.1f MB", state.onlineCacheBytes / (1024f * 1024f))
+    val cacheMb = String.format(Locale.US, "%.1f MB", state.onlineCacheBytes / (1024f * 1024f))
+    var draftBackdropScrim by remember(s.backdropScrim) { mutableFloatStateOf(s.backdropScrim) }
+    var draftLoudnessMb by remember(s.loudnessBoostMb) { mutableIntStateOf(s.loudnessBoostMb) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -75,11 +87,15 @@ fun SettingsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Backdrop Readability Scrim", color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                        Text("${(s.backdropScrim * 100f).roundToInt()}%", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${(draftBackdropScrim * 100f).roundToInt()}%", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Slider(
-                        value = s.backdropScrim,
-                        onValueChange = { v -> onUpdateSettings { it.copy(backdropScrim = v) } },
+                        value = draftBackdropScrim,
+                        onValueChange = { draftBackdropScrim = it },
+                        onValueChangeFinished = {
+                            val committed = draftBackdropScrim
+                            onUpdateSettings { it.copy(backdropScrim = committed) }
+                        },
                         valueRange = 0f..0.60f,
                         thumb = { GlassSliderThumb() },
                         colors = SliderDefaults.colors(
@@ -92,7 +108,12 @@ fun SettingsScreen(
                 GlassChoiceRow("Glass Quality", listOf("High", "Balanced", "Reduced"), s.glassQuality) { q ->
                     onUpdateSettings { it.copy(glassQuality = q) }
                 }
-                GlassChoiceRow("Ambient Motion", listOf("On", "Paused", "Static"), s.ambientMotion) { m ->
+                GlassChoiceRow(
+                    label = "Ambient Motion",
+                    options = listOf("On", "Paused", "Static"),
+                    selected = s.ambientMotion,
+                    labelFor = { if (it == "Paused") "While Playing" else it },
+                ) { m ->
                     onUpdateSettings { it.copy(ambientMotion = m) }
                 }
                 GlassToggleRow("Auto-hide lyrics controls", "Fade controls out while reading lyrics; tap anywhere to reveal.", s.autoHideLyricsControls) { v ->
@@ -192,17 +213,21 @@ fun SettingsScreen(
                     onUpdateSettings { it.copy(lyricsOnlineEnabled = v) }
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Cache Storage", color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Text("Online artwork: $cacheMb", color = Color.White.copy(alpha = 0.65f), fontFamily = InterFontFamily, fontSize = 11.sp)
                     }
-                    ActionPill("Clear Art", onClick = onClearArtworkCache)
-                    ActionPill("Clear Lyrics", onClick = onClearLyricsCache)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ActionPill("Clear Art", onClick = onClearArtworkCache)
+                        ActionPill("Clear Lyrics", onClick = onClearLyricsCache)
+                    }
                 }
             }
         }
@@ -257,11 +282,20 @@ fun SettingsScreen(
                     Icon(painterResource(R.drawable.ic_lossless_wave), contentDescription = null, tint = Color.White.copy(alpha = 0.80f), modifier = Modifier.width(18.dp).height(10.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Loudness Boost", color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                    Text("+${s.loudnessBoostMb / 100f} dB", color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp)
+                    Text(String.format(Locale.US, "+%.2f dB", draftLoudnessMb / 100f), color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp)
                 }
                 Slider(
-                    value = s.loudnessBoostMb.toFloat(),
-                    onValueChange = { v -> onUpdateSettings { it.copy(loudnessBoostMb = v.roundToInt()) } },
+                    value = draftLoudnessMb.toFloat(),
+                    onValueChange = { draftLoudnessMb = it.roundToInt() },
+                    onValueChangeFinished = {
+                        val committed = draftLoudnessMb
+                        onUpdateSettings {
+                            it.copy(
+                                loudnessBoostMb = committed,
+                                eqEnabled = if (committed > 0) true else it.eqEnabled,
+                            )
+                        }
+                    },
                     valueRange = 0f..1000f,
                     thumb = { GlassSliderThumb() },
                     colors = SliderDefaults.colors(
@@ -331,7 +365,7 @@ private fun GlassToggleRow(title: String, subtitle: String, checked: Boolean, on
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onChange(!checked) }
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
             .padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -360,21 +394,30 @@ private fun GlassToggleRow(title: String, subtitle: String, checked: Boolean, on
 }
 
 @Composable
-private fun GlassChoiceRow(label: String, options: List<String>, selected: String, onSelect: (String) -> Unit) {
+private fun GlassChoiceRow(
+    label: String,
+    options: List<String>,
+    selected: String,
+    labelFor: (String) -> String = { it },
+    onSelect: (String) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(label, color = Color.White, fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             options.forEach { opt ->
                 val active = opt == selected
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(if (active) Color.White else Color.White.copy(alpha = 0.14f))
-                        .clickable { onSelect(opt) }
+                        .selectable(selected = active, role = Role.RadioButton, onClick = { onSelect(opt) })
                         .padding(horizontal = 13.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        opt,
+                        labelFor(opt),
                         color = if (active) Color(0xFF0C0D12) else Color.White,
                         fontFamily = InterFontFamily,
                         fontSize = 12.sp,

@@ -223,6 +223,8 @@ private fun measureCurrentAudioLeadMs(am: AudioManager?): Double {
     return computeAudioLeadMs(frames, sr, isBluetoothOutput = hasBt, isUsbOutput = hasUsb)
 }
 
+private val EmptyInterludeState = InterludeState()
+
 /** Non-Compose mutable tracker committed from SideEffect/onClick so recomposition restarts cannot skew seek detection. */
 private class LyricAnchorState {
     var lastAnchorEffMs: Double = -1.0
@@ -278,8 +280,8 @@ fun WordSweepLyricsPanel(
 
     // Low-jitter vsync clock compensating AudioTrack HAL output buffer latency without reset jitter.
     val reportedPosMs by positionMsFlow.collectAsState()
-    var livePosMs by remember(lyrics) { mutableStateOf(reportedPosMs.toDouble()) }
-    var anchorPosMs by remember(lyrics) { mutableStateOf(reportedPosMs.toDouble()) }
+    var livePosMs by remember(lyrics) { mutableDoubleStateOf(reportedPosMs.toDouble()) }
+    var anchorPosMs by remember(lyrics) { mutableDoubleStateOf(reportedPosMs.toDouble()) }
     var anchorWallNs by remember(lyrics) { mutableLongStateOf(System.nanoTime()) }
 
     LaunchedEffect(reportedPosMs, isPlaying) {
@@ -324,9 +326,14 @@ fun WordSweepLyricsPanel(
 
     val effectivePosDouble = (livePosMs + offsetMs.toDouble() + (if (isPlaying) audioLeadMs else 0.0)).coerceAtLeast(0.0)
     val effectivePos = effectivePosDouble.roundToInt().toLong()
+    val hasIntroSlot = (lyrics?.lines?.firstOrNull()?.startMs ?: 0L) >= 2_000L
     val interludeGaps = remember(lyrics) { lyrics?.computeInterludes().orEmpty() }
-    val interludeState = remember(lyrics, effectivePos, interludeGaps) {
-        lyrics?.interludeStateAt(effectivePos, interludeGaps) ?: InterludeState()
+    val interludeState = remember(lyrics, effectivePos, interludeGaps, hasIntroSlot) {
+        if (lyrics == null || (interludeGaps.isEmpty() && !hasIntroSlot)) {
+            EmptyInterludeState
+        } else {
+            lyrics.interludeStateAt(effectivePos, interludeGaps)
+        }
     }
 
     val anchorState = remember(lyrics) { LyricAnchorState() }
@@ -413,7 +420,6 @@ fun WordSweepLyricsPanel(
         }
     }
 
-    val hasIntroSlot = (lyrics?.lines?.firstOrNull()?.startMs ?: 0L) >= 2_000L
     val listHeaderOffset = if (hasIntroSlot) 1 else 0
 
     // Non-blocking snapshotFlow.collectLatest scroll follower: anchors active line & intro dots

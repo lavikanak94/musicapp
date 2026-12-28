@@ -16,15 +16,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,8 +71,10 @@ fun TrackContextSheet(
     onRefetchLyrics: () -> Unit,
     onQualityInfo: () -> Unit,
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = Color(0xF2121520),
         scrimColor = Color.Black.copy(alpha = 0.62f),
         contentColor = Color.White,
@@ -77,6 +83,7 @@ fun TrackContextSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -161,7 +168,7 @@ fun TrackContextSheet(
                         .background(Color.White.copy(alpha = 0.06f))
                         .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
                 ) {
-                    playlists.take(4).forEachIndexed { i, pl ->
+                    playlists.forEachIndexed { i, pl ->
                         if (i > 0) HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                         SheetRow(R.drawable.ic_library, "${pl.name} (${pl.trackCount})") {
                             onAddToPlaylist(pl.id); onDismiss()
@@ -227,16 +234,32 @@ fun CreatePlaylistDialog(
                 onValueChange = { name = it },
                 placeholder = { Text("Playlist name", fontFamily = InterFontFamily) },
                 singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    cursorColor = Color.White,
+                    focusedPlaceholderColor = Color.White.copy(alpha = 0.50f),
+                    unfocusedPlaceholderColor = Color.White.copy(alpha = 0.45f),
+                    focusedBorderColor = Color.White.copy(alpha = 0.72f),
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.30f),
+                ),
             )
         },
         confirmButton = {
+            val canCreate = name.isNotBlank()
             TextButton(
+                enabled = canCreate,
                 onClick = {
-                    if (name.isNotBlank()) onCreate(name.trim())
+                    onCreate(name.trim())
                     onDismiss()
                 },
             ) {
-                Text("Create", color = Color.White, fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Create",
+                    color = Color.White.copy(alpha = if (canCreate) 1f else 0.38f),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         },
         dismissButton = {

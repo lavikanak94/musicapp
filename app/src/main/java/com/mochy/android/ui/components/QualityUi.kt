@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -61,10 +63,11 @@ fun AudioQualityBadge(
 
     Row(
         modifier = modifier
+            .heightIn(min = if (compact) 24.dp else 26.dp)
             .clip(RoundedCornerShape(50))
             .background(Color.White.copy(alpha = if (compact) 0.12f else 0.14f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = if (compact) 7.dp else 10.dp, vertical = if (compact) 2.dp else 3.dp),
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = if (compact) 7.dp else 10.dp, vertical = if (compact) 3.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
     ) {
