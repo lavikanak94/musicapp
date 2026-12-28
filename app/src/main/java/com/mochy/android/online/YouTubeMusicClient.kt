@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 data class OnlinePlaylist(
     val playlistId: String,
@@ -42,6 +43,7 @@ data class AccountProfile(
     val pageId: String = "",
     val authUser: Int = 0,
     val isSelected: Boolean = false,
+    val datasyncIdToken: String = "",
 )
 
 data class AutomixPage(
@@ -74,9 +76,10 @@ object YouTubeMusicClient {
 
     suspend fun fetchLibraryPlaylists(authHeaders: Map<String, String>): List<OnlinePlaylist> = withContext(Dispatchers.IO) {
         if (authHeaders.isEmpty()) return@withContext emptyList()
+        val onBehalfOf = authHeaders["X-Goog-PageId"].orEmpty()
         val firstBody = postJson(
             "$ORIGIN/youtubei/v1/browse?prettyPrint=false",
-            webRemixPayload(mapOf("browseId" to "FEmusic_liked_playlists")),
+            webRemixPayload(mapOf("browseId" to "FEmusic_liked_playlists"), onBehalfOf),
             authHeaders,
         )
         val first = firstBody?.let(::parseLibraryPlaylists).orEmpty()
@@ -84,7 +87,7 @@ object YouTubeMusicClient {
 
         val landingBody = postJson(
             "$ORIGIN/youtubei/v1/browse?prettyPrint=false",
-            webRemixPayload(mapOf("browseId" to "FEmusic_library_landing")),
+            webRemixPayload(mapOf("browseId" to "FEmusic_library_landing"), onBehalfOf),
             authHeaders,
         )
         landingBody?.let(::parseLibraryPlaylists).orEmpty()
@@ -93,7 +96,7 @@ object YouTubeMusicClient {
     suspend fun fetchHomeShelves(authHeaders: Map<String, String>): List<OnlineShelf> = withContext(Dispatchers.IO) {
         val body = postJson(
             "$ORIGIN/youtubei/v1/browse?prettyPrint=false",
-            webRemixPayload(mapOf("browseId" to "FEmusic_home")),
+            webRemixPayload(mapOf("browseId" to "FEmusic_home"), authHeaders["X-Goog-PageId"].orEmpty()),
             authHeaders,
         ) ?: return@withContext emptyList()
         parseHomeShelves(body)
@@ -105,10 +108,11 @@ object YouTubeMusicClient {
     suspend fun searchSongs(query: String, authHeaders: Map<String, String>): List<Track> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
+        val onBehalfOf = authHeaders["X-Goog-PageId"].orEmpty()
         // Fetch general search first to capture YouTube Music's top musicCardShelfRenderer match.
         val generalBody = postJson(
             "$ORIGIN/youtubei/v1/search?prettyPrint=false",
-            webRemixPayload(mapOf("query" to trimmed)),
+            webRemixPayload(mapOf("query" to trimmed), onBehalfOf),
             authHeaders,
         ) ?: return@withContext emptyList()
         val generalTracks = parseSearchSongs(generalBody)
@@ -120,7 +124,7 @@ object YouTubeMusicClient {
         val filteredTracks = if (filterParams.isNotEmpty()) {
             postJson(
                 "$ORIGIN/youtubei/v1/search?prettyPrint=false",
-                webRemixPayload(mapOf("query" to trimmed, "params" to filterParams)),
+                webRemixPayload(mapOf("query" to trimmed, "params" to filterParams), onBehalfOf),
                 authHeaders,
             )?.let(::parseSearchSongs).orEmpty()
         } else emptyList()
@@ -204,9 +208,10 @@ object YouTubeMusicClient {
     suspend fun fetchPlaylistTracks(playlistId: String, authHeaders: Map<String, String>): List<Track> =
         withContext(Dispatchers.IO) {
             val bid = if (playlistId.startsWith("VL")) playlistId else "VL$playlistId"
+            val onBehalfOf = authHeaders["X-Goog-PageId"].orEmpty()
             val firstBody = postJson(
                 "$ORIGIN/youtubei/v1/browse?prettyPrint=false",
-                webRemixPayload(mapOf("browseId" to bid)),
+                webRemixPayload(mapOf("browseId" to bid), onBehalfOf),
                 authHeaders,
             ) ?: return@withContext emptyList()
             val all = mutableListOf<Track>()
@@ -218,9 +223,10 @@ object YouTubeMusicClient {
             var token = extractContinuationToken(firstBody)
             var pages = 1
             while (token.isNotEmpty() && pages < 5) {
+                val encToken = encodeQueryParam(token)
                 val nextBody = postJson(
-                    "$ORIGIN/youtubei/v1/browse?prettyPrint=false&ctoken=$token&continuation=$token",
-                    webRemixPayload(mapOf("continuation" to token)),
+                    "$ORIGIN/youtubei/v1/browse?prettyPrint=false&ctoken=$encToken&continuation=$encToken",
+                    webRemixPayload(mapOf("continuation" to token), onBehalfOf),
                     authHeaders,
                 ) ?: break
                 val batch = parsePlaylistTracks(nextBody)
@@ -253,9 +259,14 @@ object YouTubeMusicClient {
         val url = if (continuation.isEmpty()) {
             "$ORIGIN/youtubei/v1/next?prettyPrint=false"
         } else {
-            "$ORIGIN/youtubei/v1/next?prettyPrint=false&ctoken=$continuation&continuation=$continuation"
+            val encCont = encodeQueryParam(continuation)
+            "$ORIGIN/youtubei/v1/next?prettyPrint=false&ctoken=$encCont&continuation=$encCont"
         }
-        val body = postJson(url, webRemixPayload(extra), authHeaders) ?: return@withContext AutomixPage()
+        val body = postJson(
+            url,
+            webRemixPayload(extra, authHeaders["X-Goog-PageId"].orEmpty()),
+            authHeaders,
+        ) ?: return@withContext AutomixPage()
         parseAutomixResponse(videoId, body)
     }
 
@@ -384,6 +395,9 @@ object YouTubeMusicClient {
 
     // ---- Pure parsers (unit-tested) ----
 
+    internal fun encodeQueryParam(value: String): String =
+        URLEncoder.encode(value, Charsets.UTF_8.name())
+
     /** Deterministic 64-bit FNV-1a ID in the negative range so online IDs never collide with MediaStore IDs. */
     internal fun stableOnlineTrackId(videoId: String): Long {
         var hash = -0x340d631b7bdddcdbL
@@ -418,6 +432,7 @@ object YouTubeMusicClient {
                             ?.optJSONArray("supportedTokens")
                         var pageId = ""
                         var authUser = 0
+                        var datasyncIdToken = ""
                         if (tok != null) {
                             for (i in 0 until tok.length()) {
                                 val t = tok.optJSONObject(i) ?: continue
@@ -425,14 +440,16 @@ object YouTubeMusicClient {
                                 t.optJSONObject("accountStateToken")?.optString("obfuscatedGaiaId")?.let {
                                     if (pageId.isEmpty() && it.isNotEmpty()) pageId = it
                                 }
-                                t.optJSONObject("datasyncIdToken")?.optString("datasyncIdToken")?.let { }
+                                t.optJSONObject("datasyncIdToken")?.optString("datasyncIdToken")?.let {
+                                    if (it.isNotEmpty()) datasyncIdToken = it
+                                }
                                 val au = t.optJSONObject("offlineCacheKeyToken")?.optString("clientCacheKey")
                                 if (!au.isNullOrEmpty()) authUser = au.toIntOrNull() ?: authUser
                             }
                         }
-                        val dedupKey = "$name|$handle|$pageId"
+                        val dedupKey = "$name|$handle|$pageId|$datasyncIdToken"
                         if (name.isNotEmpty() && seen.add(dedupKey)) {
-                            out += AccountProfile(name, handle, pageId, authUser, selected)
+                            out += AccountProfile(name, handle, pageId, authUser, selected, datasyncIdToken)
                         }
                     }
                     val keys = value.keys()
@@ -721,13 +738,20 @@ object YouTubeMusicClient {
         return (hours * 3600L + mins * 60L + secs) * 1000L
     }
 
-    private fun webRemixPayload(extra: Map<String, String> = emptyMap()): String {
+    private fun webRemixPayload(
+        extra: Map<String, String> = emptyMap(),
+        onBehalfOfUser: String = "",
+    ): String {
         val client = JSONObject()
             .put("clientName", "WEB_REMIX")
             .put("clientVersion", "1.20251201.01.00")
             .put("hl", "en")
             .put("gl", "US")
-        val root = JSONObject().put("context", JSONObject().put("client", client))
+        val context = JSONObject().put("client", client)
+        if (onBehalfOfUser.isNotBlank()) {
+            context.put("user", JSONObject().put("onBehalfOfUser", onBehalfOfUser))
+        }
+        val root = JSONObject().put("context", context)
         for ((k, v) in extra) root.put(k, v)
         return root.toString()
     }

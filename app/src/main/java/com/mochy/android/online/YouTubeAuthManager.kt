@@ -14,9 +14,32 @@ class YouTubeAuthManager(context: Context) {
     private var sapisid: String = extractCookieValue(cookieHeader, "SAPISID")
         .ifEmpty { extractCookieValue(cookieHeader, "__Secure-3PAPISID") }
 
+    @Volatile
+    private var activeAuthUser: Int = prefs.getInt(KEY_AUTH_USER, 0).coerceAtLeast(0)
+
+    @Volatile
+    private var activePageId: String = prefs.getString(KEY_PAGE_ID, "").orEmpty()
+
+    @Volatile
+    private var activeDatasyncIdToken: String = prefs.getString(KEY_DATASYNC_TOKEN, "").orEmpty()
+
     fun isSignedIn(): Boolean = cookieHeader.isNotEmpty() && sapisid.isNotEmpty()
 
     fun getCookieHeader(): String = cookieHeader
+
+    fun getActiveDatasyncIdToken(): String = activeDatasyncIdToken
+
+    fun setActiveAccount(authUser: Int, pageId: String = "", datasyncIdToken: String = "") {
+        val safeAuthUser = authUser.coerceAtLeast(0)
+        activeAuthUser = safeAuthUser
+        activePageId = pageId
+        activeDatasyncIdToken = datasyncIdToken
+        prefs.edit()
+            .putInt(KEY_AUTH_USER, safeAuthUser)
+            .putString(KEY_PAGE_ID, pageId)
+            .putString(KEY_DATASYNC_TOKEN, datasyncIdToken)
+            .apply()
+    }
 
     fun saveCookieString(rawCookies: String): Boolean {
         val map = parseCookieHeader(rawCookies)
@@ -30,20 +53,28 @@ class YouTubeAuthManager(context: Context) {
         return true
     }
 
-    fun authHeaders(origin: String = ORIGIN): Map<String, String> {
-        if (!isSignedIn()) return emptyMap()
-        val ts = System.currentTimeMillis() / 1000L
-        return mapOf(
-            "Cookie" to cookieHeader,
-            "Authorization" to sapisidHash(sapisid, ts, origin),
-            "X-Goog-AuthUser" to "0",
+    fun authHeaders(origin: String = ORIGIN): Map<String, String> =
+        buildAuthHeaders(
+            cookieHeader = cookieHeader,
+            sapisid = sapisid,
+            authUserIndex = activeAuthUser,
+            pageId = activePageId,
+            epochSec = System.currentTimeMillis() / 1000L,
+            origin = origin,
         )
-    }
 
     fun signOut() {
         cookieHeader = ""
         sapisid = ""
-        prefs.edit().remove(KEY_COOKIES).apply()
+        activeAuthUser = 0
+        activePageId = ""
+        activeDatasyncIdToken = ""
+        prefs.edit()
+            .remove(KEY_COOKIES)
+            .remove(KEY_AUTH_USER)
+            .remove(KEY_PAGE_ID)
+            .remove(KEY_DATASYNC_TOKEN)
+            .apply()
         runCatching {
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
@@ -53,7 +84,28 @@ class YouTubeAuthManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "mochy_yt_auth"
         private const val KEY_COOKIES = "cookie_header"
+        private const val KEY_AUTH_USER = "active_auth_user"
+        private const val KEY_PAGE_ID = "active_page_id"
+        private const val KEY_DATASYNC_TOKEN = "active_datasync_token"
         const val ORIGIN = "https://music.youtube.com"
+
+        internal fun buildAuthHeaders(
+            cookieHeader: String,
+            sapisid: String,
+            authUserIndex: Int,
+            pageId: String = "",
+            epochSec: Long = System.currentTimeMillis() / 1000L,
+            origin: String = ORIGIN,
+        ): Map<String, String> {
+            if (cookieHeader.isEmpty() || sapisid.isEmpty()) return emptyMap()
+            val safeIndex = authUserIndex.coerceAtLeast(0)
+            return buildMap {
+                put("Cookie", cookieHeader)
+                put("Authorization", sapisidHash(sapisid, epochSec, origin))
+                put("X-Goog-AuthUser", safeIndex.toString())
+                if (pageId.isNotBlank()) put("X-Goog-PageId", pageId)
+            }
+        }
 
         fun parseCookieHeader(header: String): Map<String, String> {
             val out = linkedMapOf<String, String>()

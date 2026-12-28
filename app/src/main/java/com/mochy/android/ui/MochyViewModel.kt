@@ -525,10 +525,27 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectAccountProfile(index: Int) {
-        settingsStore.update { it.copy(activeAccountIndex = index) }
-        val profile = _state.value.ytAccounts.getOrNull(index)
-        if (profile != null) {
-            _state.update { it.copy(ytAccountName = profile.name, ytAccountHandle = profile.handle) }
+        val profiles = _state.value.ytAccounts
+        val safeIndex = if (profiles.isNotEmpty()) index.coerceIn(0, profiles.lastIndex) else index.coerceAtLeast(0)
+        val profile = profiles.getOrNull(safeIndex)
+        settingsStore.update { it.copy(activeAccountIndex = safeIndex) }
+        auth.setActiveAccount(
+            authUser = if (profile != null && profile.authUser > 0) profile.authUser else safeIndex,
+            pageId = profile?.pageId.orEmpty(),
+            datasyncIdToken = profile?.datasyncIdToken.orEmpty(),
+        )
+        _state.update { cur ->
+            cur.copy(
+                ytAccountName = profile?.name ?: cur.ytAccountName,
+                ytAccountHandle = profile?.handle ?: cur.ytAccountHandle,
+                ytHomeShelves = emptyList(),
+                ytPlaylists = emptyList(),
+                openPlaylist = null,
+                openPlaylistTracks = emptyList(),
+            )
+        }
+        if (settingsStore.settings.value.onlineDiscoveryEnabled) {
+            refreshYouTube(verifyAccount = auth.isSignedIn())
         }
     }
 
@@ -771,6 +788,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun signOutYouTube() {
         auth.signOut()
+        settingsStore.update { it.copy(activeAccountIndex = 0) }
         _state.update {
             it.copy(
                 ytSignedIn = false,
@@ -797,17 +815,43 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     if (info.name.isNotEmpty()) listOf(AccountProfile(info.name, info.handle, isSelected = true))
                     else emptyList()
                 }
+                val storedIdx = settingsStore.settings.value.activeAccountIndex.coerceAtLeast(0)
+                val effectiveIdx = if (storedIdx in profiles.indices) {
+                    storedIdx
+                } else {
+                    if (storedIdx != 0) settingsStore.update { it.copy(activeAccountIndex = 0) }
+                    0
+                }
+                val selectedProfile = profiles.getOrNull(effectiveIdx)
+                if (info.signedIn && selectedProfile != null) {
+                    auth.setActiveAccount(
+                        authUser = if (selectedProfile.authUser > 0) selectedProfile.authUser else effectiveIdx,
+                        pageId = selectedProfile.pageId,
+                        datasyncIdToken = selectedProfile.datasyncIdToken,
+                    )
+                }
+                val displayName = if (selectedProfile != null && (effectiveIdx > 0 || info.name.isEmpty())) {
+                    selectedProfile.name
+                } else {
+                    selectedProfile?.name?.ifEmpty { info.name } ?: info.name
+                }
+                val displayHandle = if (selectedProfile != null && (effectiveIdx > 0 || info.handle.isEmpty())) {
+                    selectedProfile.handle
+                } else {
+                    selectedProfile?.handle?.ifEmpty { info.handle } ?: info.handle
+                }
                 _state.update {
                     it.copy(
                         ytSignedIn = info.signedIn,
-                        ytAccountName = info.name,
-                        ytAccountHandle = info.handle,
+                        ytAccountName = displayName,
+                        ytAccountHandle = displayHandle,
                         ytAccounts = profiles,
                         ytAuthBusy = false,
                     )
                 }
+                val activeHeaders = auth.authHeaders()
                 if (info.signedIn) {
-                    val pls = YouTubeMusicClient.fetchLibraryPlaylists(headers)
+                    val pls = YouTubeMusicClient.fetchLibraryPlaylists(activeHeaders)
                     _state.update { it.copy(ytPlaylists = pls) }
                 } else {
                     _state.update { it.copy(ytPlaylists = emptyList()) }

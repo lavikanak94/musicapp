@@ -18,6 +18,7 @@ import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamRecovery
+import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.ui.BackAction
@@ -949,5 +950,92 @@ class ParityFixesTest {
         assertTrue(id1 < 0L)
         assertTrue(id3 < 0L)
         assertTrue(id1 != id3)
+    }
+
+    @Test
+    fun parseAccountsListExtractsDatasyncIdTokenAndDefaultsEmpty() {
+        val json = """
+            {
+              "actions": [{
+                "getMultiPageMenuAction": {
+                  "menu": {
+                    "multiPageMenuRenderer": {
+                      "sections": [{
+                        "accountSectionListRenderer": {
+                          "contents": [{
+                            "accountItemSectionRenderer": {
+                              "contents": [
+                                {
+                                  "accountItem": {
+                                    "accountName": {"simpleText": "Main Account"},
+                                    "channelHandle": {"simpleText": "@main"},
+                                    "isSelected": true,
+                                    "serviceEndpoint": {
+                                      "selectActiveIdentityEndpoint": {
+                                        "supportedTokens": [
+                                          {"pageIdToken": {"pageId": "PAGE_123"}},
+                                          {"datasyncIdToken": {"datasyncIdToken": "DS_TOKEN_ABC||12345"}}
+                                        ]
+                                      }
+                                    }
+                                  }
+                                },
+                                {
+                                  "accountItem": {
+                                    "accountName": {"simpleText": "No Token Account"},
+                                    "channelHandle": {"simpleText": "@notoken"},
+                                    "isSelected": false
+                                  }
+                                }
+                              ]
+                            }
+                          }]
+                        }
+                      }]
+                    }
+                  }
+                }
+              }]
+            }
+        """.trimIndent()
+        val accounts = YouTubeMusicClient.parseAccountsList(json)
+        assertEquals(2, accounts.size)
+        assertEquals("PAGE_123", accounts[0].pageId)
+        assertEquals("DS_TOKEN_ABC||12345", accounts[0].datasyncIdToken)
+        assertEquals("", accounts[1].datasyncIdToken)
+    }
+
+    @Test
+    fun authHeadersUseActiveAuthUserIndexAndOptionalPageId() {
+        val headers0 = YouTubeAuthManager.buildAuthHeaders(
+            cookieHeader = "SAPISID=abc; SID=xyz",
+            sapisid = "abc",
+            authUserIndex = -3,
+            pageId = "",
+            epochSec = 1700000000L,
+        )
+        assertEquals("0", headers0["X-Goog-AuthUser"])
+        assertNull(headers0["X-Goog-PageId"])
+        assertEquals(YouTubeAuthManager.sapisidHash("abc", 1700000000L), headers0["Authorization"])
+
+        val headers1 = YouTubeAuthManager.buildAuthHeaders(
+            cookieHeader = "SAPISID=abc; SID=xyz",
+            sapisid = "abc",
+            authUserIndex = 2,
+            pageId = "PAGE_999",
+            epochSec = 1700000000L,
+        )
+        assertEquals("2", headers1["X-Goog-AuthUser"])
+        assertEquals("PAGE_999", headers1["X-Goog-PageId"])
+        assertTrue(YouTubeAuthManager.buildAuthHeaders("", "abc", 1).isEmpty())
+    }
+
+    @Test
+    fun encodeQueryParamEscapesContinuationCharacters() {
+        val encoded = YouTubeMusicClient.encodeQueryParam("4qmFsgI+Abc/Def==")
+        assertEquals("4qmFsgI%2BAbc%2FDef%3D%3D", encoded)
+        assertFalse(encoded.contains("+"))
+        assertFalse(encoded.contains("/"))
+        assertFalse(encoded.contains("="))
     }
 }
