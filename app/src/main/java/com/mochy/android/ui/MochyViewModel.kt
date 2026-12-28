@@ -64,6 +64,7 @@ data class MochyUiState(
     val artwork: Bitmap? = null,
     val palette: MosaicPalette = MosaicPalette(),
     val isPlaying: Boolean = false,
+    val isPlayIntended: Boolean = false,
     val isScanning: Boolean = false,
     val isEnded: Boolean = false,
     val durationMs: Long = 0L,
@@ -173,15 +174,31 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private val playerListener = object : Player.Listener {
+        private fun syncPlaybackState(c: Player?) {
+            if (c == null) return
+            val intended = c.playWhenReady &&
+                c.playbackState != Player.STATE_ENDED &&
+                c.playbackState != Player.STATE_IDLE
+            _state.update { it.copy(isPlaying = c.isPlaying, isPlayIntended = intended) }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _state.update { it.copy(isPlaying = isPlaying) }
             val c = controller
-            Log.i(TAG, "isPlaying=$isPlaying pos=${c?.currentPosition ?: 0} dur=${c?.duration ?: 0}")
+            syncPlaybackState(c)
+            Log.i(TAG, "isPlaying=$isPlaying playWhenReady=${c?.playWhenReady} pos=${c?.currentPosition ?: 0} dur=${c?.duration ?: 0}")
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            syncPlaybackState(controller)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val ended = playbackState == Player.STATE_ENDED
-            _state.update { it.copy(isEnded = ended) }
+            val c = controller
+            val intended = c != null && c.playWhenReady &&
+                playbackState != Player.STATE_ENDED &&
+                playbackState != Player.STATE_IDLE
+            _state.update { it.copy(isEnded = ended, isPlayIntended = intended) }
             val label = when (playbackState) {
                 Player.STATE_IDLE -> "IDLE"
                 Player.STATE_BUFFERING -> "BUFFERING"
@@ -189,7 +206,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 Player.STATE_ENDED -> "ENDED"
                 else -> playbackState.toString()
             }
-            Log.i(TAG, "playbackState=$label pos=${controller?.currentPosition ?: 0} dur=${controller?.duration ?: 0}")
+            Log.i(TAG, "playbackState=$label playWhenReady=${c?.playWhenReady} pos=${c?.currentPosition ?: 0} dur=${c?.duration ?: 0}")
             if (ended) {
                 val curTrack = _state.value.currentTrack
                 val reported = controller?.currentPosition ?: 0L
@@ -421,10 +438,13 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         recovery.noteValidPosition(pos)
                     }
                     val dur = c.duration.takeIf { it > 0L } ?: _state.value.currentTrack?.durationMs ?: 0L
+                    val intended = c.playWhenReady &&
+                        c.playbackState != Player.STATE_ENDED &&
+                        c.playbackState != Player.STATE_IDLE
                     _positionMs.value = pos
                     val cur = _state.value
-                    if (cur.durationMs != dur || cur.isPlaying != c.isPlaying) {
-                        _state.update { it.copy(durationMs = dur, isPlaying = c.isPlaying) }
+                    if (cur.durationMs != dur || cur.isPlaying != c.isPlaying || cur.isPlayIntended != intended) {
+                        _state.update { it.copy(durationMs = dur, isPlaying = c.isPlaying, isPlayIntended = intended) }
                     }
                     val now = System.currentTimeMillis()
                     if (now - lastQueueSaveMs > 6_000L && cur.queue.isNotEmpty()) {
@@ -872,7 +892,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         if (c.playbackState == Player.STATE_ENDED) {
             c.seekTo(0L)
             c.play()
-        } else if (c.isPlaying) {
+        } else if (c.playWhenReady) {
             c.pause()
         } else {
             c.play()
@@ -886,6 +906,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         c.seekTo(clamped)
         _positionMs.value = clamped
         _state.update { it.copy(isEnded = false) }
+        Log.i(TAG, "seekTo posMs=$clamped")
     }
 
     fun next() {

@@ -13,6 +13,7 @@ import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.ui.components.computeLyricsTargetOffsetPx
+import com.mochy.android.ui.components.isInControlsTouchZone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -678,5 +679,20 @@ class ParityFixesTest {
         assertEquals("Paused", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("paused"))
         assertEquals("Static", com.mochy.android.data.SettingsStore.normalizeAmbientMotion("STATIC"))
         assertEquals("On", com.mochy.android.data.SettingsStore.normalizeAmbientMotion(null))
+    }
+
+    @Test
+    fun controlsTouchZoneGuardsBottom28PercentAndMeasuredHeight() {
+        // 1600px tall viewport with 60px nav inset -> safeBottom=1540, 28% floor=431 -> top=1109.
+        assertFalse(isInControlsTouchZone(tapY = 900f, viewportHeightPx = 1600, measuredControlsHeightPx = 0, navInsetPx = 60))
+        assertFalse(isInControlsTouchZone(tapY = 1108f, viewportHeightPx = 1600, measuredControlsHeightPx = 0, navInsetPx = 60))
+        assertTrue(isInControlsTouchZone(tapY = 1109f, viewportHeightPx = 1600, measuredControlsHeightPx = 0, navInsetPx = 60))
+        // Tapping near bottom-right above gesture bar is guarded even if controlsPanelHeightPx is 0.
+        assertTrue(isInControlsTouchZone(tapY = 1480f, viewportHeightPx = 1600, measuredControlsHeightPx = 0, navInsetPx = 60))
+        // When measured controls height exceeds 28% floor, the taller measured height wins.
+        assertTrue(isInControlsTouchZone(tapY = 1050f, viewportHeightPx = 1600, measuredControlsHeightPx = 520, navInsetPx = 60))
+        assertFalse(isInControlsTouchZone(tapY = 1019f, viewportHeightPx = 1600, measuredControlsHeightPx = 520, navInsetPx = 60))
+        // Zero viewport height never crashes or falsely guards.
+        assertFalse(isInControlsTouchZone(tapY = 500f, viewportHeightPx = 0, measuredControlsHeightPx = 400, navInsetPx = 0))
     }
 }

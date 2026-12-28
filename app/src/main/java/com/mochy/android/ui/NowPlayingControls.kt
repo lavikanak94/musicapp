@@ -140,9 +140,10 @@ internal fun NowPlayingTransportBlock(
             if (state.isResolvingStream) {
                 CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
             } else {
+                val showPause = state.isPlayIntended || state.isPlaying
                 Icon(
-                    painterResource(if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
-                    contentDescription = "Play/Pause",
+                    painterResource(if (showPause) R.drawable.ic_pause else R.drawable.ic_play),
+                    contentDescription = if (showPause) "Pause" else "Play",
                     tint = Color.White,
                     modifier = Modifier.size(36.dp),
                 )

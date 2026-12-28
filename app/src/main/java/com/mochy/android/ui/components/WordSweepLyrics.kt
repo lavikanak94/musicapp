@@ -114,6 +114,25 @@ internal val OutCubicEasing = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
 fun computeLyricsTargetOffsetPx(viewportHeightPx: Int): Int =
     (viewportHeightPx.coerceAtLeast(0) * 0.34f).roundToInt()
 
+/**
+ * Returns true if a tap at [tapY] falls inside the protected bottom controls zone:
+ * at least 28% of the safe viewport height above [navInsetPx], or [measuredControlsHeightPx]
+ * when taller. Guarantees taps inside empty/hidden controls space never leak to lyric seeking.
+ */
+fun isInControlsTouchZone(
+    tapY: Float,
+    viewportHeightPx: Int,
+    measuredControlsHeightPx: Int,
+    navInsetPx: Int = 0,
+): Boolean {
+    if (viewportHeightPx <= 0) return false
+    val safeBottom = (viewportHeightPx - navInsetPx.coerceAtLeast(0)).coerceAtLeast(1)
+    val minFloorPx = (safeBottom * 0.28f).roundToInt()
+    val zoneHeightPx = maxOf(measuredControlsHeightPx.coerceAtLeast(0), minFloorPx)
+    val zoneTop = (safeBottom - zoneHeightPx).coerceAtLeast(0)
+    return tapY >= zoneTop.toFloat() && tapY <= viewportHeightPx.toFloat()
+}
+
 /** Non-Compose mutable tracker committed from SideEffect/onClick so recomposition restarts cannot skew seek detection. */
 private class LyricAnchorState {
     var lastAnchorEffMs: Double = -1.0
@@ -137,6 +156,7 @@ fun WordSweepLyricsPanel(
     modifier: Modifier = Modifier,
     pagePadX: Dp = 24.dp,
     blockedBottomPx: Int = 0,
+    controlsGuardHeightPx: Int = blockedBottomPx,
 ) {
     val glassQualityStr = if (highQuality) "high" else "reduced"
     val context = LocalContext.current
@@ -400,7 +420,7 @@ fun WordSweepLyricsPanel(
                     val topFeatherEnd = (with(density) { 12.dp.toPx() } / fullH).coerceIn(0.015f, 0.05f)
                     val rawBotStart = if (controlsVisible) 0.56f else ((safeH - with(density) { 52.dp.toPx() }) / fullH).coerceIn(0.78f, 0.91f)
                     val rawBotEnd = if (controlsVisible) 0.69f else (safeH / fullH).coerceIn(rawBotStart + 0.03f, 0.99f)
-                    val maskAnimMs = if (controlsVisible) 380 else 820
+                    val maskAnimMs = if (controlsVisible) 400 else 820
                     val maskEasing = if (controlsVisible) OutCubicEasing else InOutCubicEasing
                     val botFadeStart by animateFloatAsState(
                         targetValue = rawBotStart,
@@ -412,8 +432,8 @@ fun WordSweepLyricsPanel(
                         animationSpec = tween(maskAnimMs, easing = maskEasing),
                         label = "lyrBotFadeEnd",
                     )
-                    val controlsVisibleState = rememberUpdatedState(controlsVisible)
-                    val blockedBottomState = rememberUpdatedState(blockedBottomPx)
+                    val guardHeightState = rememberUpdatedState(controlsGuardHeightPx)
+                    val navInsetState = rememberUpdatedState(navInsetPx)
                     val viewportHState = rememberUpdatedState(viewportHeightPx)
                     LazyColumn(
                         state = listState,
@@ -425,9 +445,12 @@ fun WordSweepLyricsPanel(
                                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                                     val startX = down.position.x
                                     val startY = down.position.y
-                                    val bPx = blockedBottomState.value
-                                    val vH = viewportHState.value
-                                    val inControlsZone = bPx > 0 && vH > 0 && startY >= (vH - bPx).toFloat()
+                                    val inControlsZone = isInControlsTouchZone(
+                                        tapY = startY,
+                                        viewportHeightPx = viewportHState.value,
+                                        measuredControlsHeightPx = guardHeightState.value,
+                                        navInsetPx = navInsetState.value,
+                                    )
                                     var exceededSlop = false
                                     while (true) {
                                         val event = awaitPointerEvent(pass = PointerEventPass.Initial)
@@ -440,7 +463,7 @@ fun WordSweepLyricsPanel(
                                             }
                                         }
                                         if (change.changedToUp()) {
-                                            if (!exceededSlop && inControlsZone && !controlsVisibleState.value) {
+                                            if (!exceededSlop && inControlsZone) {
                                                 change.consume()
                                                 onRevealControls()
                                             }

@@ -519,14 +519,15 @@ fun MochyApp(
             }
             val src = miniArtRect
             val dst = npArtRect ?: fallbackDstRect
-            if (heroFlyActive && src != null && dst != null && state.artwork != null) {
+            val heroArt = state.artwork
+            if (heroFlyActive && src != null && dst != null && heroArt != null) {
                 val x = lerpFloat(src.left, dst.left, heroProgress)
                 val y = lerpFloat(src.top, dst.top, heroProgress)
                 val w = lerpFloat(src.width, dst.width, heroProgress).coerceAtLeast(1f)
                 val h = lerpFloat(src.height, dst.height, heroProgress).coerceAtLeast(1f)
                 val radDp = lerpFloat(12f, 14f, heroProgress)
                 Image(
-                    bitmap = state.artwork.asImageBitmap(),
+                    bitmap = heroArt.asImageBitmap(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.R
 import com.mochy.android.data.Track
+import com.mochy.android.ui.components.OutCubicEasing
 import com.mochy.android.ui.components.QueueContentPanel
 import com.mochy.android.ui.components.WordSweepLyricsPanel
 import com.mochy.android.ui.theme.InterFontFamily
@@ -260,6 +261,7 @@ internal fun NowPlayingScreen(
                             } else {
                                 fallbackBlockPx
                             }
+                            val guardZoneHeightPx = maxOf(controlsPanelHeightPx, fallbackBlockPx)
                             Box(modifier = Modifier.fillMaxSize()) {
                                 // Full-height lyrics aligned strictly to NowPlayingPagePadX; soft alpha masks above controls or gesture bar.
                                 WordSweepLyricsPanel(
@@ -287,12 +289,13 @@ internal fun NowPlayingScreen(
                                     modifier = Modifier.fillMaxSize(),
                                     pagePadX = NowPlayingPagePadX,
                                     blockedBottomPx = blockedBottomPx,
+                                    controlsGuardHeightPx = guardZoneHeightPx,
                                 )
 
-                                // Bottom-anchored slow auto-fading controls + seamless gradient scrim (380ms reveal, 820ms hide).
+                                // Bottom-anchored slow auto-fading controls + seamless gradient scrim (400ms OutCubic reveal, 820ms hide).
                                 androidx.compose.animation.AnimatedVisibility(
                                     visible = showLyricsControls,
-                                    enter = fadeIn(tween(380, easing = HeroEase)),
+                                    enter = fadeIn(tween(400, easing = OutCubicEasing)),
                                     exit = fadeOut(tween(820, easing = ControlsFadeOutEase)),
                                     modifier = Modifier.align(Alignment.BottomCenter),
                                 ) {
