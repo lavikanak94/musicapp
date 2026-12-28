@@ -20,6 +20,13 @@ class YouTubeAuthManager(context: Context) {
     @Volatile
     private var activePageId: String = prefs.getString(KEY_PAGE_ID, "").orEmpty()
 
+    init {
+        // Drop legacy key that could hold a primary account obfuscatedGaiaId instead of a Brand pageId.
+        if (prefs.contains(LEGACY_KEY_PAGE_ID)) {
+            prefs.edit().remove(LEGACY_KEY_PAGE_ID).apply()
+        }
+    }
+
     @Volatile
     private var activeDatasyncIdToken: String = prefs.getString(KEY_DATASYNC_TOKEN, "").orEmpty()
 
@@ -85,7 +92,8 @@ class YouTubeAuthManager(context: Context) {
         private const val PREFS_NAME = "mochy_yt_auth"
         private const val KEY_COOKIES = "cookie_header"
         private const val KEY_AUTH_USER = "active_auth_user"
-        private const val KEY_PAGE_ID = "active_page_id"
+        private const val LEGACY_KEY_PAGE_ID = "active_page_id"
+        private const val KEY_PAGE_ID = "active_brand_page_id"
         private const val KEY_DATASYNC_TOKEN = "active_datasync_token"
         const val ORIGIN = "https://music.youtube.com"
 

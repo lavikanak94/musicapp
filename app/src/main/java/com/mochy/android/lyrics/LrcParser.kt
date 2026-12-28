@@ -121,12 +121,13 @@ object LrcParser {
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = false
                 isCoalescing = false
-                isExpandEntityReferences = false
-                isXIncludeAware = false
+                runCatching { isExpandEntityReferences = false }
+                runCatching { isXIncludeAware = false }
                 fun trySetFeature(name: String, value: Boolean) {
                     try {
                         setFeature(name, value)
                     } catch (_: ParserConfigurationException) {
+                    } catch (_: UnsupportedOperationException) {
                     }
                 }
                 trySetFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
@@ -188,6 +189,8 @@ object LrcParser {
 
             val leadWords = mutableListOf<LyricWord>()
             val bgWords = mutableListOf<LyricWord>()
+            val plainLead = StringBuilder()
+            val plainBg = StringBuilder()
 
             fun walk(node: Node, inheritedBg: Boolean, curBegin: Long?, curEnd: Long?) {
                 val children = node.childNodes
@@ -208,12 +211,7 @@ object LrcParser {
                                 val we = maxOf(curEnd ?: (ws + 320L), ws + 1L)
                                 targetList += LyricWord(txt, ws, we, inheritedBg)
                             } else {
-                                // Untimed inline text inside <p> -> keep whitespace or raw segment
-                                if (targetList.isNotEmpty() && txt.startsWith(" ") && !targetList.last().text.endsWith(" ")) {
-                                    val prev = targetList.removeAt(targetList.lastIndex)
-                                    targetList += prev.copy(text = prev.text + " ")
-                                }
-                                targetList += LyricWord(txt.trimStart(), pStart, maxOf(pEnd, pStart + 1L), inheritedBg)
+                                if (inheritedBg) plainBg.append(txt) else plainLead.append(txt)
                             }
                         }
                         Node.ELEMENT_NODE -> {
@@ -224,6 +222,10 @@ object LrcParser {
                                 if (targetList.isNotEmpty() && !targetList.last().text.endsWith(" ")) {
                                     val prev = targetList.removeAt(targetList.lastIndex)
                                     targetList += prev.copy(text = prev.text + " ")
+                                } else if (inheritedBg) {
+                                    plainBg.append(' ')
+                                } else {
+                                    plainLead.append(' ')
                                 }
                                 continue
                             }
@@ -248,37 +250,53 @@ object LrcParser {
                 anyWords = true
             }
 
-            val cleanBgWords = stripBgParens(bgWords)
-            val fullText = if (leadWords.isNotEmpty()) {
-                leadWords.joinToString("") { it.text }.trim()
+            val cleanLeadWords = removeUnmatchedParensFromWords(leadWords)
+            val cleanBgWords = stripBgBracketsFromWords(bgWords)
+            val hasLead = cleanLeadWords.isNotEmpty() || plainLead.toString().trim().isNotEmpty()
+            val fullText = if (cleanLeadWords.isNotEmpty()) {
+                removeUnmatchedOuterParens(cleanLeadWords.joinToString("") { it.text }.trim())
             } else {
-                pEl.textContent.orEmpty().trim()
+                removeUnmatchedOuterParens(plainLead.toString().replace(Regex("""\s+"""), " ").trim())
             }
-            val bgText = cleanBgWords.joinToString("") { it.text }.trim()
-            if (fullText.isEmpty() && bgText.isEmpty()) continue
-
-            if (pBg && fullText.isEmpty() && bgText.isNotEmpty() && lines.isNotEmpty()) {
-                val prev = lines.removeAt(lines.lastIndex)
-                val mergedBgText = listOf(prev.backgroundText, bgText).filter { it.isNotEmpty() }.joinToString(" ")
-                lines += prev.copy(
-                    endMs = maxOf(prev.endMs, pEnd),
-                    backgroundText = mergedBgText,
-                    backgroundWords = prev.backgroundWords + cleanBgWords,
-                )
+            val bgText = if (cleanBgWords.isNotEmpty()) {
+                stripOuterParens(cleanBgWords.joinToString("") { it.text }.trim())
             } else {
+                stripOuterParens(plainBg.toString().replace(Regex("""\s+"""), " ").trim())
+            }
+            if (!hasLead && bgText.isEmpty()) continue
+
+            if (hasLead && fullText.isNotEmpty()) {
                 lines += LyricLine(
                     startMs = pStart,
                     endMs = pEnd,
                     text = fullText,
-                    words = leadWords,
+                    words = cleanLeadWords,
                     agent = agent,
+                    isBackground = pBg,
                     backgroundText = bgText,
                     backgroundWords = cleanBgWords,
+                )
+            } else if (bgText.isNotEmpty()) {
+                // Standalone <p ttm:role="x-bg"> row: emit as its own clean background line (matches Desktop).
+                val bgStart = cleanBgWords.firstOrNull()?.startMs ?: pStart
+                val bgEnd = cleanBgWords.lastOrNull()?.endMs ?: pEnd
+                lines += LyricLine(
+                    startMs = bgStart,
+                    endMs = maxOf(bgEnd, bgStart + 1L),
+                    text = bgText,
+                    words = cleanBgWords,
+                    agent = agent,
+                    isBackground = true,
                 )
             }
         }
 
-        val sorted = assignSecondaryAgents(extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs }), agentTypes)
+        val sorted = assignSecondaryAgents(
+            extractParenthesizedBackgroundVocals(
+                lines.sortedWith(compareBy<LyricLine> { it.startMs }.thenBy { if (it.isBackground) 1 else 0 }),
+            ),
+            agentTypes,
+        )
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
@@ -290,15 +308,103 @@ object LrcParser {
         )
     }
 
-    private fun stripBgParens(words: List<LyricWord>): List<LyricWord> {
-        if (words.isEmpty()) return words
-        return words.mapNotNull { w ->
-            val trail = if (w.text.endsWith(" ")) " " else ""
-            val core = w.text.trimEnd()
-                .replace(Regex("^[\\(\\)（）\\[\\]]+"), "")
-                .replace(Regex("[\\(\\)（）\\[\\]]+$"), "")
-            if (core.isEmpty()) null else w.copy(text = core + trail)
+    private fun stripOuterParens(raw: String): String {
+        var s = raw.trim()
+        while (s.length >= 2) {
+            val open = s.first()
+            val close = s.last()
+            val matchingPair = (open == '(' && close == ')') ||
+                (open == '[' && close == ']') ||
+                (open == '（' && close == '）')
+            if (!matchingPair) break
+            var depth = 0
+            var wrapsAll = true
+            for (i in s.indices) {
+                when (s[i]) {
+                    open -> depth++
+                    close -> depth--
+                }
+                if (depth == 0 && i < s.lastIndex) {
+                    wrapsAll = false
+                    break
+                }
+            }
+            if (!wrapsAll || depth != 0) break
+            s = s.substring(1, s.length - 1).trim()
         }
+        return s
+    }
+
+    /** Strips wrapping/stray bracket characters anywhere inside background-vocal words (matching Desktop). */
+    private fun stripBgBracketsFromWords(words: List<LyricWord>): List<LyricWord> {
+        if (words.isEmpty()) return words
+        val out = mutableListOf<LyricWord>()
+        for (w in words) {
+            val trail = if (w.text.endsWith(" ")) " " else ""
+            val cleaned = buildString(w.text.length) {
+                for (ch in w.text.trimEnd()) {
+                    if (ch != '(' && ch != ')' && ch != '[' && ch != ']' && ch != '（' && ch != '）') {
+                        append(ch)
+                    }
+                }
+            }
+            if (cleaned.isNotEmpty()) {
+                out += w.copy(text = cleaned + trail)
+            } else if (trail.isNotEmpty() && out.isNotEmpty() && !out.last().text.endsWith(" ")) {
+                val prev = out.removeAt(out.lastIndex)
+                out += prev.copy(text = prev.text + " ")
+            }
+        }
+        return out
+    }
+
+    private fun unmatchedParenIndices(text: String): Set<Int> {
+        val unmatched = mutableSetOf<Int>()
+        val asciiStack = ArrayDeque<Int>()
+        val wideStack = ArrayDeque<Int>()
+        for (i in text.indices) {
+            when (text[i]) {
+                '(' -> asciiStack.addLast(i)
+                ')' -> if (asciiStack.isEmpty()) unmatched += i else asciiStack.removeLast()
+                '（' -> wideStack.addLast(i)
+                '）' -> if (wideStack.isEmpty()) unmatched += i else wideStack.removeLast()
+            }
+        }
+        unmatched += asciiStack
+        unmatched += wideStack
+        return unmatched
+    }
+
+    /** Preserves all balanced parentheses while removing only unmatched stray '(' or ')'. */
+    internal fun removeUnmatchedOuterParens(text: String): String {
+        val drop = unmatchedParenIndices(text)
+        if (drop.isEmpty()) return text
+        return buildString(text.length) {
+            for (i in text.indices) {
+                if (i !in drop) append(text[i])
+            }
+        }.replace(Regex("""\s+"""), " ").trim()
+    }
+
+    private fun removeUnmatchedParensFromWords(words: List<LyricWord>): List<LyricWord> {
+        if (words.isEmpty()) return words
+        val joined = words.joinToString("") { it.text }
+        val drop = unmatchedParenIndices(joined)
+        if (drop.isEmpty()) return words
+        val out = mutableListOf<LyricWord>()
+        var cursor = 0
+        for (w in words) {
+            val cleaned = buildString(w.text.length) {
+                for (j in w.text.indices) {
+                    if ((cursor + j) !in drop) append(w.text[j])
+                }
+            }
+            cursor += w.text.length
+            if (cleaned.isNotEmpty()) {
+                out += w.copy(text = cleaned)
+            }
+        }
+        return out
     }
 
     internal fun parseTtmlFallbackRegex(xml: String, source: String = "TTML"): ParsedLyrics {
@@ -347,27 +453,58 @@ object LrcParser {
             }
 
             if (mainWords.isNotEmpty() || bgWords.isNotEmpty()) anyWords = true
-            val cleanBgWords = stripBgParens(bgWords)
-            val fullText = if (mainWords.isNotEmpty()) {
-                mainWords.joinToString("") { it.text }.trim()
+            val cleanLeadWords = removeUnmatchedParensFromWords(mainWords)
+            val cleanBgWords = stripBgBracketsFromWords(bgWords)
+            val fullText = if (cleanLeadWords.isNotEmpty()) {
+                removeUnmatchedOuterParens(cleanLeadWords.joinToString("") { it.text }.trim())
             } else {
-                unescapeXml(inner.replace(Regex("<[^>]+>"), "")).trim()
+                removeUnmatchedOuterParens(unescapeXml(inner.replace(Regex("<[^>]+>"), "")).trim())
             }
             if (fullText.isEmpty() && cleanBgWords.isEmpty()) continue
-            val bgText = cleanBgWords.joinToString("") { it.text }.trim()
+            val bgText = stripOuterParens(cleanBgWords.joinToString("") { it.text }.trim())
 
-            lines += LyricLine(
-                startMs = pStart,
-                endMs = pEnd,
-                text = fullText,
-                words = mainWords,
-                agent = agent,
-                backgroundText = bgText,
-                backgroundWords = cleanBgWords,
-            )
+            if (pBg && fullText.isEmpty() && bgText.isNotEmpty()) {
+                val bgStart = cleanBgWords.firstOrNull()?.startMs ?: pStart
+                val bgEnd = cleanBgWords.lastOrNull()?.endMs ?: pEnd
+                lines += LyricLine(
+                    startMs = bgStart,
+                    endMs = maxOf(bgEnd, bgStart + 1L),
+                    text = bgText,
+                    words = cleanBgWords,
+                    agent = agent,
+                    isBackground = true,
+                )
+            } else {
+                lines += LyricLine(
+                    startMs = pStart,
+                    endMs = pEnd,
+                    text = fullText,
+                    words = cleanLeadWords,
+                    agent = agent,
+                    isBackground = pBg && fullText.isNotEmpty() && bgText.isEmpty(),
+                    backgroundText = bgText,
+                    backgroundWords = cleanBgWords,
+                )
+            }
         }
 
-        val sorted = assignSecondaryAgents(extractParenthesizedBackgroundVocals(lines.sortedBy { it.startMs }))
+        val writerRegex = Regex("""<(?:songwriter|writer)\b[^>]*>(.*?)</(?:songwriter|writer)>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val songWriters = mutableListOf<String>()
+        for (wm in writerRegex.findAll(xml)) {
+            val raw = unescapeXml(wm.groupValues[1].replace(Regex("<[^>]+>"), "")).trim()
+            for (part in raw.split(",", "&", ";")) {
+                val clean = part.trim()
+                if (clean.isNotEmpty() && !songWriters.any { it.equals(clean, ignoreCase = true) }) {
+                    songWriters += clean
+                }
+            }
+        }
+
+        val sorted = assignSecondaryAgents(
+            extractParenthesizedBackgroundVocals(
+                lines.sortedWith(compareBy<LyricLine> { it.startMs }.thenBy { if (it.isBackground) 1 else 0 }),
+            ),
+        )
         return ParsedLyrics(
             lines = sorted,
             isSynced = sorted.isNotEmpty(),
@@ -375,6 +512,7 @@ object LrcParser {
             isOfficialTtml = anyWords,
             source = source,
             formatTag = "TTML",
+            songWriters = songWriters,
         )
     }
 
@@ -457,23 +595,12 @@ object LrcParser {
      * parenthesized backing vocal extraction so "(let me hear you)" & "(Ooh-woah-oh)" render as sub-lyrics.
      */
     private fun extractParenthesizedBackgroundVocals(lines: List<LyricLine>): List<LyricLine> {
-        fun stripOuterParens(raw: String): String {
-            val s = raw.trim()
-            return when {
-                s.length >= 2 && s.startsWith("(") && s.endsWith(")") -> s.substring(1, s.length - 1).trim()
-                s.length >= 2 && s.startsWith("（") && s.endsWith("）") -> s.substring(1, s.length - 1).trim()
-                else -> s
-            }
-        }
         fun isMetaTag(inner: String): Boolean {
             val lo = inner.trim().lowercase()
             return lo in setOf("instrumental", "intro", "outro", "verse", "chorus", "bridge", "solo", "interlude", "music", "break")
         }
-        fun stripBrackets(words: List<LyricWord>, bg: Boolean): List<LyricWord> = words.mapNotNull { w ->
-            val trail = if (w.text.endsWith(" ")) " " else ""
-            val cleaned = w.text.trimEnd().replace(Regex("^[\\(\\)（）\\[\\]]+|[\\(\\)（）\\[\\]]+$"), "")
-            if (cleaned.isEmpty()) null else w.copy(text = cleaned + trail, isBackground = bg)
-        }
+        fun stripBrackets(words: List<LyricWord>, bg: Boolean): List<LyricWord> =
+            stripBgBracketsFromWords(words).map { it.copy(isBackground = bg) }
 
         return lines.map { line ->
             if (line.backgroundText.isNotEmpty() || line.backgroundWords.isNotEmpty()) return@map line

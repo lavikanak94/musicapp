@@ -11,9 +11,13 @@ import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.lyrics.WordGroup
 import com.mochy.android.lyrics.computeFrameSnapshot
 import com.mochy.android.lyrics.computeInterludes
+import com.mochy.android.lyrics.computeSyllableSweep
+import com.mochy.android.lyrics.desktopLineTargetOpacity
 import com.mochy.android.lyrics.interludeStateAt
 import com.mochy.android.lyrics.pairTrailingOrphanGroups
 import com.mochy.android.lyrics.preventTrailingOrphanText
+import com.mochy.android.lyrics.resolveScrollAnchorIndex
+import com.mochy.android.lyrics.shouldActivateWordSweep
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.ResolvedStream
@@ -985,7 +989,14 @@ class ParityFixesTest {
                                   "accountItem": {
                                     "accountName": {"simpleText": "No Token Account"},
                                     "channelHandle": {"simpleText": "@notoken"},
-                                    "isSelected": false
+                                    "isSelected": false,
+                                    "serviceEndpoint": {
+                                      "selectActiveIdentityEndpoint": {
+                                        "supportedTokens": [
+                                          {"accountStateToken": {"obfuscatedGaiaId": "115512381206612852791"}}
+                                        ]
+                                      }
+                                    }
                                   }
                                 }
                               ]
@@ -1003,6 +1014,7 @@ class ParityFixesTest {
         assertEquals(2, accounts.size)
         assertEquals("PAGE_123", accounts[0].pageId)
         assertEquals("DS_TOKEN_ABC||12345", accounts[0].datasyncIdToken)
+        assertEquals("", accounts[1].pageId)
         assertEquals("", accounts[1].datasyncIdToken)
     }
 
@@ -1129,5 +1141,127 @@ class ParityFixesTest {
         val candidates = listOf("v5|artist|song|180", "v4|artist|song|180")
         assertEquals(0L, LyricsRepository.resolveSavedOffset(candidates) { null })
         assertEquals(0L, LyricsRepository.resolveSavedOffset(candidates) { if (it.startsWith("v4|")) 0L else null })
+    }
+
+    @Test
+    fun ttmlRemovesOrphanedClosingParensAndPreservesBalancedParens() {
+        val xml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="0:05.000" end="0:08.000" ttm:agent="v1">
+                  <span begin="0:05.000" end="0:06.000">No </span><span begin="0:06.000" end="0:07.000">lie </span><span begin="0:07.000" end="0:08.000">we never miss)</span>
+                </p>
+                <p begin="0:09.000" end="0:12.000" ttm:agent="v2">
+                  <span begin="0:09.000" end="0:10.000">I'm </span><span begin="0:10.000" end="0:11.000">(still) </span><span begin="0:11.000" end="0:12.000">here</span>
+                </p>
+                <p begin="0:13.000" end="0:15.000" ttm:agent="v1">
+                  <span begin="0:13.000" end="0:14.000">Bang, </span><span begin="0:14.000" end="0:15.000">bang, yo)</span>
+                  <span ttm:role="x-bg"><span begin="0:14.100" end="0:14.900">(Hey!)</span></span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = LrcParser.parseTtml(xml, "TTML")
+        assertEquals(3, parsed.lines.size)
+        assertEquals("No lie we never miss", parsed.lines[0].text)
+        assertFalse(parsed.lines[0].words.last().text.contains(")"))
+        assertEquals("I'm (still) here", parsed.lines[1].text)
+        assertTrue(parsed.lines[1].isDuetRight)
+        assertEquals("Bang, bang, yo", parsed.lines[2].text)
+        assertEquals("Hey!", parsed.lines[2].backgroundText)
+        assertFalse(parsed.lines[2].backgroundText.contains("("))
+        assertFalse(parsed.lines[2].backgroundText.contains(")"))
+        assertEquals("No lie", LrcParser.removeUnmatchedOuterParens("No lie)"))
+        assertEquals("(Ooh) yeah", LrcParser.removeUnmatchedOuterParens("(Ooh) yeah)"))
+    }
+
+    @Test
+    fun ttmlStandaloneBackgroundAndNestedAdLibsStaySeparateAndClean() {
+        val xml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <head><metadata><songwriters><songwriter>Writer One</songwriter><songwriter>Writer Two</songwriter></songwriters></metadata></head>
+              <body><div>
+                <p begin="0:10.000" end="0:12.000" ttm:agent="v1">
+                  <span begin="0:10.000" end="0:12.000">Main line</span>
+                  <span ttm:role="x-bg"><span begin="0:11.000" end="0:11.800">(Woo),</span></span>
+                </p>
+                <p begin="0:12.500" end="0:14.000" ttm:agent="v2" ttm:role="x-bg">
+                  <span begin="0:12.500" end="0:13.200">(Hey </span><span begin="0:13.200" end="0:14.000">yeah)</span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val parsed = LrcParser.parseTtml(xml, "TTML")
+        assertEquals(2, parsed.lines.size)
+        assertEquals(listOf("Writer One", "Writer Two"), parsed.songWriters)
+        assertFalse(parsed.lines[0].isBackground)
+        assertEquals("Woo,", parsed.lines[0].backgroundText)
+        assertTrue(parsed.lines[1].isBackground)
+        assertTrue(parsed.lines[1].isDuetRight)
+        assertEquals("Hey yeah", parsed.lines[1].text)
+
+        val fallback = LrcParser.parseTtmlFallbackRegex(xml, "TTML")
+        assertEquals(listOf("Writer One", "Writer Two"), fallback.songWriters)
+        assertEquals("TTML", fallback.formatTag)
+    }
+
+    @Test
+    fun queuedRowNeverSweepsEarlyAndSwitchesCleanlyAtNextLineStartMs() {
+        val lyrics = ParsedLyrics(
+            lines = listOf(
+                LyricLine(
+                    startMs = 10_000L,
+                    endMs = 14_000L,
+                    text = "First line",
+                    words = listOf(LyricWord("First ", 10_000L, 12_000L), LyricWord("line", 12_000L, 14_000L)),
+                ),
+                LyricLine(
+                    startMs = 15_000L,
+                    endMs = 19_000L,
+                    text = "Second line",
+                    words = listOf(LyricWord("Second ", 15_000L, 17_000L), LyricWord("line", 17_000L, 19_000L)),
+                ),
+            ),
+            isSynced = true,
+            isWordSynced = true,
+        )
+        val gaps = lyrics.computeInterludes()
+
+        // 150 ms before line 1 starts (inside LYRIC_LINE_LEAD_IN_MS window):
+        // frameSnapshot marks line 1 active early, BUT scrollAnchorIdx stays on 0 and word sweep stays OFF.
+        val preMs = 14_850.0
+        val preSnap = lyrics.computeFrameSnapshot(preMs, "high", gaps, 0, false)
+        val preScrollAnchor = resolveScrollAnchorIndex(lyrics, preSnap.anchorIndex, preMs)
+        assertEquals(0, preScrollAnchor)
+        val preSweepAllowed = shouldActivateWordSweep(
+            isLineActive = preSnap.states[1].active,
+            anchorDist = 1 - preScrollAnchor,
+            isWordSynced = lyrics.isWordSynced,
+            firstWordStartMs = lyrics.lines[1].words.first().startMs,
+            effectiveMs = preMs,
+            isManualScroll = false,
+        )
+        assertFalse(preSweepAllowed)
+        assertEquals(0f, computeSyllableSweep(preSweepAllowed, preMs, 14_800L, 16_000L), 0.0001f)
+
+        // At exact nextLine.startMs (15_000 ms), scrollAnchorIdx and word sweep flip together on the same frame.
+        val startMs = 15_000.0
+        val startSnap = lyrics.computeFrameSnapshot(startMs, "high", gaps, preScrollAnchor, false)
+        val startScrollAnchor = resolveScrollAnchorIndex(lyrics, startSnap.anchorIndex, startMs)
+        assertEquals(1, startScrollAnchor)
+        val startSweepAllowed = shouldActivateWordSweep(
+            isLineActive = startSnap.states[1].active,
+            anchorDist = 1 - startScrollAnchor,
+            isWordSynced = lyrics.isWordSynced,
+            firstWordStartMs = lyrics.lines[1].words.first().startMs,
+            effectiveMs = startMs,
+            isManualScroll = false,
+        )
+        assertTrue(startSweepAllowed)
+
+        // Queued row brightness step from dist=1 to dist=2 is smooth (<= 0.10 delta) instead of a 2x jump.
+        val d1 = desktopLineTargetOpacity(distance = 1, isPast = false, isBackground = false, isSynced = true)
+        val d2 = desktopLineTargetOpacity(distance = 2, isPast = false, isBackground = false, isSynced = true)
+        assertTrue((d1 - d2) in 0.01f..0.10f)
     }
 }

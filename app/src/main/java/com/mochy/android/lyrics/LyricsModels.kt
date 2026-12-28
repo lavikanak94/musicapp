@@ -293,9 +293,9 @@ fun desktopLineTargetOpacity(distance: Int, isPast: Boolean, isBackground: Boole
     val d = abs(distance)
     if (d == 0) return if (isBackground) 0.84f else 1.0f
     val base = when (d) {
-        1 -> if (isPast) 0.30f else 0.42f
-        2 -> if (isPast) 0.15f else 0.22f
-        else -> if (isPast) 0.08f else 0.12f
+        1 -> if (isPast) 0.26f else 0.32f
+        2 -> if (isPast) 0.18f else 0.24f
+        else -> if (isPast) 0.11f else 0.15f
     }
     return if (isBackground) base * 0.78f else base
 }
@@ -416,6 +416,52 @@ fun ParsedLyrics.computeFrameSnapshot(
     }
 
     return LyricsFrameSnapshot(anchorIndex = rawAnchor, states = states)
+}
+
+/**
+ * Holds the scroll anchor on the previous line until the incoming word-synced line's
+ * first word timestamp so scroll glide, active-line scale, and word sweep all start together.
+ */
+fun resolveScrollAnchorIndex(
+    lyrics: ParsedLyrics?,
+    snapshotAnchorIndex: Int,
+    effectiveMs: Double,
+): Int {
+    if (lyrics == null || !lyrics.isWordSynced || snapshotAnchorIndex < 0) return snapshotAnchorIndex
+    val line = lyrics.lines.getOrNull(snapshotAnchorIndex) ?: return snapshotAnchorIndex
+    val firstWordMs = line.words.firstOrNull()?.startMs ?: return snapshotAnchorIndex
+    return if (effectiveMs < firstWordMs.toDouble()) snapshotAnchorIndex - 1 else snapshotAnchorIndex
+}
+
+/**
+ * Gates word-by-word sweep rendering strictly on active selection and word start time.
+ * Pre-mounted queued rows (anchorDist > 0 before their start time) never sweep or brighten early.
+ */
+fun shouldActivateWordSweep(
+    isLineActive: Boolean,
+    anchorDist: Int,
+    isWordSynced: Boolean,
+    firstWordStartMs: Long?,
+    effectiveMs: Double,
+    isManualScroll: Boolean,
+): Boolean {
+    if (!isLineActive || isManualScroll) return false
+    if (isWordSynced && firstWordStartMs != null && effectiveMs < firstWordStartMs.toDouble()) {
+        return false
+    }
+    return anchorDist == 0 || (anchorDist > 0 && isWordSynced && firstWordStartMs != null && effectiveMs >= firstWordStartMs.toDouble())
+}
+
+/** Computes clamped [0f, 1f] syllable sweep progress, forced to 0f when sweep is gated off. */
+fun computeSyllableSweep(
+    sweepAllowed: Boolean,
+    effectiveMs: Double,
+    startMs: Long,
+    endMs: Long,
+): Float {
+    if (!sweepAllowed) return 0f
+    val durMs = (endMs - startMs).coerceAtLeast(1L).toDouble()
+    return ((effectiveMs - startMs.toDouble()) / durMs).coerceIn(0.0, 1.0).toFloat()
 }
 
 fun groupLexicalWords(words: List<LyricWord>): List<WordGroup> {

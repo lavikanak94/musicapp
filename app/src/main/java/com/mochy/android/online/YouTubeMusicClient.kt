@@ -437,9 +437,6 @@ object YouTubeMusicClient {
                             for (i in 0 until tok.length()) {
                                 val t = tok.optJSONObject(i) ?: continue
                                 t.optJSONObject("pageIdToken")?.optString("pageId")?.let { if (it.isNotEmpty()) pageId = it }
-                                t.optJSONObject("accountStateToken")?.optString("obfuscatedGaiaId")?.let {
-                                    if (pageId.isEmpty() && it.isNotEmpty()) pageId = it
-                                }
                                 t.optJSONObject("datasyncIdToken")?.optString("datasyncIdToken")?.let {
                                     if (it.isNotEmpty()) datasyncIdToken = it
                                 }

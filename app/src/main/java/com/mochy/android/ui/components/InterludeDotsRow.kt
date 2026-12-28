@@ -39,6 +39,7 @@ internal fun InterludeDotsRow(
         animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
         label = "dotClock",
     )
+    val effectiveRightAligned = if (isIntro) false else rightAligned
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -48,7 +49,7 @@ internal fun InterludeDotsRow(
             ),
         horizontalArrangement = Arrangement.spacedBy(
             11.dp,
-            alignment = if (rightAligned) Alignment.End else Alignment.Start,
+            alignment = if (effectiveRightAligned) Alignment.End else Alignment.Start,
         ),
         verticalAlignment = Alignment.CenterVertically,
     ) {

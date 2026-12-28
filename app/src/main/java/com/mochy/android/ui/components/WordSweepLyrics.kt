@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -36,8 +37,8 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -56,7 +57,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,16 +98,17 @@ import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.lyrics.computeFrameSnapshot
 import com.mochy.android.lyrics.computeInterludes
 import com.mochy.android.lyrics.interludeStateAt
+import com.mochy.android.lyrics.resolveScrollAnchorIndex
 import com.mochy.android.ui.theme.InterFontFamily
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-// Gentle glide easing curve [0.28, 0.08, 0.22, 1.0].
+// Gentle glide easing curve [0.28, 0.08, 0.22, 1.0] shared by scroll glide and active-line scale.
+internal const val LYRIC_GLIDE_DURATION_MS = 520
 internal val GlideEasing = CubicBezierEasing(0.28f, 0.08f, 0.22f, 1.0f)
 internal val InOutCubicEasing = CubicBezierEasing(0.645f, 0.045f, 0.355f, 1f)
 internal val OutCubicEasing = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
@@ -354,34 +355,59 @@ fun WordSweepLyricsPanel(
         }
     }
     val anchorIdx = frameSnapshot.anchorIndex
+    // Hold scroll anchor on the previous line until word 0 actually starts sweeping so
+    // scroll glide, active-line scale, and word tracing all start on the exact same frame.
+    val scrollAnchorIdx = resolveScrollAnchorIndex(lyrics, anchorIdx, effectivePosDouble)
     SideEffect {
         if (lyrics != null) {
             anchorState.lastAnchorEffMs = effectivePosDouble
-            if (anchorIdx != anchorState.monotonicAnchor) {
-                anchorState.monotonicAnchor = anchorIdx
+            if (scrollAnchorIdx != anchorState.monotonicAnchor) {
+                val firstW = lyrics.lines.getOrNull(scrollAnchorIdx)?.words?.firstOrNull()?.startMs ?: -1L
+                Log.i(
+                    "Mochy",
+                    "[anchor-glide] idx=$scrollAnchorIdx effMs=${effectivePosDouble.roundToInt()} firstWordMs=$firstW leadMs=${if (firstW >= 0L) (effectivePosDouble - firstW).roundToInt() else 0}",
+                )
+                anchorState.monotonicAnchor = scrollAnchorIdx
                 staggerSerial++
             }
         }
     }
 
-    val listState = rememberLazyListState()
-    var viewportHeightPx by remember { mutableIntStateOf(900) }
-    var autoFollow by remember { mutableStateOf(true) }
-    var lastUserScrollMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(lyrics) {
-        autoFollow = true
-        lastUserScrollMs = 0L
-        listState.scrollToItem(0)
-    }
+    val listState = remember(lyrics) { LazyListState() }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
+    var autoFollow by remember(lyrics) { mutableStateOf(true) }
+    var lastUserScrollMs by remember(lyrics) { mutableLongStateOf(0L) }
+    var hasSettledInitialScroll by remember(lyrics) { mutableStateOf(false) }
     val density = LocalDensity.current
     val cfg = LocalConfiguration.current
-    // Portrait-tuned lyric scale (Inter Bold 700) with vertical spacing.
+    // Balanced responsive scale (Inter Bold 700): crisp Apple Music mobile legibility without over-wrapping long lines.
     val screenW = cfg.screenWidthDp
     val screenH = cfg.screenHeightDp
-    val mainFontSp = minOf(screenW * 0.083f, screenH * 0.040f).coerceIn(28f, 34f)
-    val entrySpacingDp = (mainFontSp * 0.90f).roundToInt().coerceIn(24, 32).dp
-    val maxLiftDp = (mainFontSp * 0.068f).coerceIn(1.8f, 2.5f)
-    val currentAnchorState = rememberUpdatedState(anchorIdx)
+    val mainFontSp = minOf(screenW * 0.086f, screenH * 0.042f).coerceIn(28f, 35f)
+    val entrySpacingDp = (mainFontSp * 0.78f).roundToInt().coerceIn(22, 30).dp
+    val currentAnchorState = rememberUpdatedState(scrollAnchorIdx)
+
+    LaunchedEffect(lyrics, mainFontSp, entrySpacingDp) {
+        if (lyrics != null) {
+            var orphanParens = 0
+            for (l in lyrics.lines) {
+                var depth = 0
+                var bad = false
+                for (ch in l.text) {
+                    if (ch == '(') depth++ else if (ch == ')') {
+                        depth--
+                        if (depth < 0) bad = true
+                    }
+                }
+                if (depth != 0) bad = true
+                if (bad || l.backgroundText.contains('(') || l.backgroundText.contains(')')) orphanParens++
+            }
+            Log.i(
+                "Mochy",
+                "[lyric-telemetry] source=\"${lyrics.source}\" fmt=${lyrics.formatTag} wordSynced=${lyrics.isWordSynced} lines=${lyrics.lines.size} bgAttached=${lyrics.lines.count { it.backgroundText.isNotEmpty() }} bgStandalone=${lyrics.lines.count { it.isBackground }} duetRight=${lyrics.lines.count { it.isDuetRight }} writers=${lyrics.songWriters.size} orphanParens=$orphanParens fontSp=${"%.1f".format(mainFontSp)} gapDp=${entrySpacingDp.value.toInt()}",
+            )
+        }
+    }
 
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     val userScrollWatcher = remember {
@@ -422,37 +448,44 @@ fun WordSweepLyricsPanel(
 
     val listHeaderOffset = if (hasIntroSlot) 1 else 0
 
-    // Non-blocking snapshotFlow.collectLatest scroll follower: anchors active line & intro dots
-    // directly beneath the Now Playing header cover art with zero full-line gap above.
-    LaunchedEffect(lyrics, autoFollow, listHeaderOffset, viewportHeightPx) {
-        if (!autoFollow || lyrics == null || !lyrics.isSynced || viewportHeightPx <= 0) return@LaunchedEffect
-        var lastTargetItem = Int.MIN_VALUE
-        snapshotFlow { currentAnchorState.value }.collectLatest { idx ->
-            val desiredItem = if (idx < 0) 0 else (idx + listHeaderOffset)
-            if (desiredItem == lastTargetItem) return@collectLatest
-            lastTargetItem = desiredItem
-            val info = listState.layoutInfo
-            val targetFromTop = computeAndroidTopAnchorOffsetPx(info.beforeContentPadding)
-            val desiredOffset = targetFromTop - info.beforeContentPadding
-            val visible = info.visibleItemsInfo.firstOrNull { it.index == desiredItem }
-            if (visible != null) {
-                val delta = (visible.offset - desiredOffset).toFloat()
-                if (abs(delta) > 4f) {
-                    listState.animateScrollBy(delta, animationSpec = tween(durationMillis = 680, easing = GlideEasing))
-                }
-            } else {
-                listState.scrollToItem(index = desiredItem, scrollOffset = 0)
-                withFrameNanos { }
-                val afterInfo = listState.layoutInfo
-                val laidOut = afterInfo.visibleItemsInfo.firstOrNull { it.index == desiredItem }
-                val afterTarget = computeAndroidTopAnchorOffsetPx(afterInfo.beforeContentPadding)
-                val afterDesired = afterTarget - afterInfo.beforeContentPadding
-                if (laidOut != null && abs(laidOut.offset - afterDesired) > 6) {
-                    listState.animateScrollBy(
-                        (laidOut.offset - afterDesired).toFloat(),
-                        animationSpec = tween(durationMillis = 320, easing = GlideEasing),
-                    )
-                }
+    // Synchronized scroll follower: snaps immediately on initial lyrics load so nothing visibly jumps
+    // after render, then glides on anchorIdx changes using LYRIC_GLIDE_DURATION_MS + GlideEasing.
+    var lastScrolledTargetItem by remember(lyrics) { mutableIntStateOf(Int.MIN_VALUE) }
+    LaunchedEffect(lyrics, autoFollow, listHeaderOffset, viewportHeightPx, scrollAnchorIdx) {
+        if (!autoFollow || lyrics == null || viewportHeightPx <= 0) return@LaunchedEffect
+        val desiredItem = if (!lyrics.isSynced || scrollAnchorIdx < 0) 0 else (scrollAnchorIdx + listHeaderOffset)
+        if (!hasSettledInitialScroll) {
+            listState.scrollToItem(index = desiredItem, scrollOffset = 0)
+            lastScrolledTargetItem = desiredItem
+            hasSettledInitialScroll = true
+            return@LaunchedEffect
+        }
+        if (!lyrics.isSynced || desiredItem == lastScrolledTargetItem) return@LaunchedEffect
+        lastScrolledTargetItem = desiredItem
+        val info = listState.layoutInfo
+        val targetFromTop = computeAndroidTopAnchorOffsetPx(info.beforeContentPadding)
+        val desiredOffset = targetFromTop - info.beforeContentPadding
+        val visible = info.visibleItemsInfo.firstOrNull { it.index == desiredItem }
+        if (visible != null) {
+            val delta = (visible.offset - desiredOffset).toFloat()
+            if (abs(delta) > 4f) {
+                listState.animateScrollBy(
+                    delta,
+                    animationSpec = tween(durationMillis = LYRIC_GLIDE_DURATION_MS, easing = GlideEasing),
+                )
+            }
+        } else {
+            listState.scrollToItem(index = desiredItem, scrollOffset = 0)
+            withFrameNanos { }
+            val afterInfo = listState.layoutInfo
+            val laidOut = afterInfo.visibleItemsInfo.firstOrNull { it.index == desiredItem }
+            val afterTarget = computeAndroidTopAnchorOffsetPx(afterInfo.beforeContentPadding)
+            val afterDesired = afterTarget - afterInfo.beforeContentPadding
+            if (laidOut != null && abs(laidOut.offset - afterDesired) > 6) {
+                listState.animateScrollBy(
+                    (laidOut.offset - afterDesired).toFloat(),
+                    animationSpec = tween(durationMillis = LYRIC_GLIDE_DURATION_MS, easing = GlideEasing),
+                )
             }
         }
     }
@@ -503,7 +536,7 @@ fun WordSweepLyricsPanel(
                 }
                 else -> {
                     // Minimal 16.dp breathing room beneath the header cover art; narrow 4.dp top edge feather
-                    // keeps 100% alpha across the active line and its 10.dp AGSL top bloom while outgoing lines fade cleanly.
+                    // keeps 100% alpha across the active line while outgoing lines fade cleanly.
                     val navInsetDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
                     val navInsetPx = with(density) { WindowInsets.navigationBars.getBottom(density) }
                     val fullH = viewportHeightPx.coerceAtLeast(1).toFloat()
@@ -534,10 +567,16 @@ fun WordSweepLyricsPanel(
                     val guardHeightState = rememberUpdatedState(controlsGuardHeightPx)
                     val navInsetState = rememberUpdatedState(navInsetPx)
                     val viewportHState = rememberUpdatedState(viewportHeightPx)
+                    val listRevealAlpha by animateFloatAsState(
+                        targetValue = if (hasSettledInitialScroll) 1f else 0f,
+                        animationSpec = tween(durationMillis = 180, easing = OutCubicEasing),
+                        label = "lyricsRevealAlpha",
+                    )
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
+                            .graphicsLayer { alpha = listRevealAlpha }
                             .pointerInput(Unit) {
                                 val slop = viewConfiguration.touchSlop
                                 awaitEachGesture {
@@ -597,7 +636,7 @@ fun WordSweepLyricsPanel(
                                     exit = fadeOut(tween(260)) + shrinkVertically(tween(420, easing = GlideEasing)),
                                 ) {
                                     InterludeDotsRow(
-                                        rightAligned = interludeState.nextIsSecondary,
+                                        rightAligned = false,
                                         progress = interludeState.progress,
                                         active = isPlaying,
                                         isIntro = true,
@@ -608,23 +647,29 @@ fun WordSweepLyricsPanel(
                         itemsIndexed(lyrics.lines, key = { idx, l -> "${l.startMs}_$idx" }) { idx, line ->
                             val st = frameSnapshot.states.getOrElse(idx) { LineFrameState() }
                             val isManual = !autoFollow && lyrics.isSynced
-                            val manualFocus = if (manualCenterIdx >= listHeaderOffset) manualCenterIdx - listHeaderOffset else maxOf(0, anchorIdx)
+                            val manualFocus = if (manualCenterIdx >= listHeaderOffset) manualCenterIdx - listHeaderOffset else maxOf(0, scrollAnchorIdx)
                             val showMid = interludeState.active && !interludeState.isIntro && interludeState.afterLineIndex == idx
 
+                            // Only pass the 60-120 Hz clock to rows that actually read it (active, bg-vocal, or fading bg slot)
+                            // so Compose skips all ordinary inactive rows on every animation frame.
+                            val rowPosDouble = if (st.active || line.isBackground || line.backgroundText.isNotEmpty()) {
+                                effectivePosDouble
+                            } else {
+                                0.0
+                            }
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 LyricEntryRow(
                                     line = line,
                                     frameState = st,
-                                    anchorDist = if (anchorIdx >= 0) (idx - anchorIdx) else (idx + 1),
+                                    anchorDist = if (scrollAnchorIdx >= 0) (idx - scrollAnchorIdx) else (idx + 1),
                                     manualDist = idx - manualFocus,
                                     isSynced = lyrics.isSynced,
                                     isWordSynced = lyrics.isWordSynced,
                                     isManualScroll = isManual,
                                     staggerSerial = staggerSerial,
                                     autoFollow = autoFollow,
-                                    effectivePosDouble = effectivePosDouble,
+                                    effectivePosDouble = rowPosDouble,
                                     mainFontSp = mainFontSp,
-                                    maxLiftDp = maxLiftDp,
                                     glassQuality = glassQualityStr,
                                     onClick = {
                                         if (lyrics.isSynced && !st.active) {
