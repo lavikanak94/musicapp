@@ -33,7 +33,10 @@ import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.playback.PlaybackHistoryState
 import com.mochy.android.playback.QueueLogic
+import com.mochy.android.playback.StepNextResult
+import com.mochy.android.playback.StepPreviousResult
 import com.mochy.android.ui.BackAction
 import com.mochy.android.ui.BackNavSnapshot
 import com.mochy.android.ui.LyricsPageState
@@ -1599,5 +1602,296 @@ class ParityFixesTest {
             LyricsPageState(page = "artwork", lyricsArmed = false),
             onLyricsButtonTap(currentPage = "lyrics", lyricsArmed = true, hasUsableLyrics = true, isLoading = false),
         )
+    }
+
+    private fun testTrack(n: Int, online: Boolean = true): Track = Track(
+        id = n.toLong(),
+        uriString = if (online) "" else "content://media/external/audio/media/$n",
+        title = "Track $n",
+        artist = "Artist $n",
+        album = "Album",
+        durationMs = 180_000L,
+        mimeType = if (online) "audio/webm" else "audio/flac",
+        sizeBytes = 0L,
+        ytVideoId = if (online) "vid_$n" else "",
+        isOnline = online,
+    )
+
+    @Test
+    fun previousHistoryStepsBackAcrossTenTrackAutomixSequence() {
+        val tracks = (1..10).map { testTrack(it, online = true) }
+        var state = PlaybackHistoryState(currentTrack = tracks.first())
+        for (i in 1 until tracks.size) {
+            val res = QueueLogic.stepNext(state, automixFallback = tracks[i]) as StepNextResult.PlayTrack
+            state = res.state
+            assertTrue(res.usedAutomixFallback)
+        }
+        assertEquals("Track 10", state.currentTrack!!.title)
+        assertEquals(9, state.playedHistory.size)
+
+        // Walk back 10 -> 9 -> 8 -> ... -> 1
+        for (expected in 9 downTo 1) {
+            val res = QueueLogic.stepPrevious(state, positionMs = 1_000L) as StepPreviousResult.PlayTrack
+            state = res.state
+            assertEquals("Track $expected", res.target.title)
+            assertEquals("Track $expected", state.currentTrack!!.title)
+        }
+        assertTrue(state.playedHistory.isEmpty())
+        assertEquals((2..10).map { "Track $it" }, state.upcomingQueue.map { it.title })
+    }
+
+    @Test
+    fun previousRestartRuleRespectsThreeSecondThreshold() {
+        val t9 = testTrack(9)
+        val t10 = testTrack(10)
+        val state = PlaybackHistoryState(currentTrack = t10, playedHistory = listOf(t9))
+
+        assertTrue(QueueLogic.stepPrevious(state, positionMs = 5_000L) is StepPreviousResult.RestartCurrent)
+        assertTrue(QueueLogic.stepPrevious(state, positionMs = 3_001L) is StepPreviousResult.RestartCurrent)
+        // At <= 3000 ms, steps back to Track 9
+        val atExact = QueueLogic.stepPrevious(state, positionMs = 3_000L) as StepPreviousResult.PlayTrack
+        assertEquals("Track 9", atExact.target.title)
+        val atLow = QueueLogic.stepPrevious(state, positionMs = 1_500L) as StepPreviousResult.PlayTrack
+        assertEquals("Track 9", atLow.target.title)
+        assertEquals(listOf("Track 10"), atLow.state.upcomingQueue.map { it.title })
+    }
+
+    @Test
+    fun steppingBackPreservesExactForwardOrderWithoutAutomixOverwrite() {
+        val t8 = testTrack(8)
+        val t9 = testTrack(9)
+        val t10 = testTrack(10)
+        val automixNoise = testTrack(99)
+        var state = PlaybackHistoryState(currentTrack = t10, playedHistory = listOf(t8, t9))
+
+        // 10 -> 9 -> 8
+        state = (QueueLogic.stepPrevious(state, 500L) as StepPreviousResult.PlayTrack).state
+        assertEquals("Track 9", state.currentTrack!!.title)
+        state = (QueueLogic.stepPrevious(state, 500L) as StepPreviousResult.PlayTrack).state
+        assertEquals("Track 8", state.currentTrack!!.title)
+        assertEquals(listOf("Track 9", "Track 10"), state.upcomingQueue.map { it.title })
+
+        // Next walks right back 8 -> 9 -> 10, ignoring automixNoise while upcomingQueue is non-empty.
+        val next1 = QueueLogic.stepNext(state, automixFallback = automixNoise) as StepNextResult.PlayTrack
+        assertFalse(next1.usedAutomixFallback)
+        assertEquals("Track 9", next1.target.title)
+        val next2 = QueueLogic.stepNext(next1.state, automixFallback = automixNoise) as StepNextResult.PlayTrack
+        assertFalse(next2.usedAutomixFallback)
+        assertEquals("Track 10", next2.target.title)
+        assertTrue(next2.state.upcomingQueue.isEmpty())
+
+        // Only once upcomingQueue is exhausted does Automix advance.
+        val next3 = QueueLogic.stepNext(next2.state, automixFallback = automixNoise) as StepNextResult.PlayTrack
+        assertTrue(next3.usedAutomixFallback)
+        assertEquals("Track 99", next3.target.title)
+    }
+
+    @Test
+    fun repeatedPrevNextBounceCreatesZeroDuplicates() {
+        val t1 = testTrack(1)
+        val t2 = testTrack(2)
+        val t3 = testTrack(3)
+        var state = PlaybackHistoryState(currentTrack = t3, playedHistory = listOf(t1, t2))
+        repeat(6) {
+            state = (QueueLogic.stepPrevious(state, 200L) as StepPreviousResult.PlayTrack).state
+            assertEquals("Track 2", state.currentTrack!!.title)
+            assertEquals(listOf("Track 1"), state.playedHistory.map { it.title })
+            assertEquals(listOf("Track 3"), state.upcomingQueue.map { it.title })
+            state = (QueueLogic.stepNext(state, automixFallback = testTrack(50)) as StepNextResult.PlayTrack).state
+            assertEquals("Track 3", state.currentTrack!!.title)
+            assertEquals(listOf("Track 1", "Track 2"), state.playedHistory.map { it.title })
+            assertTrue(state.upcomingQueue.isEmpty())
+        }
+    }
+
+    @Test
+    fun previousOnEmptyHistoryRestartsSafely() {
+        val state = PlaybackHistoryState(currentTrack = testTrack(1), playedHistory = emptyList())
+        assertTrue(QueueLogic.stepPrevious(state, positionMs = 500L) is StepPreviousResult.RestartCurrent)
+    }
+
+    @Test
+    fun manualStartPushesPreviousAndDedupsConsecutiveTracks() {
+        val t1 = testTrack(1)
+        val t2 = testTrack(2)
+        val h1 = QueueLogic.onStartManualTrack(emptyList(), previousCurrent = t1, newTrack = t2)
+        assertEquals(listOf("Track 1"), h1.map { it.title })
+        // Restarting the same track does not push duplicate
+        val h2 = QueueLogic.onStartManualTrack(h1, previousCurrent = t2, newTrack = t2)
+        assertEquals(listOf("Track 1"), h2.map { it.title })
+        // Pushing outgoing duplicate does not duplicate tail
+        val h3 = QueueLogic.pushHistory(h1, t1)
+        assertEquals(listOf("Track 1"), h3.map { it.title })
+    }
+
+    @Test
+    fun historyCapRetainsNewestHundredAndEvictsOldest() {
+        var history = emptyList<Track>()
+        for (i in 1..120) {
+            history = QueueLogic.pushHistory(history, testTrack(i))
+        }
+        assertEquals(QueueLogic.MAX_PLAYED_HISTORY, history.size)
+        assertEquals("Track 21", history.first().title)
+        assertEquals("Track 120", history.last().title)
+    }
+
+    @Test
+    fun uiQueueAndIndexOmitsDuplicateCurrentAndExposesUpcoming() {
+        val t8 = testTrack(8)
+        val t9 = testTrack(9)
+        val t10 = testTrack(10)
+        val (uiQ, uiIdx) = QueueLogic.toUiQueueAndIndex(t8, listOf(t9, t10))
+        assertEquals(0, uiIdx)
+        assertEquals(listOf("Track 8", "Track 9", "Track 10"), uiQ.map { it.title })
+        assertEquals(listOf("Track 9", "Track 10"), uiQ.drop(uiIdx + 1).map { it.title })
+    }
+
+    @Test
+    fun enqueueUpNextFifoPreservesOrderStrictlyBeforeAutomix() {
+        val t4 = testTrack(4)
+        val a = testTrack(101)
+        val b = testTrack(102)
+        val m1 = testTrack(201)
+        val m2 = testTrack(202)
+        val up1 = QueueLogic.enqueueUpNextFifo(t4, emptyList(), a)
+        assertEquals(listOf("Track 101"), up1.map { it.title })
+        val up2 = QueueLogic.enqueueUpNextFifo(t4, up1, b)
+        assertEquals(listOf("Track 101", "Track 102"), up2.map { it.title })
+
+        // Playing forward drains A -> B before Automix M1 -> M2.
+        var state = PlaybackHistoryState(currentTrack = t4, playedHistory = emptyList(), upcomingQueue = up2)
+        val n1 = QueueLogic.stepNext(state, automixFallback = m1) as StepNextResult.PlayTrack
+        assertFalse(n1.usedAutomixFallback)
+        assertEquals("Track 101", n1.target.title)
+        val n2 = QueueLogic.stepNext(n1.state, automixFallback = m1) as StepNextResult.PlayTrack
+        assertFalse(n2.usedAutomixFallback)
+        assertEquals("Track 102", n2.target.title)
+        val n3 = QueueLogic.stepNext(n2.state, automixFallback = m1) as StepNextResult.PlayTrack
+        assertTrue(n3.usedAutomixFallback)
+        assertEquals("Track 201", n3.target.title)
+        assertEquals(listOf("Track 4", "Track 101", "Track 102"), n3.state.playedHistory.map { it.title })
+        // Check M2 follows if passed after M1
+        val n4 = QueueLogic.stepNext(n3.state, automixFallback = m2) as StepNextResult.PlayTrack
+        assertEquals("Track 202", n4.target.title)
+    }
+
+    @Test
+    fun singleTimelineRoundTripPreservesOrderBackAndForward() {
+        val t1 = testTrack(1); val t2 = testTrack(2); val t3 = testTrack(3); val t4 = testTrack(4)
+        val a = testTrack(101); val b = testTrack(102); val m1 = testTrack(201)
+        var state = PlaybackHistoryState(currentTrack = m1, playedHistory = listOf(t1, t2, t3, t4, a, b))
+        val backExpected = listOf("Track 102", "Track 101", "Track 4", "Track 3", "Track 2", "Track 1")
+        for (expected in backExpected) {
+            state = (QueueLogic.stepPrevious(state, 500L) as StepPreviousResult.PlayTrack).state
+            assertEquals(expected, state.currentTrack!!.title)
+        }
+        assertTrue(state.playedHistory.isEmpty())
+        val fwdExpected = listOf("Track 2", "Track 3", "Track 4", "Track 101", "Track 102", "Track 201")
+        for (expected in fwdExpected) {
+            val res = QueueLogic.stepNext(state, automixFallback = testTrack(999)) as StepNextResult.PlayTrack
+            assertFalse(res.usedAutomixFallback)
+            state = res.state
+            assertEquals(expected, state.currentTrack!!.title)
+        }
+        assertTrue(state.upcomingQueue.isEmpty())
+    }
+
+    @Test
+    fun enqueueAfterSteppingBackAppendsAfterSteppedBackTracks() {
+        val t8 = testTrack(8); val t9 = testTrack(9); val t10 = testTrack(10); val a = testTrack(101)
+        val upcoming = QueueLogic.enqueueUpNextFifo(t8, listOf(t9, t10), a)
+        assertEquals(listOf("Track 9", "Track 10", "Track 101"), upcoming.map { it.title })
+    }
+
+    @Test
+    fun jumpToHistoryShiftsIntermediateTracksAndCurrentAheadOfUpNext() {
+        val t1 = testTrack(1); val t2 = testTrack(2); val t3 = testTrack(3); val t4 = testTrack(4)
+        val a = testTrack(101); val b = testTrack(102)
+        val state = PlaybackHistoryState(
+            currentTrack = t4,
+            playedHistory = listOf(t1, t2, t3),
+            upcomingQueue = listOf(a, b),
+        )
+        val jumped = QueueLogic.jumpToHistoryIndex(state, historyIndex = 1)!!
+        assertEquals("Track 2", jumped.target.title)
+        assertEquals(listOf("Track 1"), jumped.state.playedHistory.map { it.title })
+        assertEquals(listOf("Track 3", "Track 4", "Track 101", "Track 102"), jumped.state.upcomingQueue.map { it.title })
+        // Out of bounds returns null safely
+        assertNull(QueueLogic.jumpToHistoryIndex(state, historyIndex = 5))
+    }
+
+    @Test
+    fun duplicateConsecutiveEnqueueAndHistoryCapKeepUpcomingIntact() {
+        val t4 = testTrack(4)
+        val a = testTrack(101)
+        val up1 = QueueLogic.enqueueUpNextFifo(t4, emptyList(), a)
+        val upDup = QueueLogic.enqueueUpNextFifo(t4, up1, a)
+        assertEquals(listOf("Track 101"), upDup.map { it.title })
+        // Also adding current track when upcoming is empty is guarded
+        assertTrue(QueueLogic.enqueueUpNextFifo(t4, emptyList(), t4).isEmpty())
+
+        // Capping history at 100 never drops upcoming Up Next tracks
+        val bigHistory = (1..120).map { testTrack(it) }
+        val state = PlaybackHistoryState(currentTrack = testTrack(121), playedHistory = bigHistory, upcomingQueue = up1)
+        val jumped = QueueLogic.jumpToHistoryIndex(state, historyIndex = 119)!!
+        assertEquals(QueueLogic.MAX_PLAYED_HISTORY, jumped.state.playedHistory.size)
+        assertEquals(listOf("Track 121", "Track 101"), jumped.state.upcomingQueue.map { it.title })
+    }
+
+    @Test
+    fun streamBitratePreservationAndChunkSliceMathWork() {
+        // Prefer positive averageBitrate over peak bitrate
+        assertEquals(138_000, StreamRecovery.resolveStreamBitrateBps(averageBitrateBps = 138_000, peakBitrateBps = 160_000))
+        assertEquals(160_000, StreamRecovery.resolveStreamBitrateBps(averageBitrateBps = 0, peakBitrateBps = 160_000))
+        assertEquals(0, StreamRecovery.resolveStreamBitrateBps(averageBitrateBps = 0, peakBitrateBps = 0))
+
+        // Do not let container peak Format.bitrate clobber known VBR averageBitrate (138 -> 160 bug)
+        assertEquals(138_000, StreamRecovery.shouldOverwriteBitrateBps(currentBps = 138_000, trackFormatAvgBps = -1, trackFormatPeakBps = 160_000))
+        assertEquals(131_000, StreamRecovery.shouldOverwriteBitrateBps(currentBps = 138_000, trackFormatAvgBps = 131_000, trackFormatPeakBps = 160_000))
+        assertEquals(160_000, StreamRecovery.shouldOverwriteBitrateBps(currentBps = 0, trackFormatAvgBps = -1, trackFormatPeakBps = 160_000))
+
+        // Bounded chunk slice length math
+        assertEquals(524_288L, StreamRecovery.computeChunkSliceLength(curPos = 0L, endPos = 2_500_000L, maxChunkBytes = 524_288L))
+        assertEquals(100_000L, StreamRecovery.computeChunkSliceLength(curPos = 2_400_000L, endPos = 2_500_000L, maxChunkBytes = 524_288L))
+        assertEquals(0L, StreamRecovery.computeChunkSliceLength(curPos = 2_500_000L, endPos = 2_500_000L, maxChunkBytes = 524_288L))
+        assertEquals(1_048_576L, StreamRecovery.computeChunkSliceLength(curPos = 0L, endPos = -1L, maxChunkBytes = 1_048_576L))
+
+        // Spinner stays visible until ExoPlayer actually hits STATE_READY
+        assertFalse(StreamRecovery.shouldClearResolvingOnReady(awaitingReady = true, isStateReady = false))
+        assertFalse(StreamRecovery.shouldClearResolvingOnReady(awaitingReady = false, isStateReady = true))
+        assertTrue(StreamRecovery.shouldClearResolvingOnReady(awaitingReady = true, isStateReady = true))
+    }
+
+    @Test
+    fun pastOneMibProbeRejectsAndroidCutoffAndSkipsShortTracks() {
+        // 1) Candidate returning 206 at byte 0 and 403 at byte 1,048,576 (ANDROID on yV_76cm2BWU) must be rejected.
+        assertFalse(StreamRecovery.isProbeRangePlayable(byte0Code = 206, pastThresholdCode = 403))
+        assertFalse(StreamRecovery.isProbeRangePlayable(byte0Code = 200, pastThresholdCode = 403))
+        assertFalse(StreamRecovery.isProbeRangePlayable(byte0Code = 206, pastThresholdCode = 200))
+        assertFalse(StreamRecovery.isProbeRangePlayable(byte0Code = 206, pastThresholdCode = 416))
+        assertFalse(StreamRecovery.isProbeRangePlayable(byte0Code = 206, pastThresholdCode = -1))
+        assertTrue(StreamRecovery.isProbeRangePlayable(byte0Code = 206, pastThresholdCode = 206))
+        assertTrue(StreamRecovery.isProbeRangePlayable(byte0Code = 200, pastThresholdCode = 206))
+        assertTrue(StreamRecovery.isProbeRangePlayable(byte0Code = 206, pastThresholdCode = null))
+
+        // 2) Short tracks (clen <= 1,048,576) skip the past-1-MiB probe cleanly (no invalid 416 range).
+        assertNull(StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = -1L))
+        assertNull(StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 928_496L))
+        assertNull(StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 1_048_576L))
+        assertEquals(
+            "bytes=1048576-1048576",
+            StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 1_048_577L),
+        )
+        assertEquals(
+            2_376_013L,
+            StreamRecovery.extractContentLengthFromUrl("https://rr1.googlevideo.com/videoplayback?itag=251&clen=2376013&c=ANDROID"),
+        )
+        assertEquals(-1L, StreamRecovery.extractContentLengthFromUrl("https://rr1.googlevideo.com/videoplayback?itag=251"))
+
+        // 3) Transient 403 retry policy retries at most once (bounded) and falls back cleanly afterward.
+        assertTrue(StreamRecovery.shouldRetryTransientProbe403(attempt = 0, probeCodes = listOf(403, 403)))
+        assertFalse(StreamRecovery.shouldRetryTransientProbe403(attempt = 1, probeCodes = listOf(403, 403)))
+        assertFalse(StreamRecovery.shouldRetryTransientProbe403(attempt = 0, probeCodes = listOf(404, -1)))
+        assertFalse(StreamRecovery.shouldRetryTransientProbe403(attempt = 0, probeCodes = emptyList()))
     }
 }

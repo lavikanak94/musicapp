@@ -73,6 +73,7 @@ internal class PlaybackRecoveryController(
         }
         val allowLowBw = allowLowBandwidthFallback()
         val expectedKey = trackKeyOf(track)
+        val t0 = android.os.SystemClock.elapsedRealtime()
         streamJob = scope.launch {
             val primaryRaw = NewPipeStreamResolver.resolveAudioStreams(track.ytVideoId)
             val primary = StreamRecovery.selectUsableStreams(primaryRaw, allowLowBw)
@@ -86,13 +87,19 @@ internal class PlaybackRecoveryController(
             }
             if (currentTrackKey() != expectedKey) return@launch
             if (candidates.isEmpty()) {
+                Log.w("MochyStream", "resolve reason=initial vid=${track.ytVideoId} result=empty elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}")
                 onResolvingChanged(false)
                 onError("No high-quality stream found for \"${track.title}\".")
                 return@launch
             }
             streamCandidates = candidates
             streamAttemptIndex = 0
-            onStartResolvedStream(track, candidates.first(), safeStartPos)
+            val chosen = candidates.first()
+            Log.i(
+                "MochyStream",
+                "resolve reason=initial vid=${track.ytVideoId} client=${chosen.client} itag=${chosen.itag} kbps=${chosen.bitrateBps / 1000} elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
+            )
+            onStartResolvedStream(track, chosen, safeStartPos)
         }
     }
 
@@ -114,9 +121,10 @@ internal class PlaybackRecoveryController(
         val attempt = streamRetryCount
         val allowLowBw = allowLowBandwidthFallback()
         val expectedKey = trackKeyOf(curTrack)
-        Log.w(TAG, "[stream-guard] trigger=$reason vid=${curTrack.ytVideoId} savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES}")
+        Log.w("MochyStream", "resolve reason=error-recovery trigger=$reason vid=${curTrack.ytVideoId} savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES}")
 
         streamJob?.cancel()
+        val t0 = android.os.SystemClock.elapsedRealtime()
         streamJob = scope.launch {
             onResolvingChanged(true)
             // Always re-resolve fresh peak-quality URLs first instead of stepping down to low-bitrate backups.
@@ -133,8 +141,11 @@ internal class PlaybackRecoveryController(
                 streamCandidates = StreamRecovery.selectUsableStreams(freshList, allowLowBw)
                 streamAttemptIndex = streamCandidates.indexOf(freshChosen).coerceAtLeast(0)
                 recoveredAtPosMs = savedPos
+                Log.i(
+                    "MochyStream",
+                    "recovered source=fresh vid=${curTrack.ytVideoId} client=${freshChosen.client} itag=${freshChosen.itag} prevKbps=${curTrack.bitrateBps / 1000} newKbps=${freshChosen.bitrateBps / 1000} savedPosMs=$savedPos elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
+                )
                 onStartResolvedStream(curTrack, freshChosen, savedPos)
-                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${freshChosen.mimeType} kbps=${freshChosen.bitrateBps / 1000} source=fresh")
                 return@launch
             }
 
@@ -147,8 +158,11 @@ internal class PlaybackRecoveryController(
             if (backup != null) {
                 streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
                 recoveredAtPosMs = savedPos
+                Log.i(
+                    "MochyStream",
+                    "recovered source=backup vid=${curTrack.ytVideoId} client=${backup.client} itag=${backup.itag} prevKbps=${curTrack.bitrateBps / 1000} newKbps=${backup.bitrateBps / 1000} savedPosMs=$savedPos elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
+                )
                 onStartResolvedStream(curTrack, backup, savedPos)
-                Log.i(TAG, "[stream-guard] restoredPosMs=$savedPos mime=${backup.mimeType} kbps=${backup.bitrateBps / 1000} source=backup")
                 return@launch
             }
 

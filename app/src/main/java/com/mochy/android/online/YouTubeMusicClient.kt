@@ -28,6 +28,8 @@ data class ResolvedStream(
     val bitrateBps: Int,
     val userAgent: String,
     val durationMs: Long = 0L,
+    val itag: Int = 0,
+    val client: String = "",
 )
 
 data class AccountInfo(
@@ -357,7 +359,10 @@ object YouTubeMusicClient {
                 val code = NewPipeStreamResolver.probePlayableCode(candidate.url, headers)
                 if (code == 200 || code == 206) {
                     StreamHeadersRegistry.register(candidate.url, headers)
+                    android.util.Log.i("MochyStream", "verified client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
                     verified += candidate
+                } else {
+                    android.util.Log.w("MochyStream", "rejected client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
                 }
             }
         if (verified.isNotEmpty()) return@withContext verified
@@ -384,7 +389,10 @@ object YouTubeMusicClient {
                 val code = NewPipeStreamResolver.probePlayableCode(candidate.url, headers)
                 if (code == 200 || code == 206) {
                     StreamHeadersRegistry.register(candidate.url, headers)
+                    android.util.Log.i("MochyStream", "verified client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
                     verified += candidate
+                } else {
+                    android.util.Log.w("MochyStream", "rejected client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
                 }
             }
         verified
@@ -662,7 +670,10 @@ object YouTubeMusicClient {
             val url = f.optString("url")
             if (url.isEmpty()) continue
             val itag = f.optInt("itag", 0)
-            val bps = f.optInt("averageBitrate", f.optInt("bitrate", 0)).coerceAtLeast(0)
+            val avgBps = f.optInt("averageBitrate", 0).coerceAtLeast(0)
+            val peakBps = f.optInt("bitrate", 0).coerceAtLeast(0)
+            val bps = StreamRecovery.resolveStreamBitrateBps(avgBps, peakBps)
+            val clientTag = NewPipeStreamResolver.extractUrlClient(url).ifEmpty { "DIRECT" }
             val pref = when {
                 itag == 774 -> 6000
                 itag == 251 -> 5000
@@ -676,6 +687,8 @@ object YouTubeMusicClient {
                 bitrateBps = bps,
                 userAgent = userAgent,
                 durationMs = durationMs,
+                itag = itag,
+                client = clientTag,
             )
         }
         return out.sortedByDescending { it.first }.map { it.second }

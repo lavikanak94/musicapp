@@ -8,6 +8,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -249,8 +250,16 @@ object NewPipeStreamResolver {
                     .getOrNull().orEmpty()
                 if (url.isEmpty()) continue
                 val mime = f.optString("mimeType").substringBefore(";").ifEmpty { "audio/webm" }
-                val bps = f.optInt("averageBitrate", f.optInt("bitrate", 0)).coerceAtLeast(0)
-                candidates += ResolvedStream(url, mime, bps, TV_SAMSUNG_UA, durMs) to headers
+                val itag = f.optInt("itag", 0)
+                val avgBps = f.optInt("averageBitrate", 0).coerceAtLeast(0)
+                val peakBps = f.optInt("bitrate", 0).coerceAtLeast(0)
+                val bps = StreamRecovery.resolveStreamBitrateBps(avgBps, peakBps)
+                val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                Log.i(
+                    "MochyStream",
+                    "candidate client=TVHTML5 vid=$videoId itag=$itag avgKbps=${avgBps / 1000} peakKbps=${peakBps / 1000} chosenKbps=${bps / 1000} clen=$clen",
+                )
+                candidates += ResolvedStream(url, mime, bps, TV_SAMSUNG_UA, durMs, itag = itag, client = "TVHTML5") to headers
             }
             if (candidates.isEmpty()) {
                 Log.w(TAG, "[TVHTML5] empty candidates vid=$videoId rawAudio=${rawAudio.size} err=$lastDecodeErr")
@@ -276,16 +285,33 @@ object NewPipeStreamResolver {
             if (code == 200 || code == 206) {
                 StreamHeadersRegistry.register(stream.url, hdrs)
                 Log.i(TAG, "[TVHTML5] VERIFIED vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
+                Log.i("MochyStream", "verified client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
                 verified += stream
                 if (verified.size >= 3) break
             } else {
                 Log.w(TAG, "[TVHTML5] rejected vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
+                Log.w("MochyStream", "rejected client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
             }
         }
         verified
     }
 
-    private suspend fun resolveViaNewPipeExtractor(videoId: String): List<ResolvedStream> = coroutineScope {
+    private suspend fun resolveViaNewPipeExtractor(videoId: String): List<ResolvedStream> {
+        var attempt = 0
+        while (true) {
+            val (verified, probeCodes) = resolveViaNewPipeExtractorOnce(videoId)
+            if (verified.isNotEmpty()) return verified
+            if (StreamRecovery.shouldRetryTransientProbe403(attempt, probeCodes, maxRetries = 1)) {
+                attempt++
+                Log.w("MochyStream", "retry reason=transient-403 client=NewPipe vid=$videoId attempt=$attempt/1")
+                delay(350L)
+                continue
+            }
+            return emptyList()
+        }
+    }
+
+    private suspend fun resolveViaNewPipeExtractorOnce(videoId: String): Pair<List<ResolvedStream>, List<Int>> = coroutineScope {
         val candidates = mutableListOf<Pair<ResolvedStream, StreamHttpHeaders>>()
         val group = ConnectionGroup()
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
@@ -322,8 +348,22 @@ object NewPipeStreamResolver {
                 val mime = stream.format?.mimeType.orEmpty().ifEmpty { "audio/webm" }
                 val candidateUrl = stream.content
                 val hdrs = headersForUrlClient(candidateUrl)
+                val urlClient = extractUrlClient(candidateUrl).ifEmpty { "WEB" }
                 val bps = (stream.averageBitrate.coerceAtLeast(0)) * 1000
-                candidates += ResolvedStream(candidateUrl, mime, bps, hdrs.userAgent, durMs) to hdrs
+                val clen = Regex("""[?&]clen=(\d+)""").find(candidateUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                Log.i(
+                    "MochyStream",
+                    "candidate client=NewPipe/$urlClient vid=$videoId itag=${stream.itag} avgKbps=${bps / 1000} clen=$clen",
+                )
+                candidates += ResolvedStream(
+                    url = candidateUrl,
+                    mimeType = mime,
+                    bitrateBps = bps,
+                    userAgent = hdrs.userAgent,
+                    durationMs = durMs,
+                    itag = stream.itag,
+                    client = "NewPipe/$urlClient",
+                ) to hdrs
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -335,7 +375,7 @@ object NewPipeStreamResolver {
         }
 
         currentCoroutineContext().ensureActive()
-        if (candidates.isEmpty()) return@coroutineScope emptyList()
+        if (candidates.isEmpty()) return@coroutineScope emptyList<ResolvedStream>() to emptyList()
         val probed = candidates.map { (stream, hdrs) ->
             async(Dispatchers.IO) {
                 Triple(stream, hdrs, probePlayableCode(stream.url, hdrs))
@@ -343,17 +383,20 @@ object NewPipeStreamResolver {
         }.awaitAll()
 
         val verified = mutableListOf<ResolvedStream>()
+        val probeCodes = probed.map { it.third }
         for ((stream, hdrs, code) in probed) {
             if (code == 200 || code == 206) {
                 StreamHeadersRegistry.register(stream.url, hdrs)
                 Log.i(TAG, "[NewPipe] VERIFIED vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
+                Log.i("MochyStream", "verified client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
                 verified += stream
                 if (verified.size >= 3) break
             } else {
                 Log.w(TAG, "[NewPipe] rejected vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
+                Log.w("MochyStream", "rejected client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
             }
         }
-        verified
+        verified to probeCodes
     }
 
     internal fun extractUrlClient(url: String): String =
@@ -417,14 +460,35 @@ object NewPipeStreamResolver {
                 conn?.disconnect()
             }
         }
-        if (isMobileSliceClient(urlStr)) {
+        val byte0Code = if (isMobileSliceClient(urlStr)) {
             // ANDROID/IOS mobile YouTube endpoints reject open-ended Range/unranged GET but serve bounded slices cleanly.
-            return singleProbe("bytes=0-65535")
+            singleProbe("bytes=0-65535")
+        } else {
+            val unRanged = singleProbe(null)
+            if (unRanged != 200 && unRanged != 206) return unRanged
+            currentCoroutineContext().ensureActive()
+            singleProbe("bytes=0-")
         }
-        val unRanged = singleProbe(null)
-        if (unRanged != 200 && unRanged != 206) return unRanged
-        currentCoroutineContext().ensureActive()
-        return singleProbe("bytes=0-")
+        if (byte0Code != 200 && byte0Code != 206) return byte0Code
+
+        // Probe 1 byte past the 1 MiB cutoff (`1,048,576`) so clients like ANDROID that serve Slice #1/#2
+        // then HTTP 403 at 1 MiB are rejected immediately instead of stalling ~63 s into playback.
+        val clen = StreamRecovery.extractContentLengthFromUrl(urlStr)
+        val pastThresholdRange = StreamRecovery.buildPastThresholdProbeRange(clen)
+        if (pastThresholdRange != null) {
+            currentCoroutineContext().ensureActive()
+            val pastCode = singleProbe(pastThresholdRange)
+            val urlClient = extractUrlClient(urlStr).ifEmpty { "UNKNOWN" }
+            val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
+            Log.i(
+                "MochyStream",
+                "probe client=$urlClient itag=$itag probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode clen=$clen",
+            )
+            if (!StreamRecovery.isProbeRangePlayable(byte0Code, pastCode)) {
+                return if (pastCode in 200..299) -1 else pastCode
+            }
+        }
+        return byte0Code
     }
 
     private class SimpleHttpDownloader : Downloader() {

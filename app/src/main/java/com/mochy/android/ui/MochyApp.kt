@@ -495,6 +495,7 @@ fun MochyApp(
                                         onMoveQueueItem = viewModel::moveQueueItem,
                                         onPlayAutomixIndex = viewModel::playAutomixIndex,
                                         onPlayHistory = { list, idx -> viewModel.playTracks(list, idx) },
+                                        onPlayPlayedHistoryIndex = viewModel::jumpToPlayedHistoryIndex,
                                         onMoreTrack = { contextSheetTrack = it },
                                     )
                                 }
@@ -688,6 +689,7 @@ fun MochyApp(
                     onRemoveQueueIndex = viewModel::removeFromQueue,
                     onMoveQueueItem = viewModel::moveQueueItem,
                     onPlayAutomixIndex = viewModel::playAutomixIndex,
+                    onPlayPlayedHistoryIndex = viewModel::jumpToPlayedHistoryIndex,
                     onMoreTrack = { contextSheetTrack = it },
                 )
             }

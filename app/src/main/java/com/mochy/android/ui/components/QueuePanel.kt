@@ -79,6 +79,7 @@ import androidx.compose.ui.zIndex
 import com.mochy.android.R
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
+import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
 import com.mochy.android.ui.ArtworkBox
 import com.mochy.android.ui.MochyUiState
@@ -186,11 +187,15 @@ fun QueueContentPanel(
     onPlayHistory: (List<Track>, Int) -> Unit,
     onMoreTrack: (Track) -> Unit,
     modifier: Modifier = Modifier,
+    onPlayPlayedHistoryIndex: (Int) -> Unit = {},
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val playedHistory = state.playedHistory
+    val anchorItemIndex = if (playedHistory.isNotEmpty()) playedHistory.size + 1 else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = anchorItemIndex)
+    var didInitialAnchor by remember { mutableStateOf(false) }
 
     val baseQueueOffset = (state.queueIndex + 1).coerceAtLeast(0)
     val upNextItems = state.queue.drop(baseQueueOffset)
@@ -199,11 +204,28 @@ fun QueueContentPanel(
 
     // Stable per-occurrence keys so duplicate songs never collide during drags or animations.
     val upNextKeys = remember(upNextItems) {
-        val seen = HashMap<Long, Int>(upNextItems.size)
+        val seen = HashMap<String, Int>(upNextItems.size)
         upNextItems.map { t ->
-            val occ = (seen[t.id] ?: 0) + 1
-            seen[t.id] = occ
-            "upn_${t.id}_$occ"
+            val key = QueueLogic.stableTrackKey(t)
+            val occ = (seen[key] ?: 0) + 1
+            seen[key] = occ
+            "upn_${key}_$occ"
+        }
+    }
+    val playedHistoryKeys = remember(playedHistory) {
+        playedHistory.mapIndexed { idx, t -> "ph_${QueueLogic.stableTrackKey(t)}_$idx" }
+    }
+    val currentTrack = state.currentTrack
+    val activeOrPlayedKeys = remember(currentTrack, playedHistory, upNextItems) {
+        buildSet {
+            currentTrack?.let { add(QueueLogic.stableTrackKey(it)) }
+            playedHistory.forEach { add(QueueLogic.stableTrackKey(it)) }
+            upNextItems.forEach { add(QueueLogic.stableTrackKey(it)) }
+        }
+    }
+    val visibleAutomix = remember(state.automixTracks, activeOrPlayedKeys) {
+        state.automixTracks.mapIndexedNotNull { origIdx, t ->
+            if (QueueLogic.stableTrackKey(t) in activeOrPlayedKeys) null else (origIdx to t)
         }
     }
 
@@ -231,6 +253,16 @@ fun QueueContentPanel(
         dragBaseOffset = -1
         dragOffsetPx = 0f
         pointerRootY = -1f
+    }
+
+    LaunchedEffect(playedHistory.size) {
+        if (!didInitialAnchor) {
+            didInitialAnchor = true
+            return@LaunchedEffect
+        }
+        if (dragIndex < 0 && !settling) {
+            listState.scrollToItem(anchorItemIndex)
+        }
     }
 
     LaunchedEffect(upNextItems.size) {
@@ -333,8 +365,6 @@ fun QueueContentPanel(
         label = "liftedSurfaceColor",
     )
 
-    val currentTrack = state.currentTrack
-
     LazyColumn(
         state = listState,
         userScrollEnabled = dragIndex < 0,
@@ -348,8 +378,44 @@ fun QueueContentPanel(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPad),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // Chronological session playedHistory stacked above current / Up Next (scroll UP to reveal).
+        if (playedHistory.isNotEmpty()) {
+            item(key = "queue_played_history_header", contentType = "header") {
+                Text(
+                    text = "Played (${playedHistory.size})",
+                    color = Color.White.copy(alpha = 0.56f),
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                )
+            }
+            itemsIndexed(
+                items = playedHistory,
+                key = { idx, _ -> playedHistoryKeys[idx] },
+                contentType = { _, _ -> "played_row" },
+            ) { idx, item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { alpha = 0.58f },
+                ) {
+                    TrackRow(
+                        track = item,
+                        isCurrent = false,
+                        onMore = { onMoreTrack(item) },
+                        onClick = {
+                            if (dragIndex < 0) {
+                                onPlayPlayedHistoryIndex(idx)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
         // Control pill row (Shuffle, Repeat, Automix ∞, Clear)
-        item(key = "queue_controls") {
+        item(key = "queue_controls", contentType = "controls") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -378,7 +444,7 @@ fun QueueContentPanel(
 
         // Pinned NOW PLAYING glass card (top-level Queue tab)
         if (showNowPlayingCard && currentTrack != null) {
-            item(key = "queue_now_playing_card") {
+            item(key = "queue_now_playing_card", contentType = "now_playing") {
                 Column(
                     modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -464,7 +530,7 @@ fun QueueContentPanel(
 
         // Empty state when nothing is playing or queued
         if (currentTrack == null && upNextItems.isEmpty() && state.automixTracks.isEmpty() && state.history.isEmpty()) {
-            item(key = "queue_empty_card") {
+            item(key = "queue_empty_card", contentType = "empty_card") {
                 LiquidGlassSurface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -498,7 +564,7 @@ fun QueueContentPanel(
         }
 
         // Continue Playing / Up Next
-        item(key = "queue_up_next_header") {
+        item(key = "queue_up_next_header", contentType = "header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -525,7 +591,7 @@ fun QueueContentPanel(
         }
 
         if (upNextItems.isEmpty()) {
-            item(key = "queue_up_next_empty") {
+            item(key = "queue_up_next_empty", contentType = "empty_text") {
                 Text(
                     text = "No songs queued. Use ••• → Play Next or Add Queue to stack tracks ahead of Automix.",
                     color = Color.White.copy(alpha = 0.56f),
@@ -534,7 +600,11 @@ fun QueueContentPanel(
                 )
             }
         } else {
-            itemsIndexed(upNextItems, key = { idx, _ -> upNextKeys[idx] }) { offset, item ->
+            itemsIndexed(
+                items = upNextItems,
+                key = { idx, _ -> upNextKeys[idx] },
+                contentType = { _, _ -> "up_next_row" },
+            ) { offset, item ->
                 val occKey = upNextKeys[offset]
                 val latestOffset by rememberUpdatedState(offset)
                 val isDragged = dragIndex == offset
@@ -581,11 +651,6 @@ fun QueueContentPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .zIndex(if (isDragged) 20f else 0f)
-                        .animateItem(
-                            fadeInSpec = tween(200),
-                            fadeOutSpec = tween(180),
-                            placementSpec = null,
-                        )
                         .onSizeChanged { size ->
                             if (size.height > 0) itemHeightPx = size.height.toFloat()
                         }
@@ -699,7 +764,7 @@ fun QueueContentPanel(
         }
 
         // Infinite Automix (∞)
-        item(key = "queue_automix_header") {
+        item(key = "queue_automix_header", contentType = "header") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -723,8 +788,8 @@ fun QueueContentPanel(
             }
         }
 
-        if (state.automixLoading && state.automixTracks.isEmpty()) {
-            item(key = "queue_automix_loading") {
+        if (state.automixLoading && visibleAutomix.isEmpty()) {
+            item(key = "queue_automix_loading", contentType = "loading") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -739,19 +804,23 @@ fun QueueContentPanel(
                 }
             }
         } else {
-            itemsIndexed(state.automixTracks, key = { i, t -> "am_${t.ytVideoId}_${t.id}_$i" }) { idx, item ->
+            itemsIndexed(
+                items = visibleAutomix,
+                key = { _, (origIdx, t) -> "am_${QueueLogic.stableTrackKey(t)}_$origIdx" },
+                contentType = { _, _ -> "automix_row" },
+            ) { _, (origIdx, item) ->
                 TrackRow(
                     track = item,
                     isCurrent = false,
                     onMore = { onMoreTrack(item) },
-                    onClick = { onPlayAutomixIndex(idx) },
+                    onClick = { onPlayAutomixIndex(origIdx) },
                 )
             }
         }
 
         // Recently played History
         if (state.history.isNotEmpty()) {
-            item(key = "queue_history_header") {
+            item(key = "queue_history_header", contentType = "header") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -777,7 +846,11 @@ fun QueueContentPanel(
                     )
                 }
             }
-            itemsIndexed(state.history.take(10), key = { i, t -> "qh_${t.id}_$i" }) { idx, item ->
+            itemsIndexed(
+                items = state.history.take(10),
+                key = { i, t -> "qh_${QueueLogic.stableTrackKey(t)}_$i" },
+                contentType = { _, _ -> "recent_history_row" },
+            ) { idx, item ->
                 TrackRow(
                     track = item,
                     isCurrent = false,

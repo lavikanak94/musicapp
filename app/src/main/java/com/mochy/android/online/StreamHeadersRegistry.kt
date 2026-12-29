@@ -12,8 +12,8 @@ data class StreamHttpHeaders(
  */
 object StreamHeadersRegistry {
     private val byUrl = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<String, StreamHttpHeaders>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamHttpHeaders>?): Boolean = size > 48
+        object : LinkedHashMap<String, StreamHttpHeaders>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamHttpHeaders>?): Boolean = size > 96
         },
     )
 

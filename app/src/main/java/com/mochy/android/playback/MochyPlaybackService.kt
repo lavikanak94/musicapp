@@ -5,11 +5,15 @@ import android.content.Intent
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import java.util.concurrent.CopyOnWriteArraySet
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
@@ -108,15 +112,15 @@ private class MochyLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(2) {
         val ex = loadErrorInfo.exception
         val httpCode = (ex as? HttpDataSource.InvalidResponseCodeException)?.responseCode
         if (httpCode != null && StreamRecovery.shouldFailFastOnHttpStatus(httpCode)) {
-            Log.w("Mochy", "[stream-io] fail-fast http=$httpCode err=${ex.javaClass.simpleName}")
+            Log.w("MochyStream", "policy fail-fast http=$httpCode err=${ex.javaClass.simpleName}: ${ex.message}")
             return C.TIME_UNSET
         }
         val delay = StreamRecovery.transientRetryDelayMs(loadErrorInfo.errorCount, maxRetries = 2)
         if (delay < 0L) {
-            Log.w("Mochy", "[stream-io] retry exhausted count=${loadErrorInfo.errorCount} err=${ex.javaClass.simpleName}: ${ex.message}")
+            Log.w("MochyStream", "policy retry-exhausted count=${loadErrorInfo.errorCount} http=${httpCode ?: -1} err=${ex.javaClass.simpleName}: ${ex.message}")
             return C.TIME_UNSET
         }
-        Log.w("Mochy", "[stream-io] retry #${loadErrorInfo.errorCount} in ${delay}ms err=${ex.javaClass.simpleName}: ${ex.message}")
+        Log.w("MochyStream", "policy retry=#${loadErrorInfo.errorCount} delayMs=$delay http=${httpCode ?: -1} err=${ex.javaClass.simpleName}: ${ex.message}")
         return delay
     }
 }
@@ -168,11 +172,7 @@ private class PerUrlHeadersDataSource : DataSource {
         if (endPos != C.LENGTH_UNSET.toLong() && curPos >= endPos) return false
         val factory = httpFactory ?: return false
         val uri = baseUri ?: return false
-        val chunkLen = if (endPos != C.LENGTH_UNSET.toLong()) {
-            minOf(activeChunkBytes, endPos - curPos)
-        } else {
-            activeChunkBytes
-        }
+        val chunkLen = StreamRecovery.computeChunkSliceLength(curPos, endPos, activeChunkBytes)
         if (chunkLen <= 0L) return false
         val ds = factory.createDataSource()
         listeners.forEach { ds.addTransferListener(it) }
@@ -181,14 +181,27 @@ private class PerUrlHeadersDataSource : DataSource {
             .setPosition(curPos)
             .setLength(chunkLen)
             .build()
+        val urlStr = uri.toString()
+        val t0 = android.os.SystemClock.elapsedRealtime()
         val opened = ds.open(sliceSpec)
+        val elapsed = android.os.SystemClock.elapsedRealtime() - t0
         delegate = ds
         if (endPos == C.LENGTH_UNSET.toLong()) {
-            val total = extractTotalLength(uri.toString(), ds.responseHeaders)
+            val total = extractTotalLength(urlStr, ds.responseHeaders)
             if (total > 0L) endPos = total
         }
+        val contentRange = ds.responseHeaders.entries
+            .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+            ?.value?.firstOrNull().orEmpty()
+        val client = NewPipeStreamResolver.extractUrlClient(urlStr).ifEmpty { "UNKNOWN" }
+        val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
+        Log.i(
+            "MochyStream",
+            "slice open client=$client itag=$itag curPos=$curPos chunkLen=$chunkLen opened=$opened endPos=$endPos contentRange='$contentRange' elapsedMs=$elapsed",
+        )
         // Guard against servers ignoring Range on a mid-stream reopen (only trust Content-Range for curPos > 0).
         if (curPos > 0L && extractContentRangeTotal(ds.responseHeaders) == null) {
+            Log.w("MochyStream", "slice range-ignored client=$client itag=$itag curPos=$curPos endPos=$endPos")
             try { ds.close() } catch (_: Throwable) {}
             delegate = null
             throw IOException("Range request ignored on reopen at pos=$curPos")
@@ -239,6 +252,9 @@ private class PerUrlHeadersDataSource : DataSource {
         // If a non-mobile client returned 200 OK without Content-Range, stay on this open stream without slicing.
         val firstDs = delegate
         if (!isMobileClient && firstDs != null && extractContentRangeTotal(firstDs.responseHeaders) == null) {
+            val client = NewPipeStreamResolver.extractUrlClient(url).ifEmpty { "UNKNOWN" }
+            val itag = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.getOrNull(1).orEmpty()
+            Log.i("MochyStream", "open non-sliced 200 client=$client itag=$itag endPos=$endPos")
             chunkedMode = false
         }
         return if (endPos != C.LENGTH_UNSET.toLong()) {
@@ -269,9 +285,10 @@ private class PerUrlHeadersDataSource : DataSource {
                 }
                 if (chunkRetries < MAX_CHUNK_RETRIES) {
                     chunkRetries++
-                    Log.w("Mochy", "[stream-io] slice reopen retry $chunkRetries/$MAX_CHUNK_RETRIES at $curPos/$endPos err=${io.javaClass.simpleName}")
+                    Log.w("MochyStream", "slice reopen-retry $chunkRetries/$MAX_CHUNK_RETRIES curPos=$curPos endPos=$endPos http=${httpCode ?: -1} err=${io.javaClass.simpleName}: ${io.message}")
                     continue
                 }
+                Log.w("MochyStream", "slice reopen-fail curPos=$curPos endPos=$endPos http=${httpCode ?: -1} err=${io.javaClass.simpleName}: ${io.message}")
                 throw io
             }
             val maxRead = if (sliceRemaining > 0L) minOf(length.toLong(), sliceRemaining).toInt() else length
@@ -280,11 +297,12 @@ private class PerUrlHeadersDataSource : DataSource {
             } catch (io: IOException) {
                 val httpCode = (io as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                 if (httpCode != null && StreamRecovery.shouldFailFastOnHttpStatus(httpCode)) {
+                    Log.w("MochyStream", "slice read-failfast http=$httpCode curPos=$curPos endPos=$endPos")
                     throw io
                 }
                 if (chunkRetries < MAX_CHUNK_RETRIES) {
                     chunkRetries++
-                    Log.w("Mochy", "[stream-io] slice read retry $chunkRetries/$MAX_CHUNK_RETRIES at $curPos/$endPos err=${io.javaClass.simpleName}")
+                    Log.w("MochyStream", "slice read-retry $chunkRetries/$MAX_CHUNK_RETRIES curPos=$curPos endPos=$endPos http=${httpCode ?: -1} err=${io.javaClass.simpleName}: ${io.message}")
                     try { delegate?.close() } catch (_: Throwable) {}
                     delegate = null
                     continue
@@ -301,8 +319,12 @@ private class PerUrlHeadersDataSource : DataSource {
             if (endPos != C.LENGTH_UNSET.toLong() && curPos >= endPos) {
                 return C.RESULT_END_OF_INPUT
             }
-            if (chunkRetries >= MAX_CHUNK_RETRIES && sliceRemaining > 0L) {
-                throw IOException("Premature EOF at $curPos/$endPos (sliceRemaining=$sliceRemaining)")
+            if (sliceRemaining > 0L) {
+                chunkRetries++
+                Log.w("MochyStream", "slice premature-eof retry=$chunkRetries/$MAX_CHUNK_RETRIES curPos=$curPos endPos=$endPos sliceRemaining=$sliceRemaining")
+                if (chunkRetries >= MAX_CHUNK_RETRIES) {
+                    throw IOException("Premature EOF at $curPos/$endPos (sliceRemaining=$sliceRemaining)")
+                }
             }
         }
     }
@@ -322,9 +344,157 @@ private class PerUrlHeadersDataSource : DataSource {
     }
 }
 
+/**
+ * Same-process transport bridge routing MediaSession / notification / Bluetooth Previous & Next
+ * commands through [com.mochy.android.ui.MochyViewModel]'s playedHistory/upcomingQueue logic.
+ */
+object PlaybackTransportBridge {
+    class HandlerCallbacks(
+        val hasCurrent: () -> Boolean,
+        val hasPrevious: () -> Boolean,
+        val hasNext: () -> Boolean,
+        val onPrevious: () -> Unit,
+        val onNext: () -> Unit,
+    )
+
+    @Volatile
+    var callbacks: HandlerCallbacks? = null
+        private set
+
+    @Volatile
+    private var commandsChangedListener: (() -> Unit)? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun register(cb: HandlerCallbacks) {
+        callbacks = cb
+        notifyCommandsChanged()
+    }
+
+    fun unregister(cb: HandlerCallbacks) {
+        if (callbacks === cb) {
+            callbacks = null
+            notifyCommandsChanged()
+        }
+    }
+
+    fun setCommandsChangedListener(listener: (() -> Unit)?) {
+        commandsChangedListener = listener
+    }
+
+    fun notifyCommandsChanged() {
+        val listener = commandsChangedListener ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener()
+        } else {
+            mainHandler.post(listener)
+        }
+    }
+}
+
+@UnstableApi
+private class HistoryForwardingPlayer(exo: ExoPlayer) : ForwardingPlayer(exo) {
+    private val listeners = CopyOnWriteArraySet<Player.Listener>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun dispatchAvailableCommandsChanged() {
+        val cmds = availableCommands
+        listeners.forEach { it.onAvailableCommandsChanged(cmds) }
+    }
+
+    override fun addListener(listener: Player.Listener) {
+        listeners.add(listener)
+        super.addListener(listener)
+    }
+
+    override fun removeListener(listener: Player.Listener) {
+        listeners.remove(listener)
+        super.removeListener(listener)
+    }
+
+    override fun getAvailableCommands(): Player.Commands {
+        val cb = PlaybackTransportBridge.callbacks ?: return super.getAvailableCommands()
+        val builder = super.getAvailableCommands().buildUpon()
+        if (cb.hasCurrent() || cb.hasPrevious()) {
+            builder.add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            builder.add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+        }
+        if (cb.hasNext()) {
+            builder.add(Player.COMMAND_SEEK_TO_NEXT)
+            builder.add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        }
+        return builder.build()
+    }
+
+    override fun isCommandAvailable(command: Int): Boolean {
+        val cb = PlaybackTransportBridge.callbacks
+        if (cb != null) {
+            when (command) {
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> if (cb.hasCurrent() || cb.hasPrevious()) return true
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> if (cb.hasNext()) return true
+            }
+        }
+        return super.isCommandAvailable(command)
+    }
+
+    override fun hasPreviousMediaItem(): Boolean {
+        val cb = PlaybackTransportBridge.callbacks
+        return super.hasPreviousMediaItem() || (cb?.hasPrevious() == true)
+    }
+
+    override fun hasNextMediaItem(): Boolean {
+        val cb = PlaybackTransportBridge.callbacks
+        return super.hasNextMediaItem() || (cb?.hasNext() == true)
+    }
+
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) action()
+        else mainHandler.post(action)
+    }
+
+    override fun seekToPrevious() {
+        val cb = PlaybackTransportBridge.callbacks
+        if (cb != null) {
+            runOnMain(cb.onPrevious)
+        } else {
+            super.seekToPrevious()
+        }
+    }
+
+    override fun seekToPreviousMediaItem() {
+        val cb = PlaybackTransportBridge.callbacks
+        if (cb != null) {
+            runOnMain(cb.onPrevious)
+        } else {
+            super.seekToPreviousMediaItem()
+        }
+    }
+
+    override fun seekToNext() {
+        val cb = PlaybackTransportBridge.callbacks
+        if (cb != null) {
+            runOnMain(cb.onNext)
+        } else {
+            super.seekToNext()
+        }
+    }
+
+    override fun seekToNextMediaItem() {
+        val cb = PlaybackTransportBridge.callbacks
+        if (cb != null) {
+            runOnMain(cb.onNext)
+        } else {
+            super.seekToNextMediaItem()
+        }
+    }
+}
+
 @UnstableApi
 class MochyPlaybackService : MediaSessionService() {
     private var player: ExoPlayer? = null
+    private var sessionPlayer: HistoryForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
     private val audioSessionListener = object : Player.Listener {
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -372,7 +542,13 @@ class MochyPlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        mediaSession = MediaSession.Builder(this, exo)
+        val forwarding = HistoryForwardingPlayer(exo)
+        sessionPlayer = forwarding
+        PlaybackTransportBridge.setCommandsChangedListener {
+            forwarding.dispatchAvailableCommandsChanged()
+        }
+
+        mediaSession = MediaSession.Builder(this, forwarding)
             .setSessionActivity(openAppIntent)
             .build()
     }
@@ -389,14 +565,16 @@ class MochyPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlaybackTransportBridge.setCommandsChangedListener(null)
         player?.removeListener(audioSessionListener)
         AudioDspBridge.release()
         mediaSession?.run {
-            player.release()
             release()
             mediaSession = null
         }
+        player?.release()
         player = null
+        sessionPlayer = null
         super.onDestroy()
     }
 }

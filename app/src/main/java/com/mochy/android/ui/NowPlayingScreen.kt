@@ -128,6 +128,7 @@ internal fun NowPlayingScreen(
     onMoveQueueItem: (Int, Int) -> Unit,
     onPlayAutomixIndex: (Int) -> Unit,
     onMoreTrack: (Track) -> Unit,
+    onPlayPlayedHistoryIndex: (Int) -> Unit = {},
 ) {
     val isMorphed = activePage == "lyrics" || activePage == "queue"
     var lastMorphedPage by remember { mutableStateOf("lyrics") }
@@ -556,6 +557,7 @@ internal fun NowPlayingScreen(
                                     onMoveQueueItem = onMoveQueueItem,
                                     onPlayAutomixIndex = onPlayAutomixIndex,
                                     onPlayHistory = onPlayHistory,
+                                    onPlayPlayedHistoryIndex = onPlayPlayedHistoryIndex,
                                     onMoreTrack = onMoreTrack,
                                     modifier = Modifier
                                         .fillMaxSize()
