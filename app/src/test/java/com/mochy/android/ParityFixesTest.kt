@@ -17,6 +17,7 @@ import com.mochy.android.lyrics.computeInterludes
 import com.mochy.android.lyrics.computeLyricsLayoutMetrics
 import com.mochy.android.lyrics.computeSyllableSweep
 import com.mochy.android.lyrics.desktopLineTargetOpacity
+import com.mochy.android.lyrics.hasUsableLyrics
 import com.mochy.android.lyrics.interludeStateAt
 import com.mochy.android.lyrics.isBackgroundRowHot
 import com.mochy.android.lyrics.pairTrailingOrphanGroups
@@ -35,6 +36,10 @@ import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.ui.BackAction
 import com.mochy.android.ui.BackNavSnapshot
+import com.mochy.android.ui.LyricsPageState
+import com.mochy.android.ui.onLyricsButtonTap
+import com.mochy.android.ui.onQueueButtonTap
+import com.mochy.android.ui.onTrackOrLyricsChanged
 import com.mochy.android.ui.components.SyllableVisualState
 import com.mochy.android.ui.components.computeAndroidTopAnchorOffsetPx
 import com.mochy.android.ui.components.computeAudioLeadMs
@@ -1511,5 +1516,88 @@ class ParityFixesTest {
         assertEquals(400L, StreamRecovery.transientRetryDelayMs(1))
         assertEquals(1_000L, StreamRecovery.transientRetryDelayMs(2))
         assertEquals(-1L, StreamRecovery.transientRetryDelayMs(3))
+    }
+
+    @Test
+    fun hasUsableLyricsRejectsNullBlankAndEmptyLines() {
+        assertFalse(hasUsableLyrics(null))
+        assertFalse(hasUsableLyrics(ParsedLyrics(emptyList(), isSynced = false, isWordSynced = false)))
+        assertFalse(hasUsableLyrics(ParsedLyrics(listOf(LyricLine(0L, text = "null")), isSynced = false, isWordSynced = false)))
+        assertFalse(hasUsableLyrics(ParsedLyrics(listOf(LyricLine(0L, text = "  NULL  ")), isSynced = false, isWordSynced = false)))
+        assertFalse(hasUsableLyrics(ParsedLyrics(listOf(LyricLine(0L, text = "   ")), isSynced = false, isWordSynced = false)))
+        assertTrue(LrcParser.parse("null").lines.isEmpty())
+        assertTrue(LrcParser.parse("  NULL\n   ").lines.isEmpty())
+        assertTrue(hasUsableLyrics(ParsedLyrics(listOf(LyricLine(0L, text = "Hello world")), isSynced = false, isWordSynced = false)))
+        assertTrue(hasUsableLyrics(ParsedLyrics(listOf(LyricLine(0L, text = "null", backgroundText = "Ooh")), isSynced = false, isWordSynced = false)))
+    }
+
+    @Test
+    fun lyricsArmedStateTransitionsCoverAllCases() {
+        // 1) No-lyrics track, armed OFF -> tap Lyrics -> armed ON, stays Artwork.
+        assertEquals(
+            LyricsPageState(page = "artwork", lyricsArmed = true),
+            onLyricsButtonTap(currentPage = "artwork", lyricsArmed = false, hasUsableLyrics = false, isLoading = false),
+        )
+        // 2) No-lyrics track, armed ON -> tap Lyrics -> armed OFF, stays Artwork.
+        assertEquals(
+            LyricsPageState(page = "artwork", lyricsArmed = false),
+            onLyricsButtonTap(currentPage = "artwork", lyricsArmed = true, hasUsableLyrics = false, isLoading = false),
+        )
+        // 3) No-lyrics track, armed ON -> track changes to lyrics track -> auto-opens Lyrics.
+        assertEquals(
+            "lyrics",
+            onTrackOrLyricsChanged(currentPage = "artwork", lyricsArmed = true, hasUsableLyrics = true, isLoading = false),
+        )
+        // 4) No-lyrics track, armed OFF -> track changes to lyrics track -> stays Artwork.
+        assertEquals(
+            "artwork",
+            onTrackOrLyricsChanged(currentPage = "artwork", lyricsArmed = false, hasUsableLyrics = true, isLoading = false),
+        )
+        // 5) Lyrics track, armed ON, on Lyrics -> track changes to no-lyrics track -> returns to Artwork (armed stays ON).
+        assertEquals(
+            "artwork",
+            onTrackOrLyricsChanged(currentPage = "lyrics", lyricsArmed = true, hasUsableLyrics = false, isLoading = false),
+        )
+        // 6) Queue open, armed ON -> track changes to lyrics track AND no-lyrics track -> stays Queue both times.
+        assertEquals(
+            "queue",
+            onTrackOrLyricsChanged(currentPage = "queue", lyricsArmed = true, hasUsableLyrics = true, isLoading = false),
+        )
+        assertEquals(
+            "queue",
+            onTrackOrLyricsChanged(currentPage = "queue", lyricsArmed = true, hasUsableLyrics = false, isLoading = false),
+        )
+        // 7) Queue open, no-lyrics track -> tap Lyrics -> toggles armed ON/OFF, stays Queue.
+        assertEquals(
+            LyricsPageState(page = "queue", lyricsArmed = true),
+            onLyricsButtonTap(currentPage = "queue", lyricsArmed = false, hasUsableLyrics = false, isLoading = false),
+        )
+        assertEquals(
+            LyricsPageState(page = "queue", lyricsArmed = false),
+            onLyricsButtonTap(currentPage = "queue", lyricsArmed = true, hasUsableLyrics = false, isLoading = false),
+        )
+        // 8) Leaving Queue when armed ON + lyrics track -> Lyrics; no-lyrics track -> Artwork (armed intact).
+        assertEquals(
+            LyricsPageState(page = "lyrics", lyricsArmed = true),
+            onQueueButtonTap(currentPage = "queue", lyricsArmed = true, hasUsableLyrics = true),
+        )
+        assertEquals(
+            LyricsPageState(page = "artwork", lyricsArmed = true),
+            onQueueButtonTap(currentPage = "queue", lyricsArmed = true, hasUsableLyrics = false),
+        )
+        // 10) Normal lyrics -> lyrics skip while isLoading == true -> stays on Lyrics (no flash to Artwork).
+        assertEquals(
+            "lyrics",
+            onTrackOrLyricsChanged(currentPage = "lyrics", lyricsArmed = true, hasUsableLyrics = false, isLoading = true),
+        )
+        // Also: Artwork stays Artwork while loading (no blank flash), and exiting Lyrics disarms.
+        assertEquals(
+            "artwork",
+            onTrackOrLyricsChanged(currentPage = "artwork", lyricsArmed = true, hasUsableLyrics = false, isLoading = true),
+        )
+        assertEquals(
+            LyricsPageState(page = "artwork", lyricsArmed = false),
+            onLyricsButtonTap(currentPage = "lyrics", lyricsArmed = true, hasUsableLyrics = true, isLoading = false),
+        )
     }
 }

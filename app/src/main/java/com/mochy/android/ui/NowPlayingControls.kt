@@ -94,6 +94,7 @@ internal fun NowPlayingTransportBlock(
     state: MochyUiState,
     positionMsFlow: StateFlow<Long>,
     activePage: String,
+    lyricsArmed: Boolean = activePage == "lyrics",
     isLyricsMorphedContext: Boolean,
     morphProgressProvider: () -> Float,
     onSeek: (Long) -> Unit,
@@ -104,6 +105,8 @@ internal fun NowPlayingTransportBlock(
     onNext: () -> Unit,
     onCycleRepeat: () -> Unit,
     onPageChange: (String) -> Unit,
+    onLyricsTap: () -> Unit = { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") },
+    onQueueTap: () -> Unit = { onPageChange(if (activePage == "queue") "artwork" else "queue") },
 ) {
     AppleScrubber(positionMsFlow = positionMsFlow, durationMs = state.durationMs, onSeek = onSeek)
     TimeLabelsRow(
@@ -184,14 +187,14 @@ internal fun NowPlayingTransportBlock(
                 .align(Alignment.CenterStart)
                 .size(width = 38.dp, height = 34.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (activePage == "lyrics") Color.White.copy(alpha = 0.20f) else Color.Transparent)
-                .clickable { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") },
+                .background(if (lyricsArmed) Color.White.copy(alpha = 0.20f) else Color.Transparent)
+                .clickable(onClick = onLyricsTap),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 painterResource(R.drawable.ic_lyrics),
                 contentDescription = "Lyrics",
-                tint = if (activePage == "lyrics") Color.White else Color.White.copy(alpha = 0.56f),
+                tint = if (lyricsArmed) Color.White else Color.White.copy(alpha = 0.56f),
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -252,7 +255,7 @@ internal fun NowPlayingTransportBlock(
                 .size(width = 38.dp, height = 34.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(if (activePage == "queue") Color.White.copy(alpha = 0.20f) else Color.Transparent)
-                .clickable { onPageChange(if (activePage == "queue") "artwork" else "queue") },
+                .clickable(onClick = onQueueTap),
             contentAlignment = Alignment.Center,
         ) {
             Icon(

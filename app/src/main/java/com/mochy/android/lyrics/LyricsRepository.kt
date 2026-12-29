@@ -66,6 +66,12 @@ object LyricsRepository {
         db = database
     }
 
+    private fun JSONObject.optNonNullString(key: String): String {
+        if (isNull(key)) return ""
+        val v = optString(key, "").trim()
+        return if (v.equals("null", ignoreCase = true)) "" else v
+    }
+
     private fun cleanQueryTitle(raw: String): String =
         raw.replace(Regex("""\s*[\(\[]\s*(?:feat\.?|ft\.?|official\s+(?:music\s+)?(?:video|audio|lyric\s*video)|lyrics?|audio|hd|4k|visualizer|explicit|clean)\b[^\)\]]*[\)\]]""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\s+(?:feat\.?|ft\.?)\s+[^-\(|•]+$""", RegexOption.IGNORE_CASE), "")
@@ -175,7 +181,7 @@ object LyricsRepository {
         val candidatesKeys = cacheKeyCandidates(track)
         if (!bypassCache) {
             for (k in candidatesKeys) {
-                memoryCache[k]?.let {
+                memoryCache[k]?.takeIf { hasUsableLyrics(it) }?.let {
                     if (k != key) memoryCache[key] = it
                     return@withContext it
                 }
@@ -187,10 +193,11 @@ object LyricsRepository {
                             Log.i(TAG, "Lyrics 7-day miss cache hit for \"${track.title}\"")
                             return@withContext null
                         }
-                    } else if (cached.lyrics != null && cached.lyrics.lines.isNotEmpty()) {
-                        memoryCache[key] = cached.lyrics
-                        Log.i(TAG, "Lyrics SQLite hit key=\"$k\" source=\"${cached.lyrics.source}\" lines=${cached.lyrics.lines.size}")
-                        return@withContext cached.lyrics
+                    } else if (hasUsableLyrics(cached.lyrics)) {
+                        val validLyrics = cached.lyrics!!
+                        memoryCache[key] = validLyrics
+                        Log.i(TAG, "Lyrics SQLite hit key=\"$k\" source=\"${validLyrics.source}\" lines=${validLyrics.lines.size}")
+                        return@withContext validLyrics
                     }
                 }
             }
@@ -207,7 +214,7 @@ object LyricsRepository {
 
         val candidates = coroutineScope {
             val cachedUnisonFallback = if (!bypassCache) {
-                candidatesKeys.firstNotNullOfOrNull { k -> memoryCache[k]?.takeIf { it.lines.isNotEmpty() } }
+                candidatesKeys.firstNotNullOfOrNull { k -> memoryCache[k]?.takeIf { hasUsableLyrics(it) } }
             } else null
             // Query canonical primary endpoints in parallel; fall back to mirrors only on miss/failure
             // to keep authoritative TTML revisions consistent and avoid redundant network churn.
@@ -255,7 +262,7 @@ object LyricsRepository {
     }
 
     fun rankScore(parsed: ParsedLyrics): Int {
-        if (parsed.lines.isEmpty()) return 0
+        if (!hasUsableLyrics(parsed)) return 0
         if (!parsed.isSynced) return 100
         if (!parsed.isWordSynced) {
             var s = 600
@@ -318,17 +325,16 @@ object LyricsRepository {
         val raw = if (trimmed.startsWith("{")) {
             val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
             val data = obj.optJSONObject("data")
-            (data?.optString("ttml").orEmpty()
-                .ifEmpty { data?.optString("lyrics").orEmpty() }
-                .ifEmpty { obj.optString("ttml") }
-                .ifEmpty { obj.optString("lyrics") })
-                .trim()
+            (data?.optNonNullString("ttml").orEmpty()
+                .ifEmpty { data?.optNonNullString("lyrics").orEmpty() }
+                .ifEmpty { obj.optNonNullString("ttml") }
+                .ifEmpty { obj.optNonNullString("lyrics") })
         } else {
             trimmed
         }
         if (raw.isEmpty() || !raw.contains("<tt", ignoreCase = true)) return null
         val parsed = LrcParser.parseTtml(raw, source = "BetterLyrics • Apple")
-        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", raw) else null
+        return if (hasUsableLyrics(parsed)) Candidate(parsed, "raw", raw) else null
     }
 
     private suspend fun fetchUnison(
@@ -367,24 +373,21 @@ object LyricsRepository {
         val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
         if (obj.has("success") && !obj.optBoolean("success", true)) return null
         val data = obj.optJSONObject("data") ?: obj
-        val ttml = data.optString("ttml").orEmpty()
-            .ifEmpty { data.optString("lyrics").orEmpty() }
-            .ifEmpty { obj.optString("ttml") }
-            .ifEmpty { obj.optString("lyrics") }
-            .trim()
+        val ttml = data.optNonNullString("ttml")
+            .ifEmpty { data.optNonNullString("lyrics") }
+            .ifEmpty { obj.optNonNullString("ttml") }
+            .ifEmpty { obj.optNonNullString("lyrics") }
         if (ttml.isEmpty()) return null
         val sub = data.optJSONObject("submitter")
-        val curatorName = sub?.optString("displayName").orEmpty()
-            .ifEmpty { sub?.optString("username").orEmpty() }
-            .ifEmpty { data.optString("curator").orEmpty() }
-            .trim()
-        val curatorId = sub?.optString("keyId").orEmpty()
-            .ifEmpty { sub?.optString("username").orEmpty() }
+        val curatorName = sub?.optNonNullString("displayName").orEmpty()
+            .ifEmpty { sub?.optNonNullString("username").orEmpty() }
+            .ifEmpty { data.optNonNullString("curator") }
+        val curatorId = sub?.optNonNullString("keyId").orEmpty()
+            .ifEmpty { sub?.optNonNullString("username").orEmpty() }
             .ifEmpty { curatorName }
-            .trim()
         val songId = data.opt("id")?.toString()?.takeIf { it.isNotEmpty() && it != "null" }.orEmpty()
-        val syncType = data.optString("syncType").lowercase()
-        val fmt = data.optString("format").lowercase()
+        val syncType = data.optNonNullString("syncType").lowercase()
+        val fmt = data.optNonNullString("format").lowercase()
         val parsedBase = when {
             fmt == "ttml" || ttml.startsWith("<tt", ignoreCase = true) -> LrcParser.parseTtml(ttml, source = "Unison")
             syncType == "plain" || fmt == "plain" -> LrcParser.parse(ttml, source = "Unison").let {
@@ -397,7 +400,7 @@ object LyricsRepository {
             unisonSongId = songId,
             unisonCuratorId = curatorId,
         )
-        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", ttml) else null
+        return if (hasUsableLyrics(parsed)) Candidate(parsed, "raw", ttml) else null
     }
 
     private suspend fun fetchBiniLyrics(title: String, artist: String, album: String, durSec: Long): Candidate? {
@@ -414,18 +417,18 @@ object LyricsRepository {
         var ttmlUrl = ""
         if (results != null) {
             for (i in 0 until results.length()) {
-                val u = results.optJSONObject(i)?.optString("lyricsUrl").orEmpty().trim()
+                val u = results.optJSONObject(i)?.optNonNullString("lyricsUrl").orEmpty()
                 if (u.startsWith("https://")) {
                     ttmlUrl = u
                     break
                 }
             }
         }
-        if (ttmlUrl.isEmpty()) ttmlUrl = obj.optString("ttmlUrl").ifEmpty { obj.optString("url") }.trim()
-        val xml = if (ttmlUrl.startsWith("http")) httpGet(ttmlUrl)?.trim().orEmpty() else obj.optString("ttml").trim()
+        if (ttmlUrl.isEmpty()) ttmlUrl = obj.optNonNullString("ttmlUrl").ifEmpty { obj.optNonNullString("url") }
+        val xml = if (ttmlUrl.startsWith("http")) httpGet(ttmlUrl)?.trim().orEmpty() else obj.optNonNullString("ttml")
         if (xml.isEmpty() || !xml.contains("<tt", ignoreCase = true)) return null
         val parsed = LrcParser.parseTtml(xml, source = "BiniLyrics • Apple")
-        return if (parsed.lines.isNotEmpty()) Candidate(parsed, "raw", xml) else null
+        return if (hasUsableLyrics(parsed)) Candidate(parsed, "raw", xml) else null
     }
 
     private suspend fun fetchSimpMusic(videoId: String, title: String, artist: String, durSec: Long): Candidate? {
@@ -441,15 +444,15 @@ object LyricsRepository {
             val o = arr.optJSONObject(i) ?: continue
             val d = o.optInt("duration", 0)
             if (durSec > 0L && d > 0 && abs(d - durSec) > 15L) continue
-            val rich = o.optString("richSyncLyrics").trim()
+            val rich = o.optNonNullString("richSyncLyrics")
             if (rich.isNotEmpty()) {
                 val p = LrcParser.parse(rich, source = "SimpMusic")
-                if (p.lines.isNotEmpty()) return Candidate(p, "raw", rich)
+                if (hasUsableLyrics(p)) return Candidate(p, "raw", rich)
             }
-            val synced = o.optString("syncedLyrics").trim()
+            val synced = o.optNonNullString("syncedLyrics")
             if (synced.isNotEmpty()) {
                 val p = LrcParser.parse(synced, source = "SimpMusic")
-                if (p.lines.isNotEmpty()) return Candidate(p, "raw", synced)
+                if (hasUsableLyrics(p)) return Candidate(p, "raw", synced)
             }
         }
         return null
@@ -464,11 +467,17 @@ object LyricsRepository {
         }
         httpGet("https://lrclib.net/api/get?$q")?.let { body ->
             val obj = runCatching { JSONObject(body) }.getOrNull()
-            if (obj != null) {
-                val s = obj.optString("syncedLyrics").trim()
-                if (s.isNotEmpty()) return Candidate(LrcParser.parse(s, source = "LRCLIB"), "raw", s)
-                val p = obj.optString("plainLyrics").trim()
-                if (p.isNotEmpty()) return Candidate(LrcParser.parse(p, source = "LRCLIB"), "raw", p)
+            if (obj != null && !obj.optBoolean("instrumental", false)) {
+                val s = obj.optNonNullString("syncedLyrics")
+                if (s.isNotEmpty()) {
+                    val p = LrcParser.parse(s, source = "LRCLIB")
+                    if (hasUsableLyrics(p)) return Candidate(p, "raw", s)
+                }
+                val plain = obj.optNonNullString("plainLyrics")
+                if (plain.isNotEmpty()) {
+                    val p = LrcParser.parse(plain, source = "LRCLIB")
+                    if (hasUsableLyrics(p)) return Candidate(p, "raw", plain)
+                }
             }
         }
         val searchBody = httpGet("https://lrclib.net/api/search?track_name=${enc(title)}&artist_name=${enc(artist)}") ?: return null
@@ -477,11 +486,12 @@ object LyricsRepository {
         var bestScore = Int.MIN_VALUE
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val synced = obj.optString("syncedLyrics").trim()
-            val plain = obj.optString("plainLyrics").trim()
+            if (obj.optBoolean("instrumental", false)) continue
+            val synced = obj.optNonNullString("syncedLyrics")
+            val plain = obj.optNonNullString("plainLyrics")
             if (synced.isEmpty() && plain.isEmpty()) continue
-            val candTitle = obj.optString("trackName").ifEmpty { obj.optString("name") }
-            val candArtist = obj.optString("artistName")
+            val candTitle = obj.optNonNullString("trackName").ifEmpty { obj.optNonNullString("name") }
+            val candArtist = obj.optNonNullString("artistName")
             if (!isLrclibCandidateMatch(title, artist, candTitle, candArtist)) continue
             var score = if (synced.isNotEmpty()) 100 else 20
             val dur = obj.optDouble("duration", -1.0)
@@ -496,11 +506,16 @@ object LyricsRepository {
             }
         }
         return best?.let {
-            val s = it.optString("syncedLyrics").trim()
-            if (s.isNotEmpty()) Candidate(LrcParser.parse(s, source = "LRCLIB"), "raw", s)
-            else {
-                val p = it.optString("plainLyrics").trim()
-                Candidate(LrcParser.parse(p, source = "LRCLIB"), "raw", p)
+            val s = it.optNonNullString("syncedLyrics")
+            if (s.isNotEmpty()) {
+                val p = LrcParser.parse(s, source = "LRCLIB")
+                if (hasUsableLyrics(p)) Candidate(p, "raw", s) else null
+            } else {
+                val plain = it.optNonNullString("plainLyrics")
+                if (plain.isNotEmpty()) {
+                    val p = LrcParser.parse(plain, source = "LRCLIB")
+                    if (hasUsableLyrics(p)) Candidate(p, "raw", plain) else null
+                } else null
             }
         }
     }

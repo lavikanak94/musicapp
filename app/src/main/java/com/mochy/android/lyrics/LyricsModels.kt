@@ -104,6 +104,18 @@ data class ParsedLyrics(
         }
 }
 
+/** True when [text] contains real lyric content (non-blank and not literal JSON "null"). */
+fun isUsableLyricLineText(text: String): Boolean {
+    val trimmed = text.trim()
+    return trimmed.isNotEmpty() && !trimmed.equals("null", ignoreCase = true)
+}
+
+/** True when [lyrics] has at least one usable non-blank, non-"null" lyric line. */
+fun hasUsableLyrics(lyrics: ParsedLyrics?): Boolean =
+    lyrics != null && lyrics.lines.any { line ->
+        isUsableLyricLineText(line.text) || isUsableLyricLineText(line.backgroundText)
+    }
+
 data class InterludeGap(
     val afterLineIndex: Int,
     val startMs: Long,

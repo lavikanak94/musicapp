@@ -24,6 +24,7 @@ import com.mochy.android.data.SettingsStore
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.lyrics.ParsedLyrics
+import com.mochy.android.lyrics.hasUsableLyrics
 import com.mochy.android.online.AccountProfile
 import com.mochy.android.online.ArtworkLoader
 import com.mochy.android.online.LocalTrackMatcher
@@ -171,7 +172,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         onLoaded = { key, result ->
             _state.update { cur ->
                 if (trackKey(cur.currentTrack) != key) return@update cur
-                if (result != null) cur.copy(lyrics = result, lyricsLoading = false, lyricsMessage = "")
+                if (hasUsableLyrics(result)) cur.copy(lyrics = result, lyricsLoading = false, lyricsMessage = "")
                 else cur.copy(lyrics = null, lyricsLoading = false, lyricsMessage = "No lyrics for this song")
             }
         },

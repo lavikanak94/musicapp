@@ -15,7 +15,7 @@ object LrcParser {
 
     fun parse(raw: String, source: String = "LRCLIB"): ParsedLyrics {
         val text = raw.trim()
-        if (text.isEmpty()) {
+        if (!isUsableLyricLineText(text)) {
             return ParsedLyrics(emptyList(), isSynced = false, isWordSynced = false, source = source)
         }
         if (text.startsWith("{")) {
@@ -527,7 +527,7 @@ object LrcParser {
 
             val matches = lineTimeRegex.findAll(line).toList()
             if (matches.isEmpty()) {
-                plainLines += line
+                if (isUsableLyricLineText(line)) plainLines += line
                 continue
             }
 
@@ -538,6 +538,7 @@ object LrcParser {
             } else {
                 body
             }
+            if (!isUsableLyricLineText(cleanText)) continue
 
             for (m in matches) {
                 val startMs = toMillis(m.groupValues[1], m.groupValues[2], m.groupValues[3])

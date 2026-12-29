@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.mochy.android.lyrics.LrcParser
 import com.mochy.android.lyrics.ParsedLyrics
+import com.mochy.android.lyrics.hasUsableLyrics
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -340,6 +341,8 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
                     unisonCuratorId = curatorId.ifEmpty { base.unisonCuratorId },
                 )
             } else null
+            // Ignore poisoned historical cache entries containing only blank or literal "null" lyrics.
+            if (found && !hasUsableLyrics(parsed)) return null
             return CachedLyricsEntry(found = found, lyrics = parsed, offsetMs = offset, expiresAtMs = expires)
         }
     }

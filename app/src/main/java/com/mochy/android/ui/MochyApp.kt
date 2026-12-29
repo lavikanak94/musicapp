@@ -94,6 +94,7 @@ import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.SavedPlaylist
 import com.mochy.android.data.Track
+import com.mochy.android.lyrics.hasUsableLyrics
 import com.mochy.android.online.ArtworkLoader
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.YouTubeAuthManager
@@ -147,6 +148,20 @@ fun MochyApp(
 ) {
     var nowPlayingOpen by remember { mutableStateOf(false) }
     var npPage by remember { mutableStateOf("artwork") } // "artwork" | "lyrics" | "queue"
+    var lyricsArmed by remember { mutableStateOf(npPage == "lyrics") }
+    val currentTrackKey = state.currentTrack?.let { MochyDatabase.trackKey(it) }.orEmpty()
+    val hasUsableLyrics = remember(state.lyrics) { hasUsableLyrics(state.lyrics) }
+    LaunchedEffect(currentTrackKey, hasUsableLyrics, state.lyricsLoading, lyricsArmed) {
+        val resolvedPage = onTrackOrLyricsChanged(
+            currentPage = npPage,
+            lyricsArmed = lyricsArmed,
+            hasUsableLyrics = hasUsableLyrics,
+            isLoading = state.lyricsLoading,
+        )
+        if (resolvedPage != npPage) {
+            npPage = resolvedPage
+        }
+    }
     var activeTab by remember { mutableIntStateOf(0) } // 0=Home, 1=Search, 2=Library, 3=Queue, 4=Settings
     var showWebLogin by remember { mutableStateOf(false) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
@@ -213,7 +228,16 @@ fun MochyApp(
             BackAction.CLOSE_WEB_LOGIN -> showWebLogin = false
             BackAction.CLOSE_QUALITY_DIALOG -> qualityDialogOpen = false
             BackAction.CLOSE_CONTEXT_MENU -> contextSheetTrack = null
-            BackAction.CLOSE_NP_SUBPAGE -> npPage = "artwork"
+            BackAction.CLOSE_NP_SUBPAGE -> {
+                if (npPage == "lyrics") {
+                    lyricsArmed = false
+                    npPage = "artwork"
+                } else {
+                    val next = onQueueButtonTap(npPage, lyricsArmed, hasUsableLyrics)
+                    npPage = next.page
+                    lyricsArmed = next.lyricsArmed
+                }
+            }
             BackAction.CLOSE_NOW_PLAYING -> nowPlayingOpen = false
             BackAction.CLOSE_ONLINE_PLAYLIST -> viewModel.closeOnlinePlaylist()
             BackAction.CLOSE_LOCAL_PLAYLIST -> viewModel.closeLocalPlaylist()
@@ -592,6 +616,7 @@ fun MochyApp(
                     state = state,
                     positionMsFlow = positionMsFlow,
                     activePage = npPage,
+                    lyricsArmed = lyricsArmed,
                     heroProgress = heroProgress,
                     heroFlyActive = heroFlyActive,
                     isLiked = isLiked,
@@ -611,7 +636,31 @@ fun MochyApp(
                             compactArtRect = local
                         }
                     },
-                    onPageChange = { npPage = it },
+                    onPageChange = { target ->
+                        if (npPage == "lyrics" && target == "artwork") {
+                            lyricsArmed = false
+                        }
+                        npPage = target
+                    },
+                    onLyricsTap = {
+                        val next = onLyricsButtonTap(
+                            currentPage = npPage,
+                            lyricsArmed = lyricsArmed,
+                            hasUsableLyrics = hasUsableLyrics,
+                            isLoading = state.lyricsLoading,
+                        )
+                        npPage = next.page
+                        lyricsArmed = next.lyricsArmed
+                    },
+                    onQueueTap = {
+                        val next = onQueueButtonTap(
+                            currentPage = npPage,
+                            lyricsArmed = lyricsArmed,
+                            hasUsableLyrics = hasUsableLyrics,
+                        )
+                        npPage = next.page
+                        lyricsArmed = next.lyricsArmed
+                    },
                     onClose = {
                         closeStartRect = null
                         nowPlayingOpen = false

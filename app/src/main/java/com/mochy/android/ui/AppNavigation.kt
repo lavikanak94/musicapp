@@ -161,3 +161,52 @@ internal fun MochyBottomDock(
         )
     }
 }
+
+internal data class LyricsPageState(
+    val page: String,
+    val lyricsArmed: Boolean,
+)
+
+internal fun onLyricsButtonTap(
+    currentPage: String,
+    lyricsArmed: Boolean,
+    hasUsableLyrics: Boolean,
+    isLoading: Boolean = false,
+): LyricsPageState = when (currentPage) {
+    "queue" -> if (hasUsableLyrics) {
+        LyricsPageState(page = "lyrics", lyricsArmed = true)
+    } else {
+        LyricsPageState(page = "queue", lyricsArmed = !lyricsArmed)
+    }
+    "artwork" -> if (hasUsableLyrics) {
+        LyricsPageState(page = "lyrics", lyricsArmed = true)
+    } else {
+        LyricsPageState(page = "artwork", lyricsArmed = !lyricsArmed)
+    }
+    "lyrics" -> LyricsPageState(page = "artwork", lyricsArmed = false)
+    else -> LyricsPageState(page = currentPage, lyricsArmed = if (isLoading) !lyricsArmed else lyricsArmed)
+}
+
+internal fun onQueueButtonTap(
+    currentPage: String,
+    lyricsArmed: Boolean,
+    hasUsableLyrics: Boolean,
+): LyricsPageState = if (currentPage == "queue") {
+    val backPage = if (lyricsArmed && hasUsableLyrics) "lyrics" else "artwork"
+    LyricsPageState(page = backPage, lyricsArmed = lyricsArmed)
+} else {
+    LyricsPageState(page = "queue", lyricsArmed = lyricsArmed)
+}
+
+internal fun onTrackOrLyricsChanged(
+    currentPage: String,
+    lyricsArmed: Boolean,
+    hasUsableLyrics: Boolean,
+    isLoading: Boolean,
+): String = when {
+    currentPage == "queue" -> "queue"
+    hasUsableLyrics && lyricsArmed -> "lyrics"
+    !isLoading && !hasUsableLyrics -> "artwork"
+    !lyricsArmed -> "artwork"
+    else -> currentPage
+}

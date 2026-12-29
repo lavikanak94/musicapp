@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.R
 import com.mochy.android.data.Track
+import com.mochy.android.lyrics.hasUsableLyrics
 import com.mochy.android.ui.components.QueueContentPanel
 import com.mochy.android.ui.components.WordSweepLyricsPanel
 import com.mochy.android.ui.theme.InterFontFamily
@@ -95,6 +96,7 @@ internal fun NowPlayingScreen(
     state: MochyUiState,
     positionMsFlow: StateFlow<Long>,
     activePage: String,
+    lyricsArmed: Boolean = activePage == "lyrics",
     heroProgress: Float,
     heroFlyActive: Boolean,
     isLiked: Boolean,
@@ -103,6 +105,8 @@ internal fun NowPlayingScreen(
     onArtPositioned: (Rect) -> Unit,
     onCompactArtPositioned: (Rect) -> Unit,
     onPageChange: (String) -> Unit,
+    onLyricsTap: () -> Unit = { onPageChange(if (activePage == "lyrics") "artwork" else "lyrics") },
+    onQueueTap: () -> Unit = { onPageChange(if (activePage == "queue") "artwork" else "queue") },
     onClose: () -> Unit,
     onCloseFromDrag: (Float) -> Unit,
     onPlayPause: () -> Unit,
@@ -150,8 +154,8 @@ internal fun NowPlayingScreen(
     val density = LocalDensity.current
     val artStageSlidePx = with(density) { ((1f - stageFade) * 18.dp.toPx()) }
     val morphedStageSlidePx = with(density) { ((1f - stageFade) * 16.dp.toPx()) }
-    val hasLyricsBadge = state.lyrics != null
-    val isLyricsMorphedContext = lastMorphedPage == "lyrics" && hasLyricsBadge
+    val hasLyricsBadge = hasUsableLyrics(state.lyrics)
+    val isLyricsMorphedContext = lastMorphedPage == "lyrics" && activePage == "lyrics" && hasLyricsBadge
 
     var controlsVisible by remember(activePage, state.settings.autoHideLyricsControls) { mutableStateOf(true) }
     var controlsPokeCount by remember { mutableIntStateOf(0) }
@@ -715,6 +719,7 @@ internal fun NowPlayingScreen(
                     state = state,
                     positionMsFlow = positionMsFlow,
                     activePage = activePage,
+                    lyricsArmed = lyricsArmed,
                     isLyricsMorphedContext = isLyricsMorphedContext,
                     morphProgressProvider = { morphProgress },
                     onSeek = onSeek,
@@ -725,6 +730,8 @@ internal fun NowPlayingScreen(
                     onNext = onNext,
                     onCycleRepeat = onCycleRepeat,
                     onPageChange = onPageChange,
+                    onLyricsTap = onLyricsTap,
+                    onQueueTap = onQueueTap,
                 )
             }
         }
