@@ -29,6 +29,7 @@ import com.mochy.android.lyrics.shouldActivateWordSweep
 import com.mochy.android.lyrics.shouldRevealBackgroundVocal
 import com.mochy.android.online.LocalTrackMatcher
 import com.mochy.android.online.NewPipeStreamResolver
+import com.mochy.android.online.RecentResolvedUrlCache
 import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeAuthManager
@@ -39,6 +40,7 @@ import com.mochy.android.playback.PreloadTargetSelector
 import com.mochy.android.playback.PreloadedHeadCache
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
+import com.mochy.android.playback.shouldUseHttpEngine
 import com.mochy.android.playback.StepNextResult
 import com.mochy.android.playback.StepPreviousResult
 import com.mochy.android.ui.BackAction
@@ -2139,5 +2141,98 @@ class ParityFixesTest {
         assertEquals("VISIONOS:251", StreamRecovery.clientItagKey("VISIONOS", 251))
         assertTrue(StreamRecovery.isNegativeCacheActive(cachedUntilMs = 2_000L, nowMs = 1_999L))
         assertFalse(StreamRecovery.isNegativeCacheActive(cachedUntilMs = 2_000L, nowMs = 2_000L))
+    }
+
+    @Test
+    fun recentUrlCacheHitsAndPreservesBitrateBps() {
+        val cache = RecentResolvedUrlCache(maxEntries = 10, ttlMs = 7_200_000L)
+        val stream = ResolvedStream(
+            url = "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS&clen=3835036",
+            mimeType = "audio/webm",
+            bitrateBps = 131_000,
+            userAgent = "UA",
+            durationMs = 234_000L,
+            itag = 251,
+            client = "VISIONOS",
+        )
+        cache.put("HZbsLxL7GeM", stream, nowMs = 1_000L)
+        val hit = cache.get("HZbsLxL7GeM", nowMs = 15_000L)
+        assertNotNull(hit)
+        assertEquals(stream.url, hit!!.stream.url)
+        assertEquals(131_000, hit.stream.bitrateBps)
+        assertEquals(251, hit.stream.itag)
+        assertEquals("VISIONOS", hit.stream.client)
+        assertEquals(3_835_036L, hit.contentLength)
+        assertEquals(1_000L, hit.cachedAtMs)
+    }
+
+    @Test
+    fun recentUrlCacheEvictsOldestWhenOverMaxEntriesAndRetainsMru() {
+        val cache = RecentResolvedUrlCache(maxEntries = 3, ttlMs = 7_200_000L)
+        fun mk(id: String) = ResolvedStream(
+            url = "https://rr1.googlevideo.com/$id?clen=2000000",
+            mimeType = "audio/webm",
+            bitrateBps = 130_000,
+            userAgent = "UA",
+            itag = 251,
+            client = "VISIONOS",
+        )
+        cache.put("v1", mk("v1"), nowMs = 1L)
+        cache.put("v2", mk("v2"), nowMs = 2L)
+        cache.put("v3", mk("v3"), nowMs = 3L)
+        // Touch v1 so v2 becomes the least-recently-used entry.
+        assertNotNull(cache.get("v1", nowMs = 4L))
+        cache.put("v4", mk("v4"), nowMs = 5L)
+        assertEquals(3, cache.size())
+        assertNull(cache.get("v2", nowMs = 6L))
+        assertNotNull(cache.get("v1", nowMs = 6L))
+        assertNotNull(cache.get("v3", nowMs = 6L))
+        assertNotNull(cache.get("v4", nowMs = 6L))
+    }
+
+    @Test
+    fun recentUrlCacheReturnsNullOnTtlExpiration() {
+        val cache = RecentResolvedUrlCache(maxEntries = 10, ttlMs = 60_000L)
+        val s = ResolvedStream(
+            url = "https://rr1.googlevideo.com/ttl?clen=2000000",
+            mimeType = "audio/webm",
+            bitrateBps = 128_000,
+            userAgent = "UA",
+            itag = 251,
+            client = "VISIONOS",
+        )
+        cache.put("ttl1", s, nowMs = 10_000L)
+        assertNotNull(cache.get("ttl1", nowMs = 69_999L))
+        assertNull(cache.get("ttl1", nowMs = 70_000L))
+        assertEquals(0, cache.size())
+    }
+
+    @Test
+    fun recentUrlCacheEvictOn403RemovesEntryCleanly() {
+        val cache = RecentResolvedUrlCache(maxEntries = 10, ttlMs = 7_200_000L)
+        val badUrl = "https://rr1.googlevideo.com/bad403?itag=251&c=VISIONOS&clen=3835036"
+        val s = ResolvedStream(
+            url = badUrl,
+            mimeType = "audio/webm",
+            bitrateBps = 131_000,
+            userAgent = "UA",
+            itag = 251,
+            client = "VISIONOS",
+        )
+        cache.put("HZbsLxL7GeM", s, nowMs = 1_000L)
+        assertNotNull(cache.get("HZbsLxL7GeM", nowMs = 2_000L))
+        cache.evictUrl(badUrl)
+        assertNull(cache.get("HZbsLxL7GeM", nowMs = 3_000L))
+        assertEquals(0, cache.size())
+    }
+
+    @Test
+    fun shouldUseHttpEngineGatesOnApi34OrSExtension7() {
+        assertTrue(shouldUseHttpEngine(sdkInt = 36, sExtensionVersion = 24))
+        assertTrue(shouldUseHttpEngine(sdkInt = 34, sExtensionVersion = 0))
+        assertTrue(shouldUseHttpEngine(sdkInt = 33, sExtensionVersion = 7))
+        assertFalse(shouldUseHttpEngine(sdkInt = 33, sExtensionVersion = 6))
+        assertFalse(shouldUseHttpEngine(sdkInt = 31, sExtensionVersion = 6))
+        assertFalse(shouldUseHttpEngine(sdkInt = 26, sExtensionVersion = 0))
     }
 }

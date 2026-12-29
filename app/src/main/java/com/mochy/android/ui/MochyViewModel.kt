@@ -1503,6 +1503,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         enrichJob?.cancel()
         lyricsCoordinator.cancel()
         recovery.cancel()
+        recovery.clearUrlCache()
         preloader.cancelAndInvalidate("onCleared")
         searchJob?.cancel()
         automixJob?.cancel()

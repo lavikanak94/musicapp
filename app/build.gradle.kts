@@ -76,6 +76,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.9.2")
     implementation("androidx.media3:media3-session:1.9.2")
     implementation("androidx.media3:media3-common:1.9.2")
+    implementation("androidx.media3:media3-datasource:1.9.2")
 
     // Real JVM YouTube stream extractor with Rhino JS decoding (no node/Python/DRM bypass)
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")

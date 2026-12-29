@@ -1,24 +1,32 @@
 package com.mochy.android.playback
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.net.http.HttpEngine
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ext.SdkExtensions
 import android.util.Log
+import androidx.annotation.RequiresExtension
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.HttpEngineDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -125,17 +133,123 @@ private class MochyLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(2) {
     }
 }
 
+/**
+ * Pure API-level gate for Android platform [HttpEngine] (HTTP/2 + HTTP/3 over QUIC):
+ * available natively on Android 14+ (API 34+) or Android 12+ (API 31+) with S Extension >= 7.
+ */
+internal fun shouldUseHttpEngine(sdkInt: Int, sExtensionVersion: Int): Boolean =
+    sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+        (sdkInt >= Build.VERSION_CODES.S && sExtensionVersion >= 7)
+
 @UnstableApi
-private class PerUrlHeadersDataSourceFactory : DataSource.Factory {
-    override fun createDataSource(): DataSource = PerUrlHeadersDataSource()
+private class AudioHttpTransport(context: Context) {
+    private var httpEngine: HttpEngine? = null
+    private var executor: ExecutorService? = null
+
+    init {
+        val sdkInt = Build.VERSION.SDK_INT
+        val sExt = if (sdkInt >= Build.VERSION_CODES.R) {
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S)
+        } else {
+            0
+        }
+        if (shouldUseHttpEngine(sdkInt, sExt)) {
+            val initResult = runCatching { initPlatformEngine(context.applicationContext) }
+            if (initResult.isSuccess) {
+                Log.i("MochyStream", "httpStack=HttpEngine(h2,quic) sdk=$sdkInt sExt=$sExt")
+            } else {
+                val err = initResult.exceptionOrNull()
+                Log.w("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=${err?.javaClass?.simpleName}: ${err?.message})")
+                release()
+            }
+        } else {
+            Log.i("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=sdk_${sdkInt}_sExt_$sExt)")
+        }
+    }
+
+    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+    private fun initPlatformEngine(appContext: Context) {
+        val engine = HttpEngine.Builder(appContext)
+            .setEnableHttp2(true)
+            .setEnableQuic(true)
+            .build()
+        val exec = Executors.newCachedThreadPool { r ->
+            Thread(r, "mochy-http-engine").apply { isDaemon = true }
+        }
+        httpEngine = engine
+        executor = exec
+    }
+
+    fun createFactory(
+        userAgent: String,
+        headers: Map<String, String>,
+        connectMs: Int = 7_000,
+        readMs: Int = 8_000,
+    ): HttpDataSource.Factory {
+        val engine = httpEngine
+        val exec = executor
+        if (engine != null && exec != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
+        ) {
+            return createHttpEngineFactory(engine, exec, userAgent, headers, connectMs, readMs)
+        }
+        return DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgent)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(connectMs)
+            .setReadTimeoutMs(readMs)
+            .setDefaultRequestProperties(headers)
+    }
+
+    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+    private fun createHttpEngineFactory(
+        engine: HttpEngine,
+        exec: ExecutorService,
+        userAgent: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+    ): HttpDataSource.Factory = HttpEngineDataSource.Factory(engine, exec)
+        .setUserAgent(userAgent)
+        .setConnectionTimeoutMs(connectMs)
+        .setReadTimeoutMs(readMs)
+        .setResetTimeoutOnRedirects(true)
+        .setDefaultRequestProperties(headers)
+
+    fun release() {
+        val engine = httpEngine
+        val exec = executor
+        httpEngine = null
+        executor = null
+        if (engine != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
+        ) {
+            runCatching { shutdownEngine(engine) }
+        }
+        runCatching { exec?.shutdownNow() }
+    }
+
+    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+    private fun shutdownEngine(engine: HttpEngine) {
+        engine.shutdown()
+    }
 }
 
 @UnstableApi
-private class PerUrlHeadersDataSource : DataSource {
-    private var delegate: DefaultHttpDataSource? = null
+private class PerUrlHeadersDataSourceFactory(
+    private val transport: AudioHttpTransport,
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource = PerUrlHeadersDataSource(transport)
+}
+
+@UnstableApi
+private class PerUrlHeadersDataSource(
+    private val transport: AudioHttpTransport,
+) : DataSource {
+    private var delegate: HttpDataSource? = null
     private val listeners = mutableListOf<TransferListener>()
     private var baseUri: Uri? = null
-    private var httpFactory: DefaultHttpDataSource.Factory? = null
+    private var httpFactory: HttpDataSource.Factory? = null
     private var chunkedMode: Boolean = false
     private var activeChunkBytes: Long = CHUNK_BYTES_MOBILE
     private var curPos: Long = 0L
@@ -222,12 +336,12 @@ private class PerUrlHeadersDataSource : DataSource {
             if (!reg?.origin.isNullOrEmpty()) put("Origin", reg!!.origin)
             if (!reg?.referer.isNullOrEmpty()) put("Referer", reg!!.referer)
         }
-        val factory = DefaultHttpDataSource.Factory()
-            .setUserAgent(ua)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(7_000)
-            .setReadTimeoutMs(8_000)
-            .setDefaultRequestProperties(headers)
+        val factory = transport.createFactory(
+            userAgent = ua,
+            headers = headers,
+            connectMs = 7_000,
+            readMs = 8_000,
+        )
         httpFactory = factory
         baseUri = dataSpec.uri
         curPos = dataSpec.position
@@ -540,6 +654,7 @@ class MochyPlaybackService : MediaSessionService() {
     private var player: ExoPlayer? = null
     private var sessionPlayer: HistoryForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var httpTransport: AudioHttpTransport? = null
     private val audioSessionListener = object : Player.Listener {
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             Log.i("Mochy", "ExoPlayer audioSessionId changed -> $audioSessionId")
@@ -554,12 +669,14 @@ class MochyPlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val dataSourceFactory = DefaultDataSource.Factory(this, PerUrlHeadersDataSourceFactory())
+        val transport = AudioHttpTransport(this)
+        httpTransport = transport
+        val dataSourceFactory = DefaultDataSource.Factory(this, PerUrlHeadersDataSourceFactory(transport))
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 /* minBufferMs = */ 20_000,
                 /* maxBufferMs = */ 60_000,
-                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackMs = */ 600,
                 /* bufferForPlaybackAfterRebufferMs = */ 2_000,
             )
             .build()
@@ -618,6 +735,8 @@ class MochyPlaybackService : MediaSessionService() {
         }
         player?.release()
         player = null
+        httpTransport?.release()
+        httpTransport = null
         sessionPlayer = null
         super.onDestroy()
     }

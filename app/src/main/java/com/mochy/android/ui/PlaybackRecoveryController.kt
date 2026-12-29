@@ -3,6 +3,7 @@ package com.mochy.android.ui
 import android.util.Log
 import com.mochy.android.data.Track
 import com.mochy.android.online.NewPipeStreamResolver
+import com.mochy.android.online.RecentResolvedUrlCache
 import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamHeadersRegistry
 import com.mochy.android.online.StreamRecovery
@@ -34,6 +35,7 @@ internal class PlaybackRecoveryController(
     private var generationId: Long = 0L
     private var activeStreamUrl: String = ""
     private var activeVideoId: String = ""
+    private val recentUrlCache = RecentResolvedUrlCache()
     private val proactivelySwappedClientsByVid = mutableMapOf<String, MutableSet<String>>()
     private val failedUrlsByVid = mutableMapOf<String, MutableSet<String>>()
     private val failedClientItagsByVid = mutableMapOf<String, MutableSet<String>>()
@@ -44,6 +46,10 @@ internal class PlaybackRecoveryController(
     var lastValidPositionMs: Long = 0L
 
     fun currentGenerationId(): Long = generationId
+
+    fun clearUrlCache() {
+        recentUrlCache.clear()
+    }
 
     fun resetForNewTrack() {
         generationId++
@@ -91,6 +97,7 @@ internal class PlaybackRecoveryController(
 
     /**
      * Starts an already past-1-MiB-verified preloaded stream immediately (zero resolve / probe wait).
+     * Also records it in [recentUrlCache] so stepping back via `Previous` hits `url-cache-hit`.
      */
     fun startPreloadedStream(track: Track, stream: ResolvedStream, startPositionMs: Long = 0L) {
         resetForNewTrack()
@@ -100,6 +107,7 @@ internal class PlaybackRecoveryController(
         activeVideoId = track.ytVideoId
         streamCandidates = listOf(stream)
         streamAttemptIndex = 0
+        recentUrlCache.put(track.ytVideoId, stream)
         onStartResolvedStream(track, stream, safeStartPos)
     }
 
@@ -117,6 +125,27 @@ internal class PlaybackRecoveryController(
         failedUrlsByVid.remove(track.ytVideoId)
         failedClientItagsByVid.remove(track.ytVideoId)
         proactivelySwappedClientsByVid.remove(track.ytVideoId)
+
+        // Lookup order: preload-hit (handled by caller) -> url-cache-hit -> direct-VISIONOS -> NewPipe fallback.
+        val cached = recentUrlCache.get(track.ytVideoId)
+        if (cached != null) {
+            val stream = cached.stream
+            val reg = StreamHeadersRegistry.get(stream.url)
+                ?: NewPipeStreamResolver.headersForUrlClient(stream.url)
+            StreamHeadersRegistry.register(stream.url, reg)
+            val cacheAgeMs = (System.currentTimeMillis() - cached.cachedAtMs).coerceAtLeast(0L)
+            activeStreamUrl = stream.url
+            streamCandidates = listOf(stream)
+            streamAttemptIndex = 0
+            Log.i(
+                "MochyStream",
+                "resolveSource=url-cache-hit vid=${track.ytVideoId} client=${stream.client} itag=${stream.itag} kbps=${stream.bitrateBps / 1000} cacheAgeMs=$cacheAgeMs clen=${cached.contentLength}",
+            )
+            onStartResolvedStream(track, stream, safeStartPos)
+            launchConcurrentPast1MiBProbe(track, stream, gen, expectedKey, allowLowBw)
+            return
+        }
+
         streamJob = scope.launch {
             val meta = NewPipeStreamResolver.resolveAudioStreamsWithMeta(
                 videoId = track.ytVideoId,
@@ -135,6 +164,7 @@ internal class PlaybackRecoveryController(
             streamAttemptIndex = 0
             val chosen = candidates.first()
             activeStreamUrl = chosen.url
+            recentUrlCache.put(track.ytVideoId, chosen)
             Log.i(
                 "MochyStream",
                 "resolve reason=initial vid=${track.ytVideoId} resolveSource=${meta.resolveSource} client=${chosen.client} itag=${chosen.itag} kbps=${chosen.bitrateBps / 1000} directMs=${meta.directMs} newPipeMs=${meta.newPipeMs} resolveTotalMs=${android.os.SystemClock.elapsedRealtime() - t0}",
@@ -160,6 +190,7 @@ internal class PlaybackRecoveryController(
             "probe-verify vid=$vid client=${candidate.client} itag=${candidate.itag} probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode ok=$ok clen=$clen",
         )
         if (!ok) {
+            recentUrlCache.evictUrl(candidate.url)
             failedUrlsByVid.getOrPut(vid) { mutableSetOf() } += candidate.url
             failedClientItagsByVid.getOrPut(vid) { mutableSetOf() } += StreamRecovery.clientItagKey(candidate.client, candidate.itag)
         }
@@ -190,6 +221,9 @@ internal class PlaybackRecoveryController(
                 "MochyStream",
                 "probe client=$clientKey vid=${track.ytVideoId} itag=${chosen.itag} probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode concurrentProbeMs=$probeMs mode=async clen=$clen",
             )
+            if (StreamRecovery.shouldFailFastOnHttpStatus(pastCode)) {
+                recentUrlCache.evictUrl(chosen.url)
+            }
             val swappedSet = proactivelySwappedClientsByVid.getOrPut(track.ytVideoId) { mutableSetOf() }
             if (!StreamRecovery.shouldTriggerProactive403Recovery(
                     activeGeneration = generationId,
@@ -256,6 +290,7 @@ internal class PlaybackRecoveryController(
                 durationMs = track.durationMs,
             )
             activeStreamUrl = replacement.url
+            recentUrlCache.put(track.ytVideoId, replacement)
             streamCandidates = StreamRecovery.selectUsableStreams(replacementMeta.streams, allowLowBw)
             streamAttemptIndex = streamCandidates.indexOf(replacement).coerceAtLeast(0)
             recoveredAtPosMs = liveSwapPos
@@ -292,8 +327,15 @@ internal class PlaybackRecoveryController(
 
         val failedUrls = failedUrlsByVid.getOrPut(vid) { mutableSetOf() }
         val failedClientItags = failedClientItagsByVid.getOrPut(vid) { mutableSetOf() }
-        if (activeStreamUrl.isNotBlank()) failedUrls += activeStreamUrl
-        if (curTrack.uriString.isNotBlank()) failedUrls += curTrack.uriString
+        if (activeStreamUrl.isNotBlank()) {
+            failedUrls += activeStreamUrl
+            recentUrlCache.evictUrl(activeStreamUrl)
+        }
+        if (curTrack.uriString.isNotBlank()) {
+            failedUrls += curTrack.uriString
+            recentUrlCache.evictUrl(curTrack.uriString)
+        }
+        recentUrlCache.evict(vid)
         streamCandidates.getOrNull(streamAttemptIndex)?.let {
             failedUrls += it.url
             failedClientItags += StreamRecovery.clientItagKey(it.client, it.itag)
@@ -343,6 +385,7 @@ internal class PlaybackRecoveryController(
             val freshChosen = StreamRecovery.pickRecoveryStream(freshUsable, curTrack.mimeType, allowLowBw)
             if (freshChosen != null) {
                 activeStreamUrl = freshChosen.url
+                recentUrlCache.put(vid, freshChosen)
                 streamCandidates = freshUsable
                 streamAttemptIndex = freshUsable.indexOf(freshChosen).coerceAtLeast(0)
                 recoveredAtPosMs = savedPos
@@ -364,6 +407,7 @@ internal class PlaybackRecoveryController(
                 if (gen != generationId || currentTrackKey() != expectedKey) return@launch
                 if (verifyCandidatePast1MiB(backup, vid)) {
                     activeStreamUrl = backup.url
+                    recentUrlCache.put(vid, backup)
                     streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
                     recoveredAtPosMs = savedPos
                     Log.i(

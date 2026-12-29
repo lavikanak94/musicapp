@@ -225,3 +225,77 @@ object StreamRecovery {
     /** Tracks whether a client's negative `LOGIN_REQUIRED` cache entry is still active. */
     fun isNegativeCacheActive(cachedUntilMs: Long, nowMs: Long): Boolean = cachedUntilMs > nowMs
 }
+
+/**
+ * Bounded in-memory LRU cache (max 10 tracks, 2-hour TTL, zero disk persistence) storing
+ * recently resolved online stream metadata so `Previous` / `JumpHistory` / replay start instantly
+ * without re-calling `/youtubei/v1/player`. Headers live in [StreamHeadersRegistry] (cap 96).
+ */
+class RecentResolvedUrlCache(
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+) {
+    data class Entry(
+        val videoId: String,
+        val stream: ResolvedStream,
+        val contentLength: Long,
+        val cachedAtMs: Long,
+    )
+
+    private val map = object : LinkedHashMap<String, Entry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun put(videoId: String, stream: ResolvedStream, nowMs: Long = System.currentTimeMillis()) {
+        if (videoId.isBlank() || stream.url.isBlank()) return
+        val clen = StreamRecovery.extractContentLengthFromUrl(stream.url)
+        map[videoId] = Entry(
+            videoId = videoId,
+            stream = stream,
+            contentLength = clen,
+            cachedAtMs = nowMs,
+        )
+    }
+
+    @Synchronized
+    fun get(videoId: String, nowMs: Long = System.currentTimeMillis()): Entry? {
+        if (videoId.isBlank()) return null
+        val entry = map[videoId] ?: return null
+        if (nowMs - entry.cachedAtMs >= ttlMs) {
+            map.remove(videoId)
+            return null
+        }
+        return entry
+    }
+
+    @Synchronized
+    fun evict(videoId: String) {
+        if (videoId.isNotBlank()) map.remove(videoId)
+    }
+
+    @Synchronized
+    fun evictUrl(url: String) {
+        if (url.isBlank()) return
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value.stream.url == url) {
+                iter.remove()
+            }
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+
+    @Synchronized
+    fun size(): Int = map.size
+
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 10
+        const val DEFAULT_TTL_MS = 2L * 60L * 60L * 1000L
+    }
+}
