@@ -72,19 +72,26 @@ internal fun MochyErrorToast(
     nowPlayingOpen: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    useStatusBarsPadding: Boolean = true,
+    opaqueSurface: Boolean = false,
 ) {
+    val baseModifier = if (useStatusBarsPadding) {
+        modifier
+            .statusBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = if (nowPlayingOpen) 68.dp else 10.dp, bottom = 10.dp)
+    } else {
+        modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+    }
     AnimatedVisibility(
         visible = errorText.isNotEmpty(),
         enter = fadeIn(tween(180)),
         exit = fadeOut(tween(180)),
-        modifier = modifier
-            .statusBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = if (nowPlayingOpen) 68.dp else 10.dp, bottom = 10.dp),
+        modifier = baseModifier,
     ) {
         LiquidGlassSurface(
             cornerRadius = 16.dp,
             tintColor = Color(0xFF3A1218),
-            tintAlpha = 0.92f,
+            tintAlpha = if (opaqueSurface) 0.99f else 0.92f,
             borderAlpha = 0.48f,
         ) {
             Row(

@@ -33,8 +33,12 @@ import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.playback.HeadSliceCursor
 import com.mochy.android.playback.PlaybackHistoryState
+import com.mochy.android.playback.PreloadTargetSelector
+import com.mochy.android.playback.PreloadedHeadCache
 import com.mochy.android.playback.QueueLogic
+import com.mochy.android.playback.RepeatModeState
 import com.mochy.android.playback.StepNextResult
 import com.mochy.android.playback.StepPreviousResult
 import com.mochy.android.ui.BackAction
@@ -1893,5 +1897,247 @@ class ParityFixesTest {
         assertFalse(StreamRecovery.shouldRetryTransientProbe403(attempt = 1, probeCodes = listOf(403, 403)))
         assertFalse(StreamRecovery.shouldRetryTransientProbe403(attempt = 0, probeCodes = listOf(404, -1)))
         assertFalse(StreamRecovery.shouldRetryTransientProbe403(attempt = 0, probeCodes = emptyList()))
+    }
+
+    @Test
+    fun shortCircuitCandidateProbingStopsOnFirstVerifiedOrFirst403() {
+        // Top candidate (itag=251) passes -> stops immediately after probing only 1 candidate.
+        assertEquals(0 to 1, StreamRecovery.selectFirstVerifiedIndex(listOf(206, 206, 206), failFastFirst403 = true))
+        // Top candidate fails with non-403 (e.g. 404) -> falls through to second candidate and stops at index 1.
+        assertEquals(1 to 2, StreamRecovery.selectFirstVerifiedIndex(listOf(404, 206, 206), failFastFirst403 = true))
+        // Top candidate returns 403 on NewPipe -> fail fast immediately (1 probed) for bounded retry.
+        assertEquals(-1 to 1, StreamRecovery.selectFirstVerifiedIndex(listOf(403, 403, 403), failFastFirst403 = true))
+        // Without failFastFirst403 (TVHTML5), continues probing remaining candidates.
+        assertEquals(1 to 2, StreamRecovery.selectFirstVerifiedIndex(listOf(403, 206, 206), failFastFirst403 = false))
+    }
+
+    @Test
+    fun directPlayerParsingSorts251Before250Before140SkipsCipherAndExtractsVisitorDataAndCpn() {
+        val sampleJson = """
+            {
+              "responseContext": { "visitorData": "Cgt0ZXN0VmlzaXRvckRhdGE%3D" },
+              "playabilityStatus": { "status": "OK" },
+              "videoDetails": { "lengthSeconds": "152" },
+              "streamingData": {
+                "adaptiveFormats": [
+                  { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "averageBitrate": 129000, "url": "https://rr1.googlevideo.com/videoplayback?itag=140&c=VISIONOS&clen=2461555" },
+                  { "itag": 250, "mimeType": "audio/webm; codecs=\"opus\"", "averageBitrate": 70000, "url": "https://rr1.googlevideo.com/videoplayback?itag=250&c=VISIONOS&clen=1323945" },
+                  { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "averageBitrate": 160000, "signatureCipher": "s=abc&url=https://rr1.googlevideo.com/cipher" },
+                  { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "averageBitrate": 138000, "url": "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS&clen=2637425" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsed = YouTubeMusicClient.parseDirectAudioStreams(sampleJson, YouTubeMusicClient.VISIONOS_PLAYER_UA)
+        assertEquals(listOf(251, 250, 140), parsed.map { it.itag })
+        assertEquals(138_000, parsed[0].bitrateBps)
+        assertEquals("Cgt0ZXN0VmlzaXRvckRhdGE%3D", YouTubeMusicClient.extractVisitorData(sampleJson))
+
+        val cpn = YouTubeMusicClient.generateCpn(16)
+        assertEquals(16, cpn.length)
+        assertTrue(cpn.all { it.isLetterOrDigit() })
+    }
+
+    @Test
+    fun proactiveConcurrent403RecoveryEnforcesGenerationUrlAndClientLoopGuard() {
+        val url = "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS&clen=2637425"
+        // Active generation + matching URL + 403 + not swapped yet -> triggers once.
+        assertTrue(
+            StreamRecovery.shouldTriggerProactive403Recovery(
+                activeGeneration = 5L,
+                probeGeneration = 5L,
+                activeUrl = url,
+                probeUrl = url,
+                httpCode = 403,
+                clientKey = "VISIONOS",
+                alreadySwappedClients = emptySet(),
+            ),
+        )
+        // Stale generation -> ignored.
+        assertFalse(
+            StreamRecovery.shouldTriggerProactive403Recovery(
+                activeGeneration = 6L,
+                probeGeneration = 5L,
+                activeUrl = url,
+                probeUrl = url,
+                httpCode = 403,
+                clientKey = "VISIONOS",
+                alreadySwappedClients = emptySet(),
+            ),
+        )
+        // Already swapped client -> blocked from looping.
+        assertFalse(
+            StreamRecovery.shouldTriggerProactive403Recovery(
+                activeGeneration = 5L,
+                probeGeneration = 5L,
+                activeUrl = url,
+                probeUrl = url,
+                httpCode = 403,
+                clientKey = "visionos",
+                alreadySwappedClients = setOf("VISIONOS"),
+            ),
+        )
+        // URL mismatch -> ignored.
+        assertFalse(
+            StreamRecovery.shouldTriggerProactive403Recovery(
+                activeGeneration = 5L,
+                probeGeneration = 5L,
+                activeUrl = "$url&other=1",
+                probeUrl = url,
+                httpCode = 403,
+                clientKey = "VISIONOS",
+                alreadySwappedClients = emptySet(),
+            ),
+        )
+        // 206 -> no-op.
+        assertFalse(
+            StreamRecovery.shouldTriggerProactive403Recovery(
+                activeGeneration = 5L,
+                probeGeneration = 5L,
+                activeUrl = url,
+                probeUrl = url,
+                httpCode = 206,
+                clientKey = "VISIONOS",
+                alreadySwappedClients = emptySet(),
+            ),
+        )
+    }
+
+    @Test
+    fun preloadTargetSelectorPicksSingleNextTrackWithUpNextOverAutomixAndRespectsRepeatOne() {
+        fun online(vid: String) = Track(
+            id = YouTubeMusicClient.stableOnlineTrackId(vid),
+            uriString = "",
+            title = vid,
+            artist = "Artist",
+            album = "",
+            durationMs = 180_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = vid,
+            isOnline = true,
+        )
+        val cur = online("cur")
+        val up1 = online("up1")
+        val up2 = online("up2")
+        val auto1 = online("auto1")
+
+        // Up Next[0] beats Automix[0].
+        assertEquals(
+            up1,
+            PreloadTargetSelector.selectNextTarget(RepeatModeState.OFF, cur, listOf(cur, up1, up2), 0, true, listOf(auto1)),
+        )
+        // Repeat ONE returns null (never wastes bandwidth preloading n+1).
+        assertNull(
+            PreloadTargetSelector.selectNextTarget(RepeatModeState.ONE, cur, listOf(cur, up1), 0, true, listOf(auto1)),
+        )
+        // Empty Up Next + Automix enabled -> picks first Automix track different from current.
+        assertEquals(
+            auto1,
+            PreloadTargetSelector.selectNextTarget(RepeatModeState.OFF, cur, listOf(cur), 0, true, listOf(cur, auto1)),
+        )
+        // Empty Up Next + Automix disabled -> null.
+        assertNull(
+            PreloadTargetSelector.selectNextTarget(RepeatModeState.OFF, cur, listOf(cur), 0, false, listOf(auto1)),
+        )
+        // Head slice length caps strictly at 512 KiB or clen when shorter.
+        assertEquals(PreloadedHeadCache.MAX_HEAD_BYTES.toLong(), PreloadTargetSelector.computeHeadSliceLength(2_376_013L))
+        assertEquals(123_456L, PreloadTargetSelector.computeHeadSliceLength(123_456L))
+    }
+
+    @Test
+    fun headSliceCursorHandsOffToExactHttpOffsetWithZeroGapsOrDupes() {
+        val total = ByteArray(1024) { (it * 31 + 7).toByte() }
+        val head = total.copyOfRange(0, 300)
+        val cursor = HeadSliceCursor(head, startPos = 0L)
+        val out = ByteArray(1024)
+        var written = 0
+        val scratch = ByteArray(128)
+        while (cursor.isActive) {
+            val n = cursor.read(scratch, 0, scratch.size)
+            assertTrue(n > 0)
+            System.arraycopy(scratch, 0, out, written, n)
+            written += n
+        }
+        // Cursor must stop at exact head.size (300) so HTTP Range resumes at bytes=300-...
+        assertEquals(300, written)
+        assertEquals(300L, cursor.position)
+        assertEquals(0, cursor.read(scratch, 0, scratch.size))
+        // Simulate HTTP Range tail starting at exact cursor.position (300).
+        System.arraycopy(total, cursor.position.toInt(), out, written, total.size - cursor.position.toInt())
+        assertTrue(total.contentEquals(out))
+    }
+
+    @Test
+    fun recoveryRejectsBackupReturning403PastOneMibAndAllowsShortStreams() {
+        // Backup > 1 MiB (e.g. unprobed itag=140 AAC clen=3,785,011) MUST explicitly return HTTP 206.
+        assertFalse(StreamRecovery.isRecoveryCandidateVerified(contentLengthBytes = 3_785_011L, pastThresholdProbeCode = 403))
+        assertFalse(StreamRecovery.isRecoveryCandidateVerified(contentLengthBytes = 3_785_011L, pastThresholdProbeCode = 404))
+        assertFalse(StreamRecovery.isRecoveryCandidateVerified(contentLengthBytes = 3_785_011L, pastThresholdProbeCode = null))
+        assertFalse(StreamRecovery.isRecoveryCandidateVerified(contentLengthBytes = 3_785_011L, pastThresholdProbeCode = 200))
+        assertTrue(StreamRecovery.isRecoveryCandidateVerified(contentLengthBytes = 3_785_011L, pastThresholdProbeCode = 206))
+        // Short streams <= 1 MiB skip the range probe and are allowed.
+        assertTrue(StreamRecovery.isRecoveryCandidateVerified(contentLengthBytes = 900_000L, pastThresholdProbeCode = null))
+    }
+
+    @Test
+    fun recoveryExcludesFailedUrlAndClientItagWithoutBlacklistingFreshVisionOsUrls() {
+        val failedOpus = ResolvedStream(
+            url = "https://rr1.googlevideo.com/bad-251",
+            mimeType = "audio/webm",
+            bitrateBps = 131_000,
+            userAgent = "UA",
+            itag = 251,
+            client = "VISIONOS",
+        )
+        val failedAac = ResolvedStream(
+            url = "https://rr1.googlevideo.com/bad-140",
+            mimeType = "audio/mp4",
+            bitrateBps = 129_000,
+            userAgent = "UA",
+            itag = 140,
+            client = "VISIONOS",
+        )
+        val freshOpus = failedOpus.copy(url = "https://rr1.googlevideo.com/fresh-251")
+
+        // Same recovery pass excludes failed URL and failed (VISIONOS, 140) pair from looping.
+        val backups = StreamRecovery.filterNonFailedCandidates(
+            candidates = listOf(failedOpus, failedAac),
+            failedUrls = setOf(failedOpus.url),
+            failedClientItags = setOf(StreamRecovery.clientItagKey("VISIONOS", 140)),
+        )
+        assertTrue(backups.isEmpty())
+
+        // Fresh VISIONOS URL pass (new cpn) filters only by exact failedUrls so VISIONOS is never blacklisted.
+        val fresh = StreamRecovery.filterNonFailedCandidates(
+            candidates = listOf(failedOpus, freshOpus),
+            failedUrls = setOf(failedOpus.url),
+            failedClientItags = emptySet(),
+        )
+        assertEquals(listOf(freshOpus), fresh)
+    }
+
+    @Test
+    fun visitorDataInvalidationAndAndroidVrNegativeCacheWorkAsExpected() {
+        YouTubeMusicClient.updateCachedVisitorData("CgtVbnRlc3RlZFZpc2l0b3I%3D", nowMs = 1_000L)
+        assertEquals("CgtVbnRlc3RlZFZpc2l0b3I%3D", YouTubeMusicClient.getCachedVisitorData(nowMs = 2_000L))
+        YouTubeMusicClient.invalidateCachedVisitorData()
+        assertEquals("", YouTubeMusicClient.getCachedVisitorData(nowMs = 2_000L))
+
+        YouTubeMusicClient.clearClientNegativeCache()
+        assertFalse(YouTubeMusicClient.isClientNegativeCached("ANDROID_VR", nowMs = 1_000L))
+        YouTubeMusicClient.markClientLoginRequired("ANDROID_VR", nowMs = 1_000L)
+        assertTrue(YouTubeMusicClient.isClientNegativeCached("ANDROID_VR", nowMs = 5_000L))
+        assertFalse(YouTubeMusicClient.isClientNegativeCached("VISIONOS", nowMs = 5_000L))
+        assertFalse(YouTubeMusicClient.isClientNegativeCached("ANDROID_VR", nowMs = 11L * 60L * 1000L))
+        YouTubeMusicClient.clearClientNegativeCache()
+    }
+
+    @Test
+    fun clientItagKeyNormalizesCaseAndWhitespace() {
+        assertEquals("VISIONOS:140", StreamRecovery.clientItagKey(" visionos ", 140))
+        assertEquals("VISIONOS:251", StreamRecovery.clientItagKey("VISIONOS", 251))
+        assertTrue(StreamRecovery.isNegativeCacheActive(cachedUntilMs = 2_000L, nowMs = 1_999L))
+        assertFalse(StreamRecovery.isNegativeCacheActive(cachedUntilMs = 2_000L, nowMs = 2_000L))
     }
 }

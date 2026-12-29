@@ -549,13 +549,15 @@ fun MochyApp(
                 )
             }
 
-            // Dismissible Liquid Glass error toast (remains visible even when Now Playing is open).
-            MochyErrorToast(
-                errorText = state.statusError,
-                nowPlayingOpen = nowPlayingOpen,
-                onDismiss = viewModel::dismissError,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
+            // Dismissible Liquid Glass error toast (docked strictly above Lyrics/Queue inside NowPlayingScreen when morphed).
+            if (!nowPlayingOpen || npPage == "artwork") {
+                MochyErrorToast(
+                    errorText = state.statusError,
+                    nowPlayingOpen = nowPlayingOpen,
+                    onDismiss = viewModel::dismissError,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            }
 
             // Block any unconsumed touches from bleeding through to Home or MochyBottomDock while Now Playing is open.
             if (homeReveal <= 0.01f) {
@@ -691,6 +693,8 @@ fun MochyApp(
                     onPlayAutomixIndex = viewModel::playAutomixIndex,
                     onPlayPlayedHistoryIndex = viewModel::jumpToPlayedHistoryIndex,
                     onMoreTrack = { contextSheetTrack = it },
+                    errorText = state.statusError,
+                    onDismissError = viewModel::dismissError,
                 )
             }
 

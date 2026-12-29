@@ -143,4 +143,85 @@ object StreamRecovery {
         probeCodes: List<Int>,
         maxRetries: Int = 1,
     ): Boolean = attempt < maxRetries && probeCodes.any { it == 403 }
+
+    /** Stops candidate probing immediately once a preferred candidate passes both byte-0 and 1 MiB checks. */
+    fun isVerifiedProbeCode(code: Int): Boolean = code == 200 || code == 206
+
+    /**
+     * On NewPipe responses where the top-ranked candidate returns HTTP 403, all sibling URLs from the
+     * same response typically share the same transient 403; fail fast to the single bounded retry.
+     */
+    fun shouldFailFastSiblingProbesOn403(candidateIndex: Int, probeCode: Int): Boolean =
+        candidateIndex == 0 && probeCode == 403
+
+    /** Pure short-circuit helper: evaluates candidates in order and stops on the first verified one. */
+    fun selectFirstVerifiedIndex(
+        candidateCodes: List<Int>,
+        failFastFirst403: Boolean = false,
+    ): Pair<Int, Int> {
+        var probed = 0
+        for (i in candidateCodes.indices) {
+            probed++
+            val code = candidateCodes[i]
+            if (isVerifiedProbeCode(code)) return i to probed
+            if (failFastFirst403 && shouldFailFastSiblingProbesOn403(i, code)) return -1 to probed
+        }
+        return -1 to probed
+    }
+
+    /**
+     * Guard for concurrent past-1-MiB checks running while playback starts:
+     * triggers a proactive swap only when the exact generation & URL are still active,
+     * the status is 403/404/410, and the client has not already been proactively swapped
+     * for this videoId (prevents infinite loops and stale-track disruption).
+     */
+    fun shouldTriggerProactive403Recovery(
+        activeGeneration: Long,
+        probeGeneration: Long,
+        activeUrl: String,
+        probeUrl: String,
+        httpCode: Int,
+        clientKey: String,
+        alreadySwappedClients: Set<String>,
+    ): Boolean {
+        if (activeGeneration != probeGeneration) return false
+        if (activeUrl.isBlank() || activeUrl != probeUrl) return false
+        if (!shouldFailFastOnHttpStatus(httpCode)) return false
+        val normalized = clientKey.trim().uppercase()
+        if (normalized.isNotEmpty() && alreadySwappedClients.any { it.trim().uppercase() == normalized }) {
+            return false
+        }
+        return true
+    }
+
+    /** Stable `(CLIENT, itag)` key used to avoid re-probing or looping on a failed format in one recovery pass. */
+    fun clientItagKey(client: String, itag: Int): String = "${client.trim().uppercase()}:$itag"
+
+    /**
+     * Filters out exact URLs and `(client, itag)` pairs already rejected with 403/404/410
+     * during the current recovery pass so broken backups (e.g. unprobed itag=140) never loop.
+     */
+    fun filterNonFailedCandidates(
+        candidates: List<ResolvedStream>,
+        failedUrls: Set<String>,
+        failedClientItags: Set<String>,
+    ): List<ResolvedStream> {
+        if (candidates.isEmpty()) return emptyList()
+        return candidates.filterNot { s ->
+            s.url in failedUrls || clientItagKey(s.client, s.itag) in failedClientItags
+        }
+    }
+
+    /**
+     * Pure gate deciding whether a candidate backup stream passes the mandatory past-1-MiB check
+     * before `prepare()` is allowed: short streams (`clen <= 1 MiB`) pass without a range call;
+     * streams `> 1 MiB` must explicitly return HTTP `206`.
+     */
+    fun isRecoveryCandidateVerified(contentLengthBytes: Long, pastThresholdProbeCode: Int?): Boolean {
+        if (buildPastThresholdProbeRange(contentLengthBytes) == null) return true
+        return pastThresholdProbeCode == 206
+    }
+
+    /** Tracks whether a client's negative `LOGIN_REQUIRED` cache entry is still active. */
+    fun isNegativeCacheActive(cachedUntilMs: Long, nowMs: Long): Boolean = cachedUntilMs > nowMs
 }

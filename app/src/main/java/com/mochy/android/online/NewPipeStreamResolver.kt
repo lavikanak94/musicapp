@@ -5,11 +5,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.NewPipe
@@ -27,6 +28,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 object NewPipeStreamResolver {
     private const val TAG = "Mochy"
@@ -34,10 +36,18 @@ object NewPipeStreamResolver {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     const val TV_SAMSUNG_UA =
         "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
-    private const val VISIONOS_UA =
-        "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU OS 25_6_0 like Mac OS X)"
 
     private val CLIENT_PARAM_REGEX = Regex("""[?&]c=([^&]+)""", RegexOption.IGNORE_CASE)
+
+    data class StreamResolveMeta(
+        val streams: List<ResolvedStream>,
+        val resolveSource: String,
+        val directMs: Long = 0L,
+        val newPipeMs: Long = 0L,
+        val candidatesProbed: Int = 0,
+        val visitorDataCached: Boolean = false,
+        val cpnPrefix: String = "",
+    )
 
     private class ConnectionGroup {
         private val active = Collections.newSetFromMap(ConcurrentHashMap<HttpURLConnection, Boolean>())
@@ -86,7 +96,7 @@ object NewPipeStreamResolver {
         initialized = true
     }
 
-    private fun fetchTvVisitorData(): String {
+    private fun fetchTvVisitorData(group: ConnectionGroup? = null): String {
         val now = System.currentTimeMillis()
         val existing = cachedVisitorData
         if (existing.isNotEmpty() && now - cachedVisitorAtMs < 20 * 60_000L) {
@@ -94,13 +104,15 @@ object NewPipeStreamResolver {
         }
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("https://www.youtube.com/tv").openConnection() as HttpURLConnection).apply {
+            val opened = (URL("https://www.youtube.com/tv").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4_000
                 readTimeout = 4_000
                 setRequestProperty("User-Agent", TV_SAMSUNG_UA)
             }
-            val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn = opened
+            group?.register(opened)
+            val html = opened.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val v = Regex(""""visitorData"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1).orEmpty()
             if (v.isNotEmpty()) {
                 cachedVisitorData = v
@@ -110,6 +122,7 @@ object NewPipeStreamResolver {
         } catch (_: Throwable) {
             existing
         } finally {
+            conn?.let { group?.unregister(it) }
             conn?.disconnect()
         }
     }
@@ -144,27 +157,148 @@ object NewPipeStreamResolver {
      * runs NewPipeExtractor + TVHTML5 Samsung in parallel, keeping only streams that pass
      * ExoPlayer's un-ranged GET + open-Range check (never hands ExoPlayer a 403 URL).
      */
-    suspend fun resolveAudioStreams(videoId: String): List<ResolvedStream> = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext emptyList()
+    /**
+     * Hot path: tries direct InnerTube /youtubei/v1/player (VISIONOS -> IOS -> ANDROID_VR) first,
+     * skipping player-JS download & deobfuscation. Falls back to NewPipeExtractor + TVHTML5 only
+     * when every direct client fails.
+     */
+    suspend fun resolveAudioStreamsWithMeta(
+        videoId: String,
+        excludedClients: Set<String> = emptySet(),
+        verifyPast1MiB: Boolean = false,
+    ): StreamResolveMeta = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) {
+            return@withContext StreamResolveMeta(emptyList(), "empty")
+        }
+        val excludedUpper = excludedClients.mapTo(HashSet()) { it.uppercase() }
+        val direct = YouTubeMusicClient.resolveDirectAudioStreams(
+            videoId = videoId,
+            excludedClients = excludedUpper,
+            verifyPast1MiB = verifyPast1MiB,
+        )
+        if (direct.streams.isNotEmpty()) {
+            return@withContext StreamResolveMeta(
+                streams = direct.streams,
+                resolveSource = direct.resolveSource,
+                directMs = direct.directMs,
+                newPipeMs = 0L,
+                candidatesProbed = direct.candidatesProbed,
+                visitorDataCached = direct.visitorDataCached,
+                cpnPrefix = direct.cpnPrefix,
+            )
+        }
+        val tNp = android.os.SystemClock.elapsedRealtime()
+        val fallback = resolveViaFallbackRace(videoId, excludedUpper)
+        val newPipeMs = android.os.SystemClock.elapsedRealtime() - tNp
+        if (fallback.isNotEmpty()) {
+            val chosen = fallback.first()
+            val clen = StreamRecovery.extractContentLengthFromUrl(chosen.url)
+            Log.i(
+                "MochyStream",
+                "resolveSource=newpipe-fallback vid=$videoId client=${chosen.client} itag=${chosen.itag} avgKbps=${chosen.bitrateBps / 1000} clen=$clen directMs=${direct.directMs} newPipeMs=$newPipeMs visitorDataCached=${direct.visitorDataCached} cpn=${direct.cpnPrefix}",
+            )
+        }
+        StreamResolveMeta(
+            streams = fallback,
+            resolveSource = "newpipe-fallback",
+            directMs = direct.directMs,
+            newPipeMs = newPipeMs,
+            candidatesProbed = direct.candidatesProbed,
+            visitorDataCached = direct.visitorDataCached,
+            cpnPrefix = direct.cpnPrefix,
+        )
+    }
+
+    suspend fun resolveAudioStreams(
+        videoId: String,
+        excludedClients: Set<String> = emptySet(),
+    ): List<ResolvedStream> = resolveAudioStreamsWithMeta(
+        videoId = videoId,
+        excludedClients = excludedClients,
+        verifyPast1MiB = true,
+    ).streams
+
+    private suspend fun resolveViaFallbackRace(
+        videoId: String,
+        excludedClients: Set<String>,
+    ): List<ResolvedStream> = withContext(Dispatchers.IO) {
         ensureInit()
         coroutineScope {
-            val tvJob = async { resolveViaTvSamsung(videoId) }
-            val npJob = async { resolveViaNewPipeExtractor(videoId) }
-            val tv = tvJob.await()
-            if (tv.isNotEmpty()) {
-                npJob.cancel()
-                return@coroutineScope tv
+            val raceCancelled = AtomicBoolean(false)
+            val results = Channel<List<ResolvedStream>>(capacity = 2)
+            val tvJob = if ("TVHTML5" in excludedClients) {
+                results.trySend(emptyList())
+                null
+            } else {
+                launch {
+                    val res = try {
+                        resolveViaTvSamsung(videoId, raceCancelled)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    results.trySend(res)
+                }
             }
-            npJob.await()
+            val npJob = launch {
+                val res = try {
+                    resolveViaNewPipeExtractor(videoId, excludedClients)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                results.trySend(res)
+            }
+            try {
+                repeat(2) {
+                    val res = results.receive()
+                    if (res.isNotEmpty()) {
+                        raceCancelled.set(true)
+                        tvJob?.cancel()
+                        npJob.cancel()
+                        return@coroutineScope res
+                    }
+                }
+                emptyList()
+            } finally {
+                raceCancelled.set(true)
+                results.close()
+            }
         }
     }
 
-    private suspend fun resolveViaTvSamsung(videoId: String): List<ResolvedStream> = coroutineScope {
+    private suspend fun resolveViaTvSamsung(
+        videoId: String,
+        raceCancelled: AtomicBoolean = AtomicBoolean(false),
+    ): List<ResolvedStream> = coroutineScope {
+        fun checkNotCancelled() {
+            if (raceCancelled.get()) throw CancellationException("TVHTML5 race cancelled")
+        }
         val candidates = mutableListOf<Pair<ResolvedStream, StreamHttpHeaders>>()
+        val group = ConnectionGroup()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                raceCancelled.set(true)
+                group.cancelAll()
+            }
+        }
+        val tExtractStart = android.os.SystemClock.elapsedRealtime()
         var conn: HttpURLConnection? = null
         try {
-            val visitor = fetchTvVisitorData()
-            val sts = runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId) }.getOrNull() ?: 0
+            val visitor = fetchTvVisitorData(group)
+            currentCoroutineContext().ensureActive()
+            checkNotCancelled()
+            val sts = try {
+                YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                0
+            }
+            currentCoroutineContext().ensureActive()
+            checkNotCancelled()
             val body = JSONObject().apply {
                 put("videoId", videoId)
                 if (sts > 0) {
@@ -189,7 +323,7 @@ object NewPipeStreamResolver {
                 )
             }.toString()
 
-            conn = (URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection() as HttpURLConnection).apply {
+            val opened = (URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 5_000
@@ -200,15 +334,27 @@ object NewPipeStreamResolver {
                 setRequestProperty("X-YouTube-Client-Name", "7")
                 setRequestProperty("X-YouTube-Client-Version", "5.20260707")
                 if (visitor.isNotEmpty()) setRequestProperty("X-Goog-Visitor-Id", visitor)
-                outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
+            conn = opened
+            group.register(opened)
+            opened.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val httpCode = conn.responseCode
+            currentCoroutineContext().ensureActive()
+            checkNotCancelled()
             if (httpCode !in 200..299) {
-                val errTxt = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(200) }.getOrNull().orEmpty()
+                val errTxt = try {
+                    conn.errorStream?.bufferedReader()?.readText()?.take(200).orEmpty()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    ""
+                }
                 Log.w(TAG, "[TVHTML5] http=$httpCode vid=$videoId body=$errTxt")
                 return@coroutineScope emptyList()
             }
             val root = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            currentCoroutineContext().ensureActive()
+            checkNotCancelled()
             if (root.optJSONObject("playabilityStatus")?.optString("status") != "OK") {
                 Log.w(TAG, "[TVHTML5] playability=${root.optJSONObject("playabilityStatus")?.optString("status")} vid=$videoId")
                 return@coroutineScope emptyList()
@@ -245,9 +391,18 @@ object NewPipeStreamResolver {
             val headers = StreamHttpHeaders(userAgent = TV_SAMSUNG_UA)
             var lastDecodeErr = ""
             for (f in rawAudio.take(5)) {
-                val url = runCatching { decodeCipherAndThrottle(videoId, f) }
-                    .onFailure { lastDecodeErr = "${it.javaClass.simpleName}: ${it.message}" }
-                    .getOrNull().orEmpty()
+                currentCoroutineContext().ensureActive()
+                checkNotCancelled()
+                val url = try {
+                    decodeCipherAndThrottle(videoId, f)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastDecodeErr = "${t.javaClass.simpleName}: ${t.message}"
+                    ""
+                }
+                currentCoroutineContext().ensureActive()
+                checkNotCancelled()
                 if (url.isEmpty()) continue
                 val mime = f.optString("mimeType").substringBefore(";").ifEmpty { "audio/webm" }
                 val itag = f.optInt("itag", 0)
@@ -267,39 +422,55 @@ object NewPipeStreamResolver {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            checkNotCancelled()
+            currentCoroutineContext().ensureActive()
             Log.w(TAG, "[TVHTML5] failed vid=$videoId err=${t.javaClass.simpleName}: ${t.message}")
         } finally {
+            conn?.let { group.unregister(it) }
             conn?.disconnect()
+            cancelHandle?.dispose()
         }
 
+        currentCoroutineContext().ensureActive()
+        checkNotCancelled()
+        val extractMs = android.os.SystemClock.elapsedRealtime() - tExtractStart
         if (candidates.isEmpty()) return@coroutineScope emptyList()
-        val probed = candidates.map { (stream, hdrs) ->
-            async(Dispatchers.IO) {
-                val code = probePlayableCode(stream.url, hdrs)
-                Triple(stream, hdrs, code)
-            }
-        }.awaitAll()
-
+        val tProbeStart = android.os.SystemClock.elapsedRealtime()
         val verified = mutableListOf<ResolvedStream>()
-        for ((stream, hdrs, code) in probed) {
-            if (code == 200 || code == 206) {
+        var candidatesProbed = 0
+        for ((stream, hdrs) in candidates) {
+            currentCoroutineContext().ensureActive()
+            val code = probePlayableCode(stream.url, hdrs)
+            candidatesProbed++
+            if (StreamRecovery.isVerifiedProbeCode(code)) {
                 StreamHeadersRegistry.register(stream.url, hdrs)
+                val probeMs = android.os.SystemClock.elapsedRealtime() - tProbeStart
                 Log.i(TAG, "[TVHTML5] VERIFIED vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
-                Log.i("MochyStream", "verified client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
+                Log.i(
+                    "MochyStream",
+                    "verified client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code extractMs=$extractMs probeMs=$probeMs candidatesProbed=$candidatesProbed",
+                )
                 verified += stream
-                if (verified.size >= 3) break
+                break
             } else {
                 Log.w(TAG, "[TVHTML5] rejected vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
                 Log.w("MochyStream", "rejected client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
             }
         }
+        if (verified.isEmpty()) {
+            val probeMs = android.os.SystemClock.elapsedRealtime() - tProbeStart
+            Log.i("MochyStream", "exhausted client=TVHTML5 vid=$videoId extractMs=$extractMs probeMs=$probeMs candidatesProbed=$candidatesProbed")
+        }
         verified
     }
 
-    private suspend fun resolveViaNewPipeExtractor(videoId: String): List<ResolvedStream> {
+    private suspend fun resolveViaNewPipeExtractor(
+        videoId: String,
+        excludedClients: Set<String> = emptySet(),
+    ): List<ResolvedStream> {
         var attempt = 0
         while (true) {
-            val (verified, probeCodes) = resolveViaNewPipeExtractorOnce(videoId)
+            val (verified, probeCodes) = resolveViaNewPipeExtractorOnce(videoId, excludedClients)
             if (verified.isNotEmpty()) return verified
             if (StreamRecovery.shouldRetryTransientProbe403(attempt, probeCodes, maxRetries = 1)) {
                 attempt++
@@ -311,7 +482,10 @@ object NewPipeStreamResolver {
         }
     }
 
-    private suspend fun resolveViaNewPipeExtractorOnce(videoId: String): Pair<List<ResolvedStream>, List<Int>> = coroutineScope {
+    private suspend fun resolveViaNewPipeExtractorOnce(
+        videoId: String,
+        excludedClients: Set<String> = emptySet(),
+    ): Pair<List<ResolvedStream>, List<Int>> = coroutineScope {
         val candidates = mutableListOf<Pair<ResolvedStream, StreamHttpHeaders>>()
         val group = ConnectionGroup()
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
@@ -319,6 +493,7 @@ object NewPipeStreamResolver {
         }
         val prevGroup = currentConnectionGroup.get()
         currentConnectionGroup.set(group)
+        val tExtractStart = android.os.SystemClock.elapsedRealtime()
         try {
             currentCoroutineContext().ensureActive()
             val url = "https://www.youtube.com/watch?v=$videoId"
@@ -349,6 +524,7 @@ object NewPipeStreamResolver {
                 val candidateUrl = stream.content
                 val hdrs = headersForUrlClient(candidateUrl)
                 val urlClient = extractUrlClient(candidateUrl).ifEmpty { "WEB" }
+                if (urlClient.uppercase() in excludedClients) continue
                 val bps = (stream.averageBitrate.coerceAtLeast(0)) * 1000
                 val clen = Regex("""[?&]clen=(\d+)""").find(candidateUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
                 Log.i(
@@ -375,26 +551,39 @@ object NewPipeStreamResolver {
         }
 
         currentCoroutineContext().ensureActive()
+        val extractMs = android.os.SystemClock.elapsedRealtime() - tExtractStart
         if (candidates.isEmpty()) return@coroutineScope emptyList<ResolvedStream>() to emptyList()
-        val probed = candidates.map { (stream, hdrs) ->
-            async(Dispatchers.IO) {
-                Triple(stream, hdrs, probePlayableCode(stream.url, hdrs))
-            }
-        }.awaitAll()
-
+        val tProbeStart = android.os.SystemClock.elapsedRealtime()
         val verified = mutableListOf<ResolvedStream>()
-        val probeCodes = probed.map { it.third }
-        for ((stream, hdrs, code) in probed) {
-            if (code == 200 || code == 206) {
+        val probeCodes = mutableListOf<Int>()
+        var candidatesProbed = 0
+        for ((idx, pair) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val (stream, hdrs) = pair
+            val code = probePlayableCode(stream.url, hdrs)
+            candidatesProbed++
+            probeCodes += code
+            if (StreamRecovery.isVerifiedProbeCode(code)) {
                 StreamHeadersRegistry.register(stream.url, hdrs)
+                val probeMs = android.os.SystemClock.elapsedRealtime() - tProbeStart
                 Log.i(TAG, "[NewPipe] VERIFIED vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
-                Log.i("MochyStream", "verified client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
+                Log.i(
+                    "MochyStream",
+                    "verified client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code extractMs=$extractMs probeMs=$probeMs candidatesProbed=$candidatesProbed",
+                )
                 verified += stream
-                if (verified.size >= 3) break
+                break
             } else {
                 Log.w(TAG, "[NewPipe] rejected vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
                 Log.w("MochyStream", "rejected client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
+                if (StreamRecovery.shouldFailFastSiblingProbesOn403(idx, code)) {
+                    break
+                }
             }
+        }
+        if (verified.isEmpty()) {
+            val probeMs = android.os.SystemClock.elapsedRealtime() - tProbeStart
+            Log.i("MochyStream", "exhausted client=NewPipe vid=$videoId extractMs=$extractMs probeMs=$probeMs candidatesProbed=$candidatesProbed")
         }
         verified to probeCodes
     }
@@ -410,9 +599,10 @@ object NewPipeStreamResolver {
     internal fun headersForUrlClient(url: String): StreamHttpHeaders {
         val c = extractUrlClient(url)
         return when {
+            c.startsWith("ANDROID_VR") -> StreamHttpHeaders(userAgent = YouTubeMusicClient.ANDROID_VR_PLAYER_UA)
             c.startsWith("ANDROID") -> StreamHttpHeaders(userAgent = YouTubeMusicClient.ANDROID_PLAYER_UA)
             c.startsWith("IOS") -> StreamHttpHeaders(userAgent = YouTubeMusicClient.IOS_PLAYER_UA)
-            c.startsWith("VISIONOS") -> StreamHttpHeaders(userAgent = VISIONOS_UA)
+            c.startsWith("VISIONOS") -> StreamHttpHeaders(userAgent = YouTubeMusicClient.VISIONOS_PLAYER_UA)
             c.startsWith("TVHTML5") -> StreamHttpHeaders(userAgent = TV_SAMSUNG_UA)
             else -> StreamHttpHeaders(userAgent = STREAM_UA, referer = "https://www.youtube.com/", origin = "https://www.youtube.com")
         }
@@ -421,10 +611,51 @@ object NewPipeStreamResolver {
     suspend fun resolveAudioStream(videoId: String): ResolvedStream? = resolveAudioStreams(videoId).firstOrNull()
 
     /**
+     * Lightweight single 1-byte Range check strictly past the 1 MiB cutoff (`1,048,576`).
+     * Returns `206` immediately for short streams (`clen <= 1_048_576`) without sending a 416 range.
+     */
+    suspend fun probePastThresholdOnly(urlStr: String, headers: StreamHttpHeaders): Int {
+        val clen = StreamRecovery.extractContentLengthFromUrl(urlStr)
+        val range = StreamRecovery.buildPastThresholdProbeRange(clen) ?: return 206
+        currentCoroutineContext().ensureActive()
+        var conn: HttpURLConnection? = null
+        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
+        return try {
+            val opened = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3_800
+                readTimeout = 3_800
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", headers.userAgent)
+                if (headers.origin.isNotEmpty()) setRequestProperty("Origin", headers.origin)
+                if (headers.referer.isNotEmpty()) setRequestProperty("Referer", headers.referer)
+                setRequestProperty("Range", range)
+            }
+            conn = opened
+            cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { opened.disconnect() }
+            }
+            currentCoroutineContext().ensureActive()
+            val code = opened.responseCode
+            if (code !in 200..299) return code
+            val read = opened.inputStream.use { it.read() }
+            if (read >= 0) code else -1
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
+            -1
+        } finally {
+            cancelHandle?.dispose()
+            conn?.disconnect()
+        }
+    }
+
+    /**
      * Tests the EXACT request ExoPlayer DefaultHttpDataSource executes (un-ranged GET reading >=4 KB)
      * plus an open-ended Range check so 403-gated streams never slip through a tiny 2KB slice probe.
      */
-    suspend fun probePlayableCode(urlStr: String, headers: StreamHttpHeaders): Int {
+    suspend fun probePlayableCode(urlStr: String, headers: StreamHttpHeaders): Int = coroutineScope {
         suspend fun singleProbe(range: String?): Int {
             currentCoroutineContext().ensureActive()
             var conn: HttpURLConnection? = null
@@ -447,9 +678,8 @@ object NewPipeStreamResolver {
                 currentCoroutineContext().ensureActive()
                 val code = opened.responseCode
                 if (code !in 200..299) return code
-                val buf = ByteArray(8192)
-                val read = opened.inputStream.use { it.read(buf) }
-                if (read > 0) code else -1
+                val read = opened.inputStream.use { it.read() }
+                if (read >= 0) code else -1
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -460,35 +690,20 @@ object NewPipeStreamResolver {
                 conn?.disconnect()
             }
         }
-        val byte0Code = if (isMobileSliceClient(urlStr)) {
-            // ANDROID/IOS mobile YouTube endpoints reject open-ended Range/unranged GET but serve bounded slices cleanly.
-            singleProbe("bytes=0-65535")
-        } else {
-            val unRanged = singleProbe(null)
-            if (unRanged != 200 && unRanged != 206) return unRanged
-            currentCoroutineContext().ensureActive()
-            singleProbe("bytes=0-")
-        }
-        if (byte0Code != 200 && byte0Code != 206) return byte0Code
-
-        // Probe 1 byte past the 1 MiB cutoff (`1,048,576`) so clients like ANDROID that serve Slice #1/#2
-        // then HTTP 403 at 1 MiB are rejected immediately instead of stalling ~63 s into playback.
+        // When stream exceeds 1 MiB, probe strictly past the 1 MiB cutoff (`1,048,576`) without a redundant bytes=0-0 probe.
         val clen = StreamRecovery.extractContentLengthFromUrl(urlStr)
         val pastThresholdRange = StreamRecovery.buildPastThresholdProbeRange(clen)
         if (pastThresholdRange != null) {
-            currentCoroutineContext().ensureActive()
-            val pastCode = singleProbe(pastThresholdRange)
+            val pastCode = probePastThresholdOnly(urlStr, headers)
             val urlClient = extractUrlClient(urlStr).ifEmpty { "UNKNOWN" }
             val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
             Log.i(
                 "MochyStream",
                 "probe client=$urlClient itag=$itag probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode clen=$clen",
             )
-            if (!StreamRecovery.isProbeRangePlayable(byte0Code, pastCode)) {
-                return if (pastCode in 200..299) -1 else pastCode
-            }
+            return@coroutineScope pastCode
         }
-        return byte0Code
+        singleProbe("bytes=0-0")
     }
 
     private class SimpleHttpDownloader : Downloader() {

@@ -59,7 +59,147 @@ object YouTubeMusicClient {
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     const val ANDROID_PLAYER_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
     const val IOS_PLAYER_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+    const val VISIONOS_PLAYER_UA = "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU OS 25_6_0 like Mac OS X)"
+    const val ANDROID_VR_PLAYER_UA = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
     private const val TIMEOUT_MS = 10_000
+    private const val DIRECT_PLAYER_TIMEOUT_MS = 4_500
+    private const val VISITOR_DATA_TTL_MS = 6L * 60L * 60L * 1000L
+    private const val CPN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    @Volatile
+    private var cachedVisitorData: String = ""
+
+    @Volatile
+    private var cachedVisitorAtMs: Long = 0L
+
+    private const val NEGATIVE_CLIENT_TTL_MS = 10L * 60L * 1000L
+    private val clientNegativeCacheUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    internal fun isClientNegativeCached(clientName: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val until = clientNegativeCacheUntilMs[clientName.uppercase()] ?: return false
+        return StreamRecovery.isNegativeCacheActive(until, nowMs)
+    }
+
+    internal fun markClientLoginRequired(clientName: String, nowMs: Long = System.currentTimeMillis()) {
+        clientNegativeCacheUntilMs[clientName.uppercase()] = nowMs + NEGATIVE_CLIENT_TTL_MS
+    }
+
+    internal fun clearClientNegativeCache() {
+        clientNegativeCacheUntilMs.clear()
+    }
+
+    internal fun invalidateCachedVisitorData() {
+        cachedVisitorData = ""
+        cachedVisitorAtMs = 0L
+    }
+
+    internal data class DirectPlayerClient(
+        val name: String,
+        val clientVersion: String,
+        val xClientName: String,
+        val userAgent: String,
+        val deviceMake: String = "",
+        val deviceModel: String = "",
+        val osName: String = "",
+        val osVersion: String = "",
+        val androidSdkVersion: Int = 0,
+    )
+
+    internal val DIRECT_PLAYER_CLIENTS: List<DirectPlayerClient> = listOf(
+        DirectPlayerClient(
+            name = "VISIONOS",
+            clientVersion = "1.02",
+            xClientName = "101",
+            userAgent = VISIONOS_PLAYER_UA,
+            deviceMake = "Apple",
+            deviceModel = "RealityDevice14,1",
+            osName = "visionOS",
+            osVersion = "25.6.0",
+        ),
+        DirectPlayerClient(
+            name = "IOS",
+            clientVersion = "20.10.4",
+            xClientName = "5",
+            userAgent = IOS_PLAYER_UA,
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+            osName = "iPhone",
+            osVersion = "18.3.2.22D82",
+        ),
+        DirectPlayerClient(
+            name = "ANDROID_VR",
+            clientVersion = "1.61.48",
+            xClientName = "28",
+            userAgent = ANDROID_VR_PLAYER_UA,
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            osName = "Android",
+            osVersion = "12L",
+            androidSdkVersion = 32,
+        ),
+    )
+
+    internal fun generateCpn(length: Int = 16): String {
+        val rng = java.util.concurrent.ThreadLocalRandom.current()
+        val chars = CharArray(length.coerceAtLeast(1))
+        for (i in chars.indices) {
+            chars[i] = CPN_CHARS[rng.nextInt(CPN_CHARS.length)]
+        }
+        return String(chars)
+    }
+
+    internal fun extractVisitorData(json: String): String {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return ""
+        return root.optJSONObject("responseContext")?.optString("visitorData").orEmpty().trim()
+    }
+
+    internal fun getCachedVisitorData(nowMs: Long = System.currentTimeMillis()): String {
+        val v = cachedVisitorData
+        return if (v.isNotEmpty() && nowMs - cachedVisitorAtMs < VISITOR_DATA_TTL_MS) v else ""
+    }
+
+    internal fun updateCachedVisitorData(value: String, nowMs: Long = System.currentTimeMillis()) {
+        val trimmed = value.trim()
+        if (trimmed.isNotEmpty()) {
+            cachedVisitorData = trimmed
+            cachedVisitorAtMs = nowMs
+        }
+    }
+
+    internal fun buildDirectPlayerPayload(
+        videoId: String,
+        client: DirectPlayerClient,
+        visitorData: String,
+        cpn: String,
+    ): String {
+        val clientObj = JSONObject()
+            .put("clientName", client.name)
+            .put("clientVersion", client.clientVersion)
+            .put("hl", "en")
+            .put("gl", "US")
+        if (client.deviceMake.isNotEmpty()) clientObj.put("deviceMake", client.deviceMake)
+        if (client.deviceModel.isNotEmpty()) clientObj.put("deviceModel", client.deviceModel)
+        if (client.osName.isNotEmpty()) clientObj.put("osName", client.osName)
+        if (client.osVersion.isNotEmpty()) clientObj.put("osVersion", client.osVersion)
+        if (client.androidSdkVersion > 0) clientObj.put("androidSdkVersion", client.androidSdkVersion)
+        if (visitorData.isNotEmpty()) clientObj.put("visitorData", visitorData)
+        return JSONObject()
+            .put("videoId", videoId)
+            .put("cpn", cpn)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true)
+            .put("context", JSONObject().put("client", clientObj))
+            .toString()
+    }
+
+    data class DirectResolveResult(
+        val streams: List<ResolvedStream>,
+        val resolveSource: String,
+        val directMs: Long,
+        val candidatesProbed: Int,
+        val visitorDataCached: Boolean,
+        val cpnPrefix: String,
+    )
 
     private val viewsOrPlaysRegex = Regex("""^[\d.,]+[kmb]?\s+(?:plays?|views?|listens?)$""", RegexOption.IGNORE_CASE)
 
@@ -330,73 +470,147 @@ object YouTubeMusicClient {
     }
 
     /**
-     * Anonymous direct player fallback — only returns streams that pass GET/Range verification
-     * with their matching client User-Agent.
+     * Direct InnerTube /youtubei/v1/player hot path (VISIONOS -> IOS -> ANDROID_VR).
+     * Never falls back blindly to ANDROID (known 1 MiB HTTP 403 cutoff on affected tracks).
+     * When [verifyPast1MiB] is false (live tap), returns plain-URL candidates immediately and
+     * lets the caller run the 1 MiB check concurrently while ExoPlayer opens byte 0.
      */
-    suspend fun resolveVerifiedAudioStreams(videoId: String): List<ResolvedStream> = withContext(Dispatchers.IO) {
-        if (videoId.isBlank()) return@withContext emptyList()
-        val verified = mutableListOf<ResolvedStream>()
+    internal suspend fun resolveDirectAudioStreams(
+        videoId: String,
+        excludedClients: Set<String> = emptySet(),
+        verifyPast1MiB: Boolean = false,
+        clients: List<DirectPlayerClient> = DIRECT_PLAYER_CLIENTS,
+    ): DirectResolveResult = withContext(Dispatchers.IO) {
+        if (videoId.isBlank()) {
+            return@withContext DirectResolveResult(emptyList(), "direct-none", 0L, 0, false, "")
+        }
+        val excludedUpper = excludedClients.mapTo(HashSet()) { it.uppercase() }
+        val tStart = android.os.SystemClock.elapsedRealtime()
+        val visitor = getCachedVisitorData()
+        val visitorCached = visitor.isNotEmpty()
+        val cpn = generateCpn(16)
+        val cpnPrefix = cpn.take(6)
+        var totalProbed = 0
 
-        val androidBody = JSONObject().apply {
-            put("videoId", videoId)
-            put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject()
-                        .put("clientName", "ANDROID")
-                        .put("clientVersion", "20.10.38")
-                        .put("androidSdkVersion", 34)
-                        .put("hl", "en")
-                        .put("gl", "US"),
-                ),
-            )
-        }.toString()
-        postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", androidBody, emptyMap(), ANDROID_PLAYER_UA)
-            ?.let { parseDirectAudioStreams(it, ANDROID_PLAYER_UA) }
-            ?.forEach { candidate ->
-                val headers = StreamHttpHeaders(userAgent = ANDROID_PLAYER_UA)
-                val code = NewPipeStreamResolver.probePlayableCode(candidate.url, headers)
-                if (code == 200 || code == 206) {
-                    StreamHeadersRegistry.register(candidate.url, headers)
-                    android.util.Log.i("MochyStream", "verified client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
-                    verified += candidate
-                } else {
-                    android.util.Log.w("MochyStream", "rejected client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
-                }
+        for (client in clients) {
+            if (client.name.uppercase() in excludedUpper) continue
+            if (isClientNegativeCached(client.name)) {
+                android.util.Log.i("MochyStream", "direct skip client=${client.name} vid=$videoId reason=login-required-negcache")
+                continue
             }
-        if (verified.isNotEmpty()) return@withContext verified
+            val tClient = android.os.SystemClock.elapsedRealtime()
+            val headersMap = buildMap<String, String> {
+                put("X-YouTube-Client-Name", client.xClientName)
+                put("X-YouTube-Client-Version", client.clientVersion)
+                if (visitor.isNotEmpty()) put("X-Goog-Visitor-Id", visitor)
+            }
+            val payload = buildDirectPlayerPayload(videoId, client, visitor, cpn)
+            val resp = postJsonWithStatus(
+                urlStr = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&cpn=$cpn",
+                body = payload,
+                extraHeaders = headersMap,
+                userAgent = client.userAgent,
+                timeoutMs = DIRECT_PLAYER_TIMEOUT_MS,
+            )
+            if (resp.body == null) {
+                android.util.Log.w(
+                    "MochyStream",
+                    "direct skip client=${client.name} vid=$videoId http=${resp.httpCode} elapsedMs=${android.os.SystemClock.elapsedRealtime() - tClient} visitorDataCached=$visitorCached cpn=$cpnPrefix",
+                )
+                continue
+            }
+            val respVisitor = extractVisitorData(resp.body)
+            if (respVisitor.isNotEmpty()) updateCachedVisitorData(respVisitor)
 
-        val iosBody = JSONObject().apply {
-            put("videoId", videoId)
-            put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject()
-                        .put("clientName", "IOS")
-                        .put("clientVersion", "20.10.4")
-                        .put("deviceModel", "iPhone16,2")
-                        .put("hl", "en")
-                        .put("gl", "US"),
-                ),
-            )
-        }.toString()
-        postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", iosBody, emptyMap(), IOS_PLAYER_UA)
-            ?.let { parseDirectAudioStreams(it, IOS_PLAYER_UA) }
-            ?.forEach { candidate ->
-                val headers = StreamHttpHeaders(userAgent = IOS_PLAYER_UA)
-                val code = NewPipeStreamResolver.probePlayableCode(candidate.url, headers)
-                if (code == 200 || code == 206) {
-                    StreamHeadersRegistry.register(candidate.url, headers)
-                    android.util.Log.i("MochyStream", "verified client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
-                    verified += candidate
-                } else {
-                    android.util.Log.w("MochyStream", "rejected client=${candidate.client} vid=$videoId itag=${candidate.itag} kbps=${candidate.bitrateBps / 1000} probeCode=$code")
+            val parsed = parseDirectAudioStreams(resp.body, client.userAgent)
+            if (parsed.isEmpty()) {
+                val status = runCatching {
+                    JSONObject(resp.body).optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+                }.getOrNull().orEmpty()
+                if (status.equals("LOGIN_REQUIRED", ignoreCase = true) && client.name.equals("ANDROID_VR", ignoreCase = true)) {
+                    markClientLoginRequired(client.name)
                 }
+                android.util.Log.w(
+                    "MochyStream",
+                    "direct empty client=${client.name} vid=$videoId playability=$status elapsedMs=${android.os.SystemClock.elapsedRealtime() - tClient} visitorDataCached=$visitorCached cpn=$cpnPrefix",
+                )
+                continue
             }
-        verified
+            val streamHdrs = StreamHttpHeaders(userAgent = client.userAgent)
+            if (!verifyPast1MiB) {
+                val tagged = parsed.map { s ->
+                    StreamHeadersRegistry.register(s.url, streamHdrs)
+                    s.copy(client = client.name)
+                }
+                val chosen = tagged.first()
+                val clen = StreamRecovery.extractContentLengthFromUrl(chosen.url)
+                val directMs = android.os.SystemClock.elapsedRealtime() - tStart
+                android.util.Log.i(
+                    "MochyStream",
+                    "resolveSource=direct-${client.name} vid=$videoId itag=${chosen.itag} avgKbps=${chosen.bitrateBps / 1000} clen=$clen directMs=$directMs candidatesProbed=0 visitorDataCached=$visitorCached cpn=$cpnPrefix",
+                )
+                return@withContext DirectResolveResult(
+                    streams = tagged,
+                    resolveSource = "direct-${client.name}",
+                    directMs = directMs,
+                    candidatesProbed = 0,
+                    visitorDataCached = visitorCached,
+                    cpnPrefix = cpnPrefix,
+                )
+            }
+
+            for ((idx, candidate) in parsed.withIndex()) {
+                totalProbed++
+                val probeCode = NewPipeStreamResolver.probePastThresholdOnly(candidate.url, streamHdrs)
+                if (probeCode == 206 || probeCode == 200) {
+                    val tagged = candidate.copy(client = client.name)
+                    StreamHeadersRegistry.register(tagged.url, streamHdrs)
+                    val clen = StreamRecovery.extractContentLengthFromUrl(tagged.url)
+                    val directMs = android.os.SystemClock.elapsedRealtime() - tStart
+                    android.util.Log.i(
+                        "MochyStream",
+                        "resolveSource=direct-${client.name} vid=$videoId itag=${tagged.itag} avgKbps=${tagged.bitrateBps / 1000} clen=$clen probeCode=$probeCode directMs=$directMs candidatesProbed=$totalProbed visitorDataCached=$visitorCached cpn=$cpnPrefix",
+                    )
+                    return@withContext DirectResolveResult(
+                        streams = listOf(tagged),
+                        resolveSource = "direct-${client.name}",
+                        directMs = directMs,
+                        candidatesProbed = totalProbed,
+                        visitorDataCached = visitorCached,
+                        cpnPrefix = cpnPrefix,
+                    )
+                }
+                android.util.Log.w(
+                    "MochyStream",
+                    "direct rejected client=${client.name} vid=$videoId itag=${candidate.itag} probeCode=$probeCode",
+                )
+                if (StreamRecovery.shouldFailFastSiblingProbesOn403(idx, probeCode)) break
+            }
+        }
+        val directMs = android.os.SystemClock.elapsedRealtime() - tStart
+        DirectResolveResult(
+            streams = emptyList(),
+            resolveSource = "direct-none",
+            directMs = directMs,
+            candidatesProbed = totalProbed,
+            visitorDataCached = visitorCached,
+            cpnPrefix = cpnPrefix,
+        )
     }
+
+    /**
+     * Anonymous direct player fallback — verifies past 1 MiB using VISIONOS -> IOS -> ANDROID_VR
+     * (never falls back blindly to ANDROID).
+     */
+    suspend fun resolveVerifiedAudioStreams(
+        videoId: String,
+        excludedClients: Set<String> = emptySet(),
+    ): List<ResolvedStream> =
+        resolveDirectAudioStreams(
+            videoId = videoId,
+            excludedClients = excludedClients,
+            verifyPast1MiB = true,
+        ).streams
 
     suspend fun resolveAudioStream(videoId: String): ResolvedStream? =
         resolveVerifiedAudioStreams(videoId).firstOrNull()
@@ -675,11 +889,12 @@ object YouTubeMusicClient {
             val bps = StreamRecovery.resolveStreamBitrateBps(avgBps, peakBps)
             val clientTag = NewPipeStreamResolver.extractUrlClient(url).ifEmpty { "DIRECT" }
             val pref = when {
-                itag == 774 -> 6000
-                itag == 251 -> 5000
-                itag == 140 -> 4500
-                mime.contains("opus") || mime.contains("webm") -> 1200
-                else -> 900
+                itag == 774 -> 60_000
+                itag == 251 -> 50_000
+                itag == 250 -> 40_000
+                itag == 140 -> 30_000
+                mime.contains("opus") || mime.contains("webm") -> 20_000
+                else -> 10_000
             }
             out += (bps / 100 + pref) to ResolvedStream(
                 url = url,
@@ -766,19 +981,22 @@ object YouTubeMusicClient {
         return root.toString()
     }
 
-    private fun postJson(
+    private data class HttpPostResult(val httpCode: Int, val body: String?)
+
+    private fun postJsonWithStatus(
         urlStr: String,
         body: String,
         extraHeaders: Map<String, String>,
         userAgent: String = WEB_REMIX_UA,
-    ): String? {
+        timeoutMs: Int = TIMEOUT_MS,
+    ): HttpPostResult {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("User-Agent", userAgent)
                 if (urlStr.contains("music.youtube.com")) {
@@ -789,14 +1007,25 @@ object YouTubeMusicClient {
                 for ((k, v) in extraHeaders) setRequestProperty(k, v)
             }
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val code = conn.responseCode
+            if (code !in 200..299) return HttpPostResult(code, null)
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val vd = extractVisitorData(text)
+            if (vd.isNotEmpty()) updateCachedVisitorData(vd)
+            HttpPostResult(code, text)
         } catch (_: Throwable) {
-            null
+            HttpPostResult(-1, null)
         } finally {
             conn?.disconnect()
         }
     }
+
+    private fun postJson(
+        urlStr: String,
+        body: String,
+        extraHeaders: Map<String, String>,
+        userAgent: String = WEB_REMIX_UA,
+    ): String? = postJsonWithStatus(urlStr, body, extraHeaders, userAgent, TIMEOUT_MS).body
 
     private fun findFirstObject(value: Any?, key: String): JSONObject? {
         when (value) {

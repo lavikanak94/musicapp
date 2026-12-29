@@ -36,8 +36,11 @@ import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.AudioDspBridge
 import com.mochy.android.playback.MochyPlaybackService
+import com.mochy.android.playback.NextTrackPreloader
 import com.mochy.android.playback.PlaybackHistoryState
 import com.mochy.android.playback.PlaybackTransportBridge
+import com.mochy.android.playback.PreloadTargetSelector
+import com.mochy.android.playback.PreloadedHeadCache
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
 import com.mochy.android.playback.StepNextResult
@@ -160,6 +163,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingRestoreTrackKey: String = ""
     private var awaitingReadyAfterResolve: Boolean = false
     private var lastPrepareAtMs: Long = 0L
+    private var lastTrackTapAtMs: Long = 0L
+    private var lastPreloadHitAtMs: Long = 0L
     private val trackById = mutableMapOf<String, Track>()
     private var lastQueueSaveMs: Long = 0L
     private var automixContinuation: String = ""
@@ -177,12 +182,36 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         trackKeyOf = ::trackKey,
         currentTrackKey = { trackKey(_state.value.currentTrack) },
         allowLowBandwidthFallback = { settingsStore.settings.value.allowLowBandwidthFallback },
+        currentPositionMs = { controller?.currentPosition ?: 0L },
         onResolvingChanged = { resolving ->
             _state.update { it.copy(isResolvingStream = resolving, isEnded = if (resolving) false else it.isEnded) }
         },
         onStartResolvedStream = ::startResolvedStream,
         onError = ::showTransientError,
     )
+
+    private val preloader = NextTrackPreloader(
+        scope = viewModelScope,
+        allowLowBandwidthFallback = { settingsStore.settings.value.allowLowBandwidthFallback },
+        currentGenerationId = { recovery.currentGenerationId() },
+    )
+
+    private fun refreshPreloadAfterReady(reason: String = "") {
+        val cur = _state.value
+        val target = PreloadTargetSelector.selectNextTarget(
+            repeatMode = cur.repeatMode,
+            currentTrack = cur.currentTrack,
+            queue = cur.queue,
+            queueIndex = cur.queueIndex,
+            automixEnabled = cur.settings.upNextAutoplay,
+            automixTracks = cur.automixTracks,
+        )
+        if (controller?.playbackState == Player.STATE_READY) {
+            preloader.scheduleAfterReady(recovery.currentGenerationId(), target)
+        } else if (reason.isNotEmpty()) {
+            preloader.cancelAndInvalidate(reason)
+        }
+    }
 
     private val lyricsCoordinator = LyricsCoordinator(
         scope = viewModelScope,
@@ -233,12 +262,20 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             val clearResolving = StreamRecovery.shouldClearResolvingOnReady(awaitingReadyAfterResolve, isReady)
             if (clearResolving) {
                 awaitingReadyAfterResolve = false
-                val prepareMs = if (lastPrepareAtMs > 0L) android.os.SystemClock.elapsedRealtime() - lastPrepareAtMs else -1L
+                val now = android.os.SystemClock.elapsedRealtime()
+                val prepareMs = if (lastPrepareAtMs > 0L) now - lastPrepareAtMs else -1L
+                val tapToReadyMs = if (lastTrackTapAtMs > 0L) now - lastTrackTapAtMs else -1L
+                val preloadHitMs = if (lastPreloadHitAtMs > 0L) now - lastPreloadHitAtMs else -1L
+                lastPreloadHitAtMs = 0L
                 val curTrack = _state.value.currentTrack
+                val transitionSuffix = if (preloadHitMs >= 0L) " transitionToReadyMs=$preloadHitMs" else ""
                 Log.i(
                     "MochyStream",
-                    "ready vid=${curTrack?.ytVideoId.orEmpty()} kbps=${(curTrack?.bitrateBps ?: 0) / 1000} pos=${c?.currentPosition ?: 0} buf=${c?.bufferedPosition ?: 0} dur=${c?.duration ?: 0} prepareToReadyMs=$prepareMs",
+                    "ready vid=${curTrack?.ytVideoId.orEmpty()} kbps=${(curTrack?.bitrateBps ?: 0) / 1000} pos=${c?.currentPosition ?: 0} buf=${c?.bufferedPosition ?: 0} dur=${c?.duration ?: 0} prepareToReadyMs=$prepareMs tapToReadyMs=$tapToReadyMs$transitionSuffix",
                 )
+            }
+            if (isReady) {
+                refreshPreloadAfterReady("state-ready")
             }
             _state.update {
                 it.copy(
@@ -280,6 +317,10 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 "player-error err=${error.errorCodeName} vid=${curTrack?.ytVideoId.orEmpty()} pos=${c?.currentPosition ?: 0} buf=${c?.bufferedPosition ?: 0} dur=${c?.duration ?: 0} kbps=${(curTrack?.bitrateBps ?: 0) / 1000} msg=${error.message}",
             )
             if (curTrack != null && curTrack.isOnline) {
+                if (curTrack.uriString.isNotEmpty()) {
+                    preloader.evictUrl(curTrack.uriString)
+                    PreloadedHeadCache.evict(curTrack.uriString)
+                }
                 val reported = c?.currentPosition ?: 0L
                 if (recovery.recoverOnlineStreamAtPosition(curTrack, reason = error.errorCodeName, reportedPosMs = reported)) {
                     return
@@ -435,6 +476,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 .filterNot { it.ytVideoId in currentKeys }
             _state.update { it.copy(automixTracks = merged, automixLoading = false) }
             PlaybackTransportBridge.notifyCommandsChanged()
+            refreshPreloadAfterReady("automix-refill")
             Log.i(TAG, "Automix (∞) loaded=${page.tracks.size} total=${merged.size} seed=$vid")
         }
     }
@@ -607,6 +649,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         if (cur.includeVoiceNotes != prevInclude) scanLibrary()
         if (cur.onlineDiscoveryEnabled && !prevOnline) refreshYouTube(verifyAccount = auth.isSignedIn())
         if (cur.upNextAutoplay && !prevAuto) _state.value.currentTrack?.let(::refillAutomixIfNeeded)
+        if (cur.upNextAutoplay != prevAuto) refreshPreloadAfterReady("automix-toggle")
     }
 
     fun selectAccountProfile(index: Int) {
@@ -729,6 +772,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             c!!.addMediaItem(buildMediaItem(track))
         }
         PlaybackTransportBridge.notifyCommandsChanged()
+        refreshPreloadAfterReady("enqueue-up-next")
     }
 
     fun jumpToPlayedHistoryIndex(historyIndex: Int) {
@@ -758,6 +802,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         automixSeedVideoId = ""
         automixContinuation = ""
         _state.update { it.copy(automixTracks = emptyList()) }
+        refreshPreloadAfterReady("automix-restart")
         refillAutomixIfNeeded(track)
     }
 
@@ -793,6 +838,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             c.removeMediaItem(index)
         }
+        refreshPreloadAfterReady("queue-remove")
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
@@ -819,6 +865,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 db.saveQueueState(updatedQueue, updatedIdx, _positionMs.value)
             }
         }
+        refreshPreloadAfterReady("queue-move")
     }
 
     fun clearQueue() {
@@ -846,6 +893,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        refreshPreloadAfterReady("queue-clear")
         PlaybackTransportBridge.notifyCommandsChanged()
     }
 
@@ -1143,8 +1191,24 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         PlaybackTransportBridge.notifyCommandsChanged()
-        activateTrackMetadata(track)
-        recovery.resolveAndPlay(track, safeStartPos)
+        lastTrackTapAtMs = android.os.SystemClock.elapsedRealtime()
+        lastPreloadHitAtMs = 0L
+        val preloaded = if (safeStartPos == 0L) preloader.consumeIfReady(track) else null
+        if (preloaded != null) {
+            lastPreloadHitAtMs = lastTrackTapAtMs
+            val preloadAgeMs = (System.currentTimeMillis() - preloaded.preloadedAtMs).coerceAtLeast(0L)
+            val artCached = ArtworkLoader.getMemoryCached(track.artUrl) != null
+            Log.i(
+                "MochyStream",
+                "resolveSource=preload-hit vid=${track.ytVideoId} client=${preloaded.stream.client} itag=${preloaded.stream.itag} preloadAgeMs=$preloadAgeMs headBytes=${preloaded.headBytes} artCached=$artCached origSource=${preloaded.resolveSource}",
+            )
+            activateTrackMetadata(track)
+            recovery.startPreloadedStream(track, preloaded.stream, safeStartPos)
+        } else {
+            preloader.cancelAndInvalidate("track-start")
+            activateTrackMetadata(track)
+            recovery.resolveAndPlay(track, safeStartPos)
+        }
     }
 
     private fun startResolvedStream(track: Track, stream: ResolvedStream, resumePositionMs: Long = 0L) {
@@ -1333,6 +1397,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         val next = !_state.value.shuffleEnabled
         controller?.shuffleModeEnabled = next
         _state.update { it.copy(shuffleEnabled = next) }
+        refreshPreloadAfterReady("shuffle-toggle")
     }
 
     fun cycleRepeatMode() {
@@ -1343,6 +1408,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             RepeatModeState.ONE -> Player.REPEAT_MODE_ONE
         }
         _state.update { it.copy(repeatMode = next) }
+        refreshPreloadAfterReady("repeat-toggle")
     }
 
     fun setSearchQuery(query: String) {
@@ -1409,13 +1475,22 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         enrichJob?.cancel()
         enrichJob = viewModelScope.launch {
             val enriched = if (track.isOnline) track else MediaScanner.enrichTrackFormat(getApplication(), track)
-            trackById[enriched.id.toString()] = enriched
+            if (!track.isOnline || trackById[enriched.id.toString()]?.uriString.isNullOrEmpty()) {
+                trackById[enriched.id.toString()] = enriched
+            }
             val art = if (track.isOnline) ArtworkLoader.load(track.artUrl) else MediaScanner.loadArtwork(getApplication(), enriched)
             val palette = withContext(Dispatchers.Default) { ArtworkPaletteExtractor.extract(art) }
             Log.i(TAG, "Palette extracted colors=${palette.meshColors.size} mono=${palette.isMonochrome}")
             _state.update { cur ->
                 if (trackKey(cur.currentTrack) == key) {
-                    cur.copy(currentTrack = enriched, artwork = art, palette = palette, onlineCacheBytes = ArtworkLoader.cacheSizeBytes())
+                    val live = cur.currentTrack
+                    // Never clobber resolved stream fields (uriString/bitrateBps/mimeType) when preload-hit finishes first.
+                    val mergedTrack = if (track.isOnline && live != null && (live.bitrateBps > 0 || live.uriString.isNotEmpty())) {
+                        live
+                    } else {
+                        enriched
+                    }
+                    cur.copy(currentTrack = mergedTrack, artwork = art, palette = palette, onlineCacheBytes = ArtworkLoader.cacheSizeBytes())
                 } else cur
             }
         }
@@ -1428,6 +1503,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         enrichJob?.cancel()
         lyricsCoordinator.cancel()
         recovery.cancel()
+        preloader.cancelAndInvalidate("onCleared")
         searchJob?.cancel()
         automixJob?.cancel()
         errorClearJob?.cancel()

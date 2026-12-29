@@ -129,6 +129,8 @@ internal fun NowPlayingScreen(
     onPlayAutomixIndex: (Int) -> Unit,
     onMoreTrack: (Track) -> Unit,
     onPlayPlayedHistoryIndex: (Int) -> Unit = {},
+    errorText: String = "",
+    onDismissError: () -> Unit = {},
 ) {
     val isMorphed = activePage == "lyrics" || activePage == "queue"
     var lastMorphedPage by remember { mutableStateOf("lyrics") }
@@ -517,6 +519,16 @@ internal fun NowPlayingScreen(
                             )
                         }
                     }
+
+                    // Dedicated error banner slot strictly above the clipped lyrics/queue viewport (zero lyric bleed-through).
+                    MochyErrorToast(
+                        errorText = errorText,
+                        nowPlayingOpen = false,
+                        onDismiss = onDismissError,
+                        useStatusBarsPadding = false,
+                        opaqueSurface = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
 
                     Box(
                         modifier = Modifier

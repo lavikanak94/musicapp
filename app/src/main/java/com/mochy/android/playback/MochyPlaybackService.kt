@@ -141,6 +141,8 @@ private class PerUrlHeadersDataSource : DataSource {
     private var curPos: Long = 0L
     private var endPos: Long = C.LENGTH_UNSET.toLong()
     private var sliceRemaining: Long = 0L
+    private var headCursor: HeadSliceCursor? = null
+    private var isFirstSliceInOpen: Boolean = false
 
     companion object {
         private const val CHUNK_BYTES_MOBILE = 512 * 1024L
@@ -195,9 +197,11 @@ private class PerUrlHeadersDataSource : DataSource {
             ?.value?.firstOrNull().orEmpty()
         val client = NewPipeStreamResolver.extractUrlClient(urlStr).ifEmpty { "UNKNOWN" }
         val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
+        val isFirstSlice = isFirstSliceInOpen || curPos == 0L
+        isFirstSliceInOpen = false
         Log.i(
             "MochyStream",
-            "slice open client=$client itag=$itag curPos=$curPos chunkLen=$chunkLen opened=$opened endPos=$endPos contentRange='$contentRange' elapsedMs=$elapsed",
+            "slice open client=$client itag=$itag curPos=$curPos chunkLen=$chunkLen opened=$opened endPos=$endPos contentRange='$contentRange' ${if (isFirstSlice) "slice1Ms=$elapsed" else "elapsedMs=$elapsed"}",
         )
         // Guard against servers ignoring Range on a mid-stream reopen (only trust Content-Range for curPos > 0).
         if (curPos > 0L && extractContentRangeTotal(ds.responseHeaders) == null) {
@@ -227,6 +231,7 @@ private class PerUrlHeadersDataSource : DataSource {
         httpFactory = factory
         baseUri = dataSpec.uri
         curPos = dataSpec.position
+        isFirstSliceInOpen = true
 
         val isGoogleVideo = url.contains("googlevideo.com", ignoreCase = true)
         val isMobileClient = NewPipeStreamResolver.isMobileSliceClient(url)
@@ -246,6 +251,29 @@ private class PerUrlHeadersDataSource : DataSource {
             clen != null && clen > 0L -> clen
             else -> C.LENGTH_UNSET.toLong()
         }
+
+        // Fast path: serve preloaded head slice (<= 512 KiB) from memory when starting inside it,
+        // then seamlessly hand off to HTTP Range starting at `headBytes.size` (zero gap / zero dupe).
+        val cachedHead = PreloadedHeadCache.get(url)
+        if (cachedHead != null && dataSpec.position in 0L until cachedHead.bytes.size.toLong()) {
+            if (endPos == C.LENGTH_UNSET.toLong() && cachedHead.totalBytes > 0L) {
+                endPos = cachedHead.totalBytes
+            }
+            headCursor = HeadSliceCursor(cachedHead.bytes, dataSpec.position)
+            val client = NewPipeStreamResolver.extractUrlClient(url).ifEmpty { "UNKNOWN" }
+            val itag = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.getOrNull(1).orEmpty()
+            Log.i(
+                "MochyStream",
+                "slice open client=$client itag=$itag curPos=$curPos chunkLen=${cachedHead.bytes.size} opened=${cachedHead.bytes.size} endPos=$endPos contentRange='memory-head' slice1Ms=0 headBytes=${cachedHead.bytes.size}",
+            )
+            return if (endPos != C.LENGTH_UNSET.toLong()) {
+                (endPos - dataSpec.position).coerceAtLeast(0L)
+            } else {
+                C.LENGTH_UNSET.toLong()
+            }
+        }
+        headCursor = null
+
         if (!openNextChunk()) {
             throw IOException("Failed to open initial stream slice at pos=$curPos")
         }
@@ -268,6 +296,21 @@ private class PerUrlHeadersDataSource : DataSource {
         if (length == 0) return 0
         if (!chunkedMode) return delegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
         if (endPos != C.LENGTH_UNSET.toLong() && curPos >= endPos) return C.RESULT_END_OF_INPUT
+        val hc = headCursor
+        if (hc != null) {
+            if (hc.isActive) {
+                val n = hc.read(buffer, offset, length)
+                if (n > 0) {
+                    curPos = hc.position
+                    return n
+                }
+            }
+            headCursor = null
+            baseUri?.toString()?.let(PreloadedHeadCache::evict)
+            if (endPos != C.LENGTH_UNSET.toLong() && curPos >= endPos) {
+                return C.RESULT_END_OF_INPUT
+            }
+        }
         var chunkRetries = 0
         while (true) {
             val ds = delegate ?: try {
@@ -336,6 +379,7 @@ private class PerUrlHeadersDataSource : DataSource {
     override fun close() {
         chunkedMode = false
         sliceRemaining = 0L
+        headCursor = null
         try {
             delegate?.close()
         } finally {

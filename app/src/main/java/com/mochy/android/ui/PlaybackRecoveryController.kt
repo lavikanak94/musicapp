@@ -4,34 +4,55 @@ import android.util.Log
 import com.mochy.android.data.Track
 import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.ResolvedStream
+import com.mochy.android.online.StreamHeadersRegistry
 import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeMusicClient
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Coordinates online stream resolution, candidate tracking, and mid-stream error recovery
- * without downgrading quality to sub-80 kbps backups unless explicitly enabled.
+ * Coordinates online stream resolution, candidate tracking, concurrent past-1-MiB verification,
+ * and mid-stream error recovery. Every candidate accepted during recovery/fallback MUST pass
+ * the past-1-MiB HTTP 206 check (when clen > 1 MiB) before `prepare()`.
  */
 internal class PlaybackRecoveryController(
     private val scope: CoroutineScope,
     private val trackKeyOf: (Track?) -> String,
     private val currentTrackKey: () -> String,
     private val allowLowBandwidthFallback: () -> Boolean,
+    private val currentPositionMs: () -> Long = { 0L },
     private val onResolvingChanged: (Boolean) -> Unit,
     private val onStartResolvedStream: (Track, ResolvedStream, Long) -> Unit,
     private val onError: (String) -> Unit,
 ) {
     private var streamJob: Job? = null
+    private var asyncProbeJob: Job? = null
+    private var generationId: Long = 0L
+    private var activeStreamUrl: String = ""
+    private var activeVideoId: String = ""
+    private val proactivelySwappedClientsByVid = mutableMapOf<String, MutableSet<String>>()
+    private val failedUrlsByVid = mutableMapOf<String, MutableSet<String>>()
+    private val failedClientItagsByVid = mutableMapOf<String, MutableSet<String>>()
     private var streamCandidates: List<ResolvedStream> = emptyList()
     private var streamAttemptIndex: Int = 0
     private var streamRetryCount: Int = 0
     private var recoveredAtPosMs: Long = -1L
     var lastValidPositionMs: Long = 0L
 
+    fun currentGenerationId(): Long = generationId
+
     fun resetForNewTrack() {
+        generationId++
         streamJob?.cancel()
+        asyncProbeJob?.cancel()
+        streamJob = null
+        asyncProbeJob = null
+        activeStreamUrl = ""
+        activeVideoId = ""
         streamCandidates = emptyList()
         streamAttemptIndex = 0
         streamRetryCount = 0
@@ -46,6 +67,9 @@ internal class PlaybackRecoveryController(
                 Log.i(TAG, "[stream-guard] healthy playback +15s; reset retryCount=$streamRetryCount -> 0")
                 streamRetryCount = 0
                 recoveredAtPosMs = -1L
+                failedUrlsByVid.remove(activeVideoId)
+                failedClientItagsByVid.remove(activeVideoId)
+                proactivelySwappedClientsByVid.remove(activeVideoId)
             }
         }
     }
@@ -65,8 +89,23 @@ internal class PlaybackRecoveryController(
         )
     }
 
+    /**
+     * Starts an already past-1-MiB-verified preloaded stream immediately (zero resolve / probe wait).
+     */
+    fun startPreloadedStream(track: Track, stream: ResolvedStream, startPositionMs: Long = 0L) {
+        resetForNewTrack()
+        val safeStartPos = startPositionMs.coerceAtLeast(0L)
+        if (safeStartPos > 0L) lastValidPositionMs = safeStartPos
+        activeStreamUrl = stream.url
+        activeVideoId = track.ytVideoId
+        streamCandidates = listOf(stream)
+        streamAttemptIndex = 0
+        onStartResolvedStream(track, stream, safeStartPos)
+    }
+
     fun resolveAndPlay(track: Track, startPositionMs: Long = 0L) {
         resetForNewTrack()
+        val gen = generationId
         val safeStartPos = startPositionMs.coerceAtLeast(0L)
         if (safeStartPos > 0L) {
             lastValidPositionMs = safeStartPos
@@ -74,18 +113,18 @@ internal class PlaybackRecoveryController(
         val allowLowBw = allowLowBandwidthFallback()
         val expectedKey = trackKeyOf(track)
         val t0 = android.os.SystemClock.elapsedRealtime()
+        activeVideoId = track.ytVideoId
+        failedUrlsByVid.remove(track.ytVideoId)
+        failedClientItagsByVid.remove(track.ytVideoId)
+        proactivelySwappedClientsByVid.remove(track.ytVideoId)
         streamJob = scope.launch {
-            val primaryRaw = NewPipeStreamResolver.resolveAudioStreams(track.ytVideoId)
-            val primary = StreamRecovery.selectUsableStreams(primaryRaw, allowLowBw)
-            val candidates = if (primary.isNotEmpty()) {
-                primary
-            } else {
-                StreamRecovery.selectUsableStreams(
-                    YouTubeMusicClient.resolveVerifiedAudioStreams(track.ytVideoId),
-                    allowLowBw,
-                )
-            }
-            if (currentTrackKey() != expectedKey) return@launch
+            val meta = NewPipeStreamResolver.resolveAudioStreamsWithMeta(
+                videoId = track.ytVideoId,
+                excludedClients = emptySet(),
+                verifyPast1MiB = false,
+            )
+            val candidates = StreamRecovery.selectUsableStreams(meta.streams, allowLowBw)
+            if (gen != generationId || currentTrackKey() != expectedKey) return@launch
             if (candidates.isEmpty()) {
                 Log.w("MochyStream", "resolve reason=initial vid=${track.ytVideoId} result=empty elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}")
                 onResolvingChanged(false)
@@ -95,11 +134,136 @@ internal class PlaybackRecoveryController(
             streamCandidates = candidates
             streamAttemptIndex = 0
             val chosen = candidates.first()
+            activeStreamUrl = chosen.url
             Log.i(
                 "MochyStream",
-                "resolve reason=initial vid=${track.ytVideoId} client=${chosen.client} itag=${chosen.itag} kbps=${chosen.bitrateBps / 1000} elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
+                "resolve reason=initial vid=${track.ytVideoId} resolveSource=${meta.resolveSource} client=${chosen.client} itag=${chosen.itag} kbps=${chosen.bitrateBps / 1000} directMs=${meta.directMs} newPipeMs=${meta.newPipeMs} resolveTotalMs=${android.os.SystemClock.elapsedRealtime() - t0}",
             )
             onStartResolvedStream(track, chosen, safeStartPos)
+            if (meta.resolveSource.startsWith("direct-")) {
+                launchConcurrentPast1MiBProbe(track, chosen, gen, expectedKey, allowLowBw)
+            }
+        }
+    }
+
+    private suspend fun verifyCandidatePast1MiB(candidate: ResolvedStream, vid: String): Boolean {
+        val clen = StreamRecovery.extractContentLengthFromUrl(candidate.url)
+        if (StreamRecovery.buildPastThresholdProbeRange(clen) == null) return true
+        val hdrs = StreamHeadersRegistry.get(candidate.url)
+            ?: NewPipeStreamResolver.headersForUrlClient(candidate.url)
+        val pastCode = withContext(Dispatchers.IO) {
+            NewPipeStreamResolver.probePastThresholdOnly(candidate.url, hdrs)
+        }
+        val ok = StreamRecovery.isRecoveryCandidateVerified(clen, pastCode)
+        Log.i(
+            "MochyStream",
+            "probe-verify vid=$vid client=${candidate.client} itag=${candidate.itag} probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode ok=$ok clen=$clen",
+        )
+        if (!ok) {
+            failedUrlsByVid.getOrPut(vid) { mutableSetOf() } += candidate.url
+            failedClientItagsByVid.getOrPut(vid) { mutableSetOf() } += StreamRecovery.clientItagKey(candidate.client, candidate.itag)
+        }
+        return ok
+    }
+
+    private fun launchConcurrentPast1MiBProbe(
+        track: Track,
+        chosen: ResolvedStream,
+        probeGen: Long,
+        expectedKey: String,
+        allowLowBw: Boolean,
+    ) {
+        val clen = StreamRecovery.extractContentLengthFromUrl(chosen.url)
+        if (StreamRecovery.buildPastThresholdProbeRange(clen) == null) return
+        val hdrs = StreamHeadersRegistry.get(chosen.url)
+            ?: NewPipeStreamResolver.headersForUrlClient(chosen.url)
+        val clientKey = chosen.client.ifEmpty { NewPipeStreamResolver.extractUrlClient(chosen.url) }.uppercase()
+        asyncProbeJob?.cancel()
+        asyncProbeJob = scope.launch {
+            val tProbe = android.os.SystemClock.elapsedRealtime()
+            val pastCode = withContext(Dispatchers.IO) {
+                NewPipeStreamResolver.probePastThresholdOnly(chosen.url, hdrs)
+            }
+            val probeMs = android.os.SystemClock.elapsedRealtime() - tProbe
+            if (probeGen != generationId || currentTrackKey() != expectedKey) return@launch
+            Log.i(
+                "MochyStream",
+                "probe client=$clientKey vid=${track.ytVideoId} itag=${chosen.itag} probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode concurrentProbeMs=$probeMs mode=async clen=$clen",
+            )
+            val swappedSet = proactivelySwappedClientsByVid.getOrPut(track.ytVideoId) { mutableSetOf() }
+            if (!StreamRecovery.shouldTriggerProactive403Recovery(
+                    activeGeneration = generationId,
+                    probeGeneration = probeGen,
+                    activeUrl = activeStreamUrl,
+                    probeUrl = chosen.url,
+                    httpCode = pastCode,
+                    clientKey = clientKey,
+                    alreadySwappedClients = swappedSet,
+                )
+            ) {
+                return@launch
+            }
+            if (clientKey.isNotEmpty()) swappedSet += clientKey
+            failedUrlsByVid.getOrPut(track.ytVideoId) { mutableSetOf() } += chosen.url
+            failedClientItagsByVid.getOrPut(track.ytVideoId) { mutableSetOf() } += StreamRecovery.clientItagKey(chosen.client, chosen.itag)
+            val swapPos = StreamRecovery.computeRecoveryPositionMs(
+                reportedPosMs = currentPositionMs(),
+                lastValidPosMs = lastValidPositionMs,
+                durationMs = track.durationMs,
+            )
+            Log.w(
+                "MochyStream",
+                "proactive-403-swap vid=${track.ytVideoId} client=$clientKey http=$pastCode posMs=$swapPos excluded=${swappedSet.joinToString(",")}",
+            )
+            val tSwap = android.os.SystemClock.elapsedRealtime()
+            var replacementMeta = withContext(Dispatchers.IO) {
+                NewPipeStreamResolver.resolveAudioStreamsWithMeta(
+                    videoId = track.ytVideoId,
+                    excludedClients = swappedSet.toSet(),
+                    verifyPast1MiB = true,
+                )
+            }
+            if (probeGen != generationId || currentTrackKey() != expectedKey) return@launch
+            var replacement = StreamRecovery.pickRecoveryStream(replacementMeta.streams, chosen.mimeType, allowLowBw)
+            // Per-URL 403 on VISIONOS can succeed on a fresh cpn + visitorData refresh — never permanently blacklist it.
+            if (replacement == null) {
+                YouTubeMusicClient.invalidateCachedVisitorData()
+                delay(250L)
+                if (probeGen != generationId || currentTrackKey() != expectedKey) return@launch
+                Log.w("MochyStream", "proactive-403-swap retry-fresh vid=${track.ytVideoId} visitorDataInvalidated=true")
+                replacementMeta = withContext(Dispatchers.IO) {
+                    NewPipeStreamResolver.resolveAudioStreamsWithMeta(
+                        videoId = track.ytVideoId,
+                        excludedClients = emptySet(),
+                        verifyPast1MiB = true,
+                    )
+                }
+                if (probeGen != generationId || currentTrackKey() != expectedKey) return@launch
+                val nonFailed = StreamRecovery.filterNonFailedCandidates(
+                    replacementMeta.streams,
+                    failedUrlsByVid[track.ytVideoId].orEmpty(),
+                    emptySet(),
+                )
+                replacement = StreamRecovery.pickRecoveryStream(nonFailed, chosen.mimeType, allowLowBw)
+            }
+            if (replacement == null) {
+                Log.w("MochyStream", "proactive-403-swap exhausted vid=${track.ytVideoId}")
+                return@launch
+            }
+            val liveSwapPos = StreamRecovery.computeRecoveryPositionMs(
+                reportedPosMs = currentPositionMs(),
+                lastValidPosMs = lastValidPositionMs,
+                durationMs = track.durationMs,
+            )
+            activeStreamUrl = replacement.url
+            streamCandidates = StreamRecovery.selectUsableStreams(replacementMeta.streams, allowLowBw)
+            streamAttemptIndex = streamCandidates.indexOf(replacement).coerceAtLeast(0)
+            recoveredAtPosMs = liveSwapPos
+            Log.i(
+                "MochyStream",
+                "proactive-403-swapped vid=${track.ytVideoId} resolveSource=${replacementMeta.resolveSource} from=$clientKey to=${replacement.client} itag=${replacement.itag} prevKbps=${chosen.bitrateBps / 1000} newKbps=${replacement.bitrateBps / 1000} posMs=$liveSwapPos swapMs=${android.os.SystemClock.elapsedRealtime() - tSwap}",
+            )
+            onStartResolvedStream(track, replacement, liveSwapPos)
         }
     }
 
@@ -121,59 +285,108 @@ internal class PlaybackRecoveryController(
         val attempt = streamRetryCount
         val allowLowBw = allowLowBandwidthFallback()
         val expectedKey = trackKeyOf(curTrack)
-        Log.w("MochyStream", "resolve reason=error-recovery trigger=$reason vid=${curTrack.ytVideoId} savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES}")
+        val vid = curTrack.ytVideoId
+        val gen = ++generationId
+        asyncProbeJob?.cancel()
+        asyncProbeJob = null
+
+        val failedUrls = failedUrlsByVid.getOrPut(vid) { mutableSetOf() }
+        val failedClientItags = failedClientItagsByVid.getOrPut(vid) { mutableSetOf() }
+        if (activeStreamUrl.isNotBlank()) failedUrls += activeStreamUrl
+        if (curTrack.uriString.isNotBlank()) failedUrls += curTrack.uriString
+        streamCandidates.getOrNull(streamAttemptIndex)?.let {
+            failedUrls += it.url
+            failedClientItags += StreamRecovery.clientItagKey(it.client, it.itag)
+        }
+        Log.w(
+            "MochyStream",
+            "resolve reason=error-recovery trigger=$reason vid=$vid savedPosMs=$savedPos attempt=$attempt/${StreamRecovery.MAX_STREAM_RETRIES} failedUrls=${failedUrls.size}",
+        )
 
         streamJob?.cancel()
         val t0 = android.os.SystemClock.elapsedRealtime()
         streamJob = scope.launch {
             onResolvingChanged(true)
-            // Always re-resolve fresh peak-quality URLs first instead of stepping down to low-bitrate backups.
-            val freshPrimary = NewPipeStreamResolver.resolveAudioStreams(curTrack.ytVideoId)
-            val freshList = if (StreamRecovery.selectUsableStreams(freshPrimary, allowLowBw).isNotEmpty()) {
-                freshPrimary
-            } else {
-                YouTubeMusicClient.resolveVerifiedAudioStreams(curTrack.ytVideoId)
-            }
-            if (currentTrackKey() != expectedKey) return@launch
+            // Pass 1: fresh resolve across ALL direct clients (fresh cpn, never blacklisting VISIONOS) + NewPipe fallback.
+            // Every accepted stream is verified past 1 MiB (HTTP 206) inside resolveAudioStreamsWithMeta.
+            var freshMeta = NewPipeStreamResolver.resolveAudioStreamsWithMeta(
+                videoId = vid,
+                excludedClients = emptySet(),
+                verifyPast1MiB = true,
+            )
+            if (gen != generationId || currentTrackKey() != expectedKey) return@launch
+            var freshUsable = StreamRecovery.filterNonFailedCandidates(
+                StreamRecovery.selectUsableStreams(freshMeta.streams, allowLowBw),
+                failedUrls,
+                emptySet(),
+            )
 
-            val freshChosen = StreamRecovery.pickRecoveryStream(freshList, curTrack.mimeType, allowLowBw)
+            // Pass 2 (bounded once per recovery pass): invalidate visitorData on repeated 403 and retry fresh cpn.
+            if (freshUsable.isEmpty()) {
+                YouTubeMusicClient.invalidateCachedVisitorData()
+                delay(300L)
+                if (gen != generationId || currentTrackKey() != expectedKey) return@launch
+                Log.w("MochyStream", "recovery retry-fresh vid=$vid attempt=$attempt visitorDataInvalidated=true")
+                freshMeta = NewPipeStreamResolver.resolveAudioStreamsWithMeta(
+                    videoId = vid,
+                    excludedClients = emptySet(),
+                    verifyPast1MiB = true,
+                )
+                if (gen != generationId || currentTrackKey() != expectedKey) return@launch
+                freshUsable = StreamRecovery.filterNonFailedCandidates(
+                    StreamRecovery.selectUsableStreams(freshMeta.streams, allowLowBw),
+                    failedUrls,
+                    emptySet(),
+                )
+            }
+
+            val freshChosen = StreamRecovery.pickRecoveryStream(freshUsable, curTrack.mimeType, allowLowBw)
             if (freshChosen != null) {
-                streamCandidates = StreamRecovery.selectUsableStreams(freshList, allowLowBw)
-                streamAttemptIndex = streamCandidates.indexOf(freshChosen).coerceAtLeast(0)
+                activeStreamUrl = freshChosen.url
+                streamCandidates = freshUsable
+                streamAttemptIndex = freshUsable.indexOf(freshChosen).coerceAtLeast(0)
                 recoveredAtPosMs = savedPos
                 Log.i(
                     "MochyStream",
-                    "recovered source=fresh vid=${curTrack.ytVideoId} client=${freshChosen.client} itag=${freshChosen.itag} prevKbps=${curTrack.bitrateBps / 1000} newKbps=${freshChosen.bitrateBps / 1000} savedPosMs=$savedPos elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
+                    "recovered source=fresh resolveSource=${freshMeta.resolveSource} vid=$vid client=${freshChosen.client} itag=${freshChosen.itag} prevKbps=${curTrack.bitrateBps / 1000} newKbps=${freshChosen.bitrateBps / 1000} savedPosMs=$savedPos elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
                 )
                 onStartResolvedStream(curTrack, freshChosen, savedPos)
                 return@launch
             }
 
-            // Otherwise step only to another verified >= 80 kbps candidate — never collapse to 30-52 kbps.
-            val usableRemaining = StreamRecovery.selectUsableStreams(
-                streamCandidates.drop(streamAttemptIndex + 1),
-                allowLowBw,
+            // Pass 3: only consider unfailed backup candidates that explicitly pass the past-1-MiB HTTP 206 probe.
+            val candidateBackups = StreamRecovery.filterNonFailedCandidates(
+                StreamRecovery.selectUsableStreams(streamCandidates.drop(streamAttemptIndex + 1), allowLowBw),
+                failedUrls,
+                failedClientItags,
             )
-            val backup = usableRemaining.firstOrNull()
-            if (backup != null) {
-                streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
-                recoveredAtPosMs = savedPos
-                Log.i(
-                    "MochyStream",
-                    "recovered source=backup vid=${curTrack.ytVideoId} client=${backup.client} itag=${backup.itag} prevKbps=${curTrack.bitrateBps / 1000} newKbps=${backup.bitrateBps / 1000} savedPosMs=$savedPos elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
-                )
-                onStartResolvedStream(curTrack, backup, savedPos)
-                return@launch
+            for (backup in candidateBackups) {
+                if (gen != generationId || currentTrackKey() != expectedKey) return@launch
+                if (verifyCandidatePast1MiB(backup, vid)) {
+                    activeStreamUrl = backup.url
+                    streamAttemptIndex = streamCandidates.indexOf(backup).coerceAtLeast(streamAttemptIndex + 1)
+                    recoveredAtPosMs = savedPos
+                    Log.i(
+                        "MochyStream",
+                        "recovered source=backup vid=$vid client=${backup.client} itag=${backup.itag} prevKbps=${curTrack.bitrateBps / 1000} newKbps=${backup.bitrateBps / 1000} savedPosMs=$savedPos elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
+                    )
+                    onStartResolvedStream(curTrack, backup, savedPos)
+                    return@launch
+                }
             }
 
             onResolvingChanged(false)
-            onError("Stream interrupted at ${savedPos / 1000}s ($reason) without downgrading quality.")
+            onError("Unable to resume playback at ${savedPos / 1000}s ($reason).")
         }
         return true
     }
 
     fun cancel() {
+        generationId++
         streamJob?.cancel()
+        asyncProbeJob?.cancel()
+        streamJob = null
+        asyncProbeJob = null
     }
 
     companion object {
