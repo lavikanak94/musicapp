@@ -2,6 +2,7 @@ package com.mochy.android.playback
 
 import android.util.Log
 import com.mochy.android.data.Track
+import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.online.ArtworkLoader
 import com.mochy.android.online.NewPipeStreamResolver
 import com.mochy.android.online.ResolvedStream
@@ -149,6 +150,7 @@ data class PreloadedTrack(
 internal class NextTrackPreloader(
     private val scope: CoroutineScope,
     private val allowLowBandwidthFallback: () -> Boolean,
+    private val allowLyricsOnline: () -> Boolean = { true },
     private val currentGenerationId: () -> Long,
 ) {
     private var preloadJob: Job? = null
@@ -231,6 +233,25 @@ internal class NextTrackPreloader(
                 "MochyStream",
                 "preload ready vid=${target.ytVideoId} resolveSource=${meta.resolveSource} client=${chosen.client} itag=${chosen.itag} headBytes=${headBytes.size} artWarmed=$artWarmed elapsedMs=${android.os.SystemClock.elapsedRealtime() - t0}",
             )
+
+            // Safe n+1 SQLite lyrics preload: runs strictly AFTER audio head + cover warm completes,
+            // skips on existing SQLite hit or missing durationMs/title/artist, and reuses LyricsRepository.
+            if (currentGenerationId() != generationId || activeTargetKey != targetKey) return@launch
+            val skipReason = LyricsRepository.lyricsPreloadSkipReason(
+                track = target,
+                allowOnline = allowLyricsOnline(),
+                hasCachedEntry = withContext(Dispatchers.IO) { LyricsRepository.hasFreshCacheEntry(target) },
+            )
+            if (skipReason != null) {
+                Log.i("MochyLyrics", "source=preload vid=${target.ytVideoId} cacheHit=${skipReason == "sqlite-hit"} preloadSkippedReason=$skipReason")
+            } else {
+                LyricsRepository.fetchBestLyrics(
+                    track = target,
+                    bypassCache = false,
+                    allowOnline = true,
+                    logSource = "preload",
+                )
+            }
         }
     }
 

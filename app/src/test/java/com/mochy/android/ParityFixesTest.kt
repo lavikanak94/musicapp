@@ -2235,4 +2235,117 @@ class ParityFixesTest {
         assertFalse(shouldUseHttpEngine(sdkInt = 31, sExtensionVersion = 6))
         assertFalse(shouldUseHttpEngine(sdkInt = 26, sExtensionVersion = 0))
     }
+
+    @Test
+    fun lyricsEarlyExitNeverShortcutsWhileTtmlProvidersRemainOrScoreIsBeatable() {
+        val plain = ParsedLyrics(
+            lines = listOf(LyricLine(0L, 2_000L, "Hello")),
+            isSynced = false,
+            isWordSynced = false,
+            formatTag = "Text",
+            source = "LRCLIB",
+        )
+        val ttmlBg = ParsedLyrics(
+            lines = listOf(LyricLine(0L, 2_000L, "Hello", backgroundText = "yeah")),
+            isSynced = true,
+            isWordSynced = true,
+            isOfficialTtml = true,
+            formatTag = "TTML",
+            source = "Unison",
+        )
+        // Faster plain/low-rank response never short-circuits.
+        assertFalse(LyricsRepository.canShortCircuitWithWinner(LyricsRepository.rankScore(plain), ttmlProvidersRemaining = 0))
+        // Even an authoritative TTML+bg winner waits until ALL sibling TTML providers finish.
+        assertFalse(LyricsRepository.canShortCircuitWithWinner(LyricsRepository.rankScore(ttmlBg), ttmlProvidersRemaining = 1))
+        // Only once all TTML providers returned and rank >= UNBEATABLE_TTML_SCORE (4500) may we cancel lower tiers.
+        assertTrue(LyricsRepository.canShortCircuitWithWinner(LyricsRepository.rankScore(ttmlBg), ttmlProvidersRemaining = 0))
+        assertTrue(LyricsRepository.rankScore(ttmlBg) > LyricsRepository.rankScore(plain))
+    }
+
+    @Test
+    fun lyricsPreloadSkipReasonEnforcesDurationMetadataAndCacheHit() {
+        val valid = Track(
+            id = 1L,
+            uriString = "",
+            title = "Starboy",
+            artist = "The Weeknd",
+            album = "Starboy",
+            durationMs = 230_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = "34Na4j8AVgA",
+            isOnline = true,
+        )
+        assertNull(LyricsRepository.lyricsPreloadSkipReason(valid, allowOnline = true, hasCachedEntry = false))
+        assertEquals("sqlite-hit", LyricsRepository.lyricsPreloadSkipReason(valid, allowOnline = true, hasCachedEntry = true))
+        assertEquals("missing-duration", LyricsRepository.lyricsPreloadSkipReason(valid.copy(durationMs = 0L), allowOnline = true))
+        assertEquals("missing-artist", LyricsRepository.lyricsPreloadSkipReason(valid.copy(artist = "Unknown Artist"), allowOnline = true))
+        assertEquals("missing-title", LyricsRepository.lyricsPreloadSkipReason(valid.copy(title = "(Official Video)"), allowOnline = true))
+        assertEquals("not-online", LyricsRepository.lyricsPreloadSkipReason(valid.copy(isOnline = false), allowOnline = true))
+        assertEquals("offline-setting", LyricsRepository.lyricsPreloadSkipReason(valid, allowOnline = false))
+    }
+
+    @Test
+    fun lyricsSanitizerAndFormatLabelRejectNullAndBlankPayloads() {
+        val nullOnly = ParsedLyrics(
+            lines = listOf(LyricLine(0L, 1_000L, "null")),
+            isSynced = false,
+            isWordSynced = false,
+            formatTag = "Text",
+            source = "Bad",
+        )
+        assertFalse(hasUsableLyrics(nullOnly))
+        assertEquals("none", LyricsRepository.formatLabel(nullOnly))
+        assertEquals("none", LyricsRepository.formatLabel(null))
+
+        val ttml = ParsedLyrics(
+            lines = listOf(LyricLine(0L, 1_000L, "Real lyric")),
+            isSynced = true,
+            isWordSynced = true,
+            formatTag = "TTML",
+            source = "Unison",
+        )
+        assertEquals("ttml", LyricsRepository.formatLabel(ttml))
+        assertEquals("lrc", LyricsRepository.formatLabel(ttml.copy(isWordSynced = false, formatTag = "LRC")))
+        assertEquals("plain", LyricsRepository.formatLabel(ttml.copy(isSynced = false, isWordSynced = false, formatTag = "Text")))
+    }
+
+    @Test
+    fun lyricsPublishStalenessGuardDropsLateResponsesAcrossTrackSwitchesAndBounces() {
+        assertTrue(LyricsRepository.shouldPublishLyricsResult("yt:a", "yt:a", expectedGeneration = 4L, activeGeneration = 4L))
+        // Different track -> dropped.
+        assertFalse(LyricsRepository.shouldPublishLyricsResult("yt:a", "yt:b", expectedGeneration = 4L, activeGeneration = 4L))
+        // Same track bounced rapidly (stale generation) -> dropped.
+        assertFalse(LyricsRepository.shouldPublishLyricsResult("yt:a", "yt:a", expectedGeneration = 3L, activeGeneration = 4L))
+        assertFalse(LyricsRepository.shouldPublishLyricsResult("", "", expectedGeneration = 4L, activeGeneration = 4L))
+    }
+
+    @Test
+    fun pastThresholdProbeUsesRealSliceRangeCappedToContentLength() {
+        // Short and exact-1-MiB streams skip probing cleanly (no 416).
+        assertNull(StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 1_048_576L))
+        // 1 byte over 1 MiB clamps cleanly to the last byte.
+        assertEquals(
+            "bytes=1048576-1048576",
+            StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 1_048_577L),
+        )
+        // Normal progressive stream (e.g. Starboy clen=4218105) probes exact 1 MiB slice past 1 MiB.
+        assertEquals(
+            "bytes=1048576-2097151",
+            StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 4_218_105L),
+        )
+        // Mid-sized stream (> 1 MiB, < 2 MiB) caps endByte to clen - 1.
+        assertEquals(
+            "bytes=1048576-1499999",
+            StreamRecovery.buildPastThresholdProbeRange(contentLengthBytes = 1_500_000L),
+        )
+        // Mobile slice client uses 512 KiB slice past 1 MiB.
+        assertEquals(
+            "bytes=1048576-1572863",
+            StreamRecovery.buildPastThresholdProbeRange(
+                contentLengthBytes = 4_218_105L,
+                maxProbeSliceBytes = StreamRecovery.MOBILE_PROBE_SLICE_BYTES,
+            ),
+        )
+    }
 }

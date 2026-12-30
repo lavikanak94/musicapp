@@ -6,11 +6,12 @@ import com.mochy.android.data.Track
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -30,8 +31,11 @@ import kotlin.math.abs
  */
 object LyricsRepository {
     private const val TAG = "Mochy"
-    private const val USER_AGENT = "Mochy-Android/0.2.0 (+https://github.com/realidkroo/Mochy-Music)"
-    private const val TIMEOUT_MS = 7_500
+    private const val LYRICS_LOG_TAG = "MochyLyrics"
+    private const val USER_AGENT = "Mochy-Android/0.3.7 (+https://github.com/lavikanak94/musicapp)"
+    private const val CONNECT_TIMEOUT_MS = 4_000
+    private const val READ_TIMEOUT_MS = 5_000
+    internal const val UNBEATABLE_TTML_SCORE = 4_500
     private val diacriticsRegex = Regex("""\p{Mn}+""")
     private val nonWordRegex = Regex("""[^a-z0-9\s]""")
     private val multiSpaceRegex = Regex("""\s+""")
@@ -165,6 +169,61 @@ object LyricsRepository {
         db?.clearAllLyricsCache()
     }
 
+    /**
+     * Pure deterministic gate: only short-circuit lower-tier providers once all TTML providers
+     * have finished AND the best TTML candidate mathematically cannot be outranked by any
+     * remaining provider (`LyricsPlus` max = 4460, `SimpMusic`/`LRCLIB` max = 3860).
+     */
+    internal fun canShortCircuitWithWinner(
+        bestRank: Int,
+        ttmlProvidersRemaining: Int,
+    ): Boolean = ttmlProvidersRemaining <= 0 && bestRank >= UNBEATABLE_TTML_SCORE
+
+    /** Pure helper deciding if a track's metadata is safe for background lyrics preload. */
+    internal fun lyricsPreloadSkipReason(
+        track: Track,
+        allowOnline: Boolean,
+        hasCachedEntry: Boolean = false,
+    ): String? = when {
+        !allowOnline -> "offline-setting"
+        !track.isOnline -> "not-online"
+        cleanQueryTitle(track.title).isBlank() -> "missing-title"
+        cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty()).isBlank() -> "missing-artist"
+        track.durationMs <= 0L -> "missing-duration"
+        hasCachedEntry -> "sqlite-hit"
+        else -> null
+    }
+
+    /** Pure staleness check guarding UI publishing against late responses after track switches. */
+    internal fun shouldPublishLyricsResult(
+        expectedTrackKey: String,
+        activeTrackKey: String,
+        expectedGeneration: Long,
+        activeGeneration: Long,
+    ): Boolean = expectedGeneration == activeGeneration && expectedTrackKey.isNotEmpty() && expectedTrackKey == activeTrackKey
+
+    /** Checks memory + SQLite cache (both usable hits and active 7-day miss markers) without network I/O. */
+    fun hasFreshCacheEntry(track: Track): Boolean {
+        val key = cacheKey(track)
+        val keys = cacheKeyCandidates(track)
+        for (k in keys) {
+            if (memoryCache[k]?.let(::hasUsableLyrics) == true) return true
+        }
+        for (k in keys) {
+            val cached = db?.getLyricsCache(k) ?: continue
+            if (!cached.found && k == key) return true
+            if (cached.found && hasUsableLyrics(cached.lyrics)) return true
+        }
+        return false
+    }
+
+    internal fun formatLabel(parsed: ParsedLyrics?): String = when {
+        parsed == null || !hasUsableLyrics(parsed) -> "none"
+        parsed.formatTag.equals("TTML", ignoreCase = true) -> "ttml"
+        parsed.isSynced -> "lrc"
+        else -> "plain"
+    }
+
     private data class Candidate(
         val parsed: ParsedLyrics,
         val rawFormat: String,
@@ -172,17 +231,27 @@ object LyricsRepository {
         val isNotModified: Boolean = false,
     )
 
+    private data class ProviderOutcome(
+        val name: String,
+        val isTtmlTier: Boolean,
+        val candidate: Candidate?,
+    )
+
     suspend fun fetchBestLyrics(
         track: Track,
         bypassCache: Boolean = false,
         allowOnline: Boolean = true,
+        logSource: String = "active",
     ): ParsedLyrics? = withContext(Dispatchers.IO) {
+        val tTotalStart = android.os.SystemClock.elapsedRealtime()
         val key = cacheKey(track)
         val candidatesKeys = cacheKeyCandidates(track)
         if (!bypassCache) {
             for (k in candidatesKeys) {
                 memoryCache[k]?.takeIf { hasUsableLyrics(it) }?.let {
                     if (k != key) memoryCache[key] = it
+                    val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
+                    Log.i(LYRICS_LOG_TAG, "source=$logSource vid=${track.ytVideoId} cacheHit=true tier=mem provider=\"${it.source}\" format=${formatLabel(it)} fetchMs=0 totalMs=$totalMs")
                     return@withContext it
                 }
             }
@@ -190,19 +259,27 @@ object LyricsRepository {
                 db?.getLyricsCache(k)?.let { cached ->
                     if (!cached.found) {
                         if (k == key) {
+                            val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
                             Log.i(TAG, "Lyrics 7-day miss cache hit for \"${track.title}\"")
+                            Log.i(LYRICS_LOG_TAG, "source=$logSource vid=${track.ytVideoId} cacheHit=true tier=sqlite-miss provider=none format=none fetchMs=0 totalMs=$totalMs")
                             return@withContext null
                         }
                     } else if (hasUsableLyrics(cached.lyrics)) {
                         val validLyrics = cached.lyrics!!
                         memoryCache[key] = validLyrics
+                        val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
                         Log.i(TAG, "Lyrics SQLite hit key=\"$k\" source=\"${validLyrics.source}\" lines=${validLyrics.lines.size}")
+                        Log.i(LYRICS_LOG_TAG, "source=$logSource vid=${track.ytVideoId} cacheHit=true tier=sqlite provider=\"${validLyrics.source}\" format=${formatLabel(validLyrics)} fetchMs=0 totalMs=$totalMs")
                         return@withContext validLyrics
                     }
                 }
             }
         }
-        if (!allowOnline) return@withContext null
+        if (!allowOnline) {
+            val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
+            Log.i(LYRICS_LOG_TAG, "source=$logSource vid=${track.ytVideoId} cacheHit=false provider=none format=none fetchMs=0 totalMs=$totalMs preloadSkippedReason=offline-setting")
+            return@withContext null
+        }
 
         val title = cleanQueryTitle(track.title).ifEmpty { track.title.trim() }
         val artist = cleanQueryArtist(track.artist.takeIf { it != "Unknown Artist" }.orEmpty())
@@ -212,29 +289,69 @@ object LyricsRepository {
         val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
         if (title.isEmpty()) return@withContext null
 
-        val candidates = coroutineScope {
+        val tFetchStart = android.os.SystemClock.elapsedRealtime()
+        var earlyCancelled = false
+        val collected = mutableListOf<Candidate>()
+        coroutineScope {
             val cachedUnisonFallback = if (!bypassCache) {
                 candidatesKeys.firstNotNullOfOrNull { k -> memoryCache[k]?.takeIf { hasUsableLyrics(it) } }
             } else null
-            // Query canonical primary endpoints in parallel; fall back to mirrors only on miss/failure
-            // to keep authoritative TTML revisions consistent and avoid redundant network churn.
-            listOf(
-                async {
-                    fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec, key, !bypassCache, cachedUnisonFallback)
+            // Query all 6 providers concurrently; mathematically short-circuit lower-tier providers
+            // ONLY once every TTML provider has returned and an unbeatable TTML winner (>= 4500) is secured.
+            val results = Channel<ProviderOutcome>(capacity = 6)
+            val jobs = listOf(
+                launch {
+                    val c = fetchUnison("https://unison.betterlyrics.org/lyrics", title, artist, album, durSec, key, !bypassCache, cachedUnisonFallback)
                         ?: fetchUnison("https://unison.boidu.dev/lyrics", title, artist, album, durSec, key, !bypassCache, cachedUnisonFallback)
+                    results.trySend(ProviderOutcome("Unison", isTtmlTier = true, candidate = c))
                 },
-                async { fetchBetterLyrics(title, artist, album, durSec) },
-                async {
-                    fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec)
+                launch {
+                    val c = fetchBetterLyrics(title, artist, album, durSec)
+                    results.trySend(ProviderOutcome("BetterLyrics", isTtmlTier = true, candidate = c))
+                },
+                launch {
+                    val c = fetchBiniLyrics(title, artist, album, durSec)
+                    results.trySend(ProviderOutcome("BiniLyrics", isTtmlTier = true, candidate = c))
+                },
+                launch {
+                    val c = fetchLyricsPlus("https://lyricsplus.binimum.org/v2/lyrics/get", title, artist, album, durSec)
                         ?: fetchLyricsPlus("https://lyricsplus.prjktla.my.id/v2/lyrics/get", title, artist, album, durSec)
+                    results.trySend(ProviderOutcome("LyricsPlus", isTtmlTier = false, candidate = c))
                 },
-                async { fetchBiniLyrics(title, artist, album, durSec) },
-                async { fetchSimpMusic(track.ytVideoId, title, artist, durSec) },
-                async { fetchLrclib(title, artist, album, durSec) },
-            ).awaitAll().filterNotNull()
+                launch {
+                    val c = fetchSimpMusic(track.ytVideoId, title, artist, durSec)
+                    results.trySend(ProviderOutcome("SimpMusic", isTtmlTier = false, candidate = c))
+                },
+                launch {
+                    val c = fetchLrclib(title, artist, album, durSec)
+                    results.trySend(ProviderOutcome("LRCLIB", isTtmlTier = false, candidate = c))
+                },
+            )
+            var ttmlRemaining = 3
+            var bestRank = 0
+            try {
+                repeat(jobs.size) {
+                    val outcome = results.receive()
+                    if (outcome.isTtmlTier) ttmlRemaining--
+                    outcome.candidate?.let { cand ->
+                        collected += cand
+                        val r = rankScore(cand.parsed)
+                        if (r > bestRank) bestRank = r
+                    }
+                    if (canShortCircuitWithWinner(bestRank, ttmlRemaining) && it < jobs.lastIndex) {
+                        earlyCancelled = true
+                        jobs.forEach { j -> j.cancel() }
+                        return@coroutineScope
+                    }
+                }
+            } finally {
+                results.close()
+            }
         }
+        val fetchMs = android.os.SystemClock.elapsedRealtime() - tFetchStart
+        val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
 
-        val best = candidates.maxByOrNull { rankScore(it.parsed) }
+        val best = collected.maxByOrNull { rankScore(it.parsed) }
         if (best != null) {
             memoryCache[key] = best.parsed
             if (!best.isNotModified) {
@@ -251,12 +368,20 @@ object LyricsRepository {
             }
             Log.i(
                 TAG,
-                "[lyrics] winner=\"${best.parsed.source}\" trackKey=\"$key\" rank=${rankScore(best.parsed)} wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} writers=${best.parsed.songWriters.size} notModified=${best.isNotModified} hash=${best.rawPayload.hashCode()} candidates=${candidates.size}",
+                "[lyrics] winner=\"${best.parsed.source}\" trackKey=\"$key\" rank=${rankScore(best.parsed)} wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} writers=${best.parsed.songWriters.size} notModified=${best.isNotModified} hash=${best.rawPayload.hashCode()} candidates=${collected.size} earlyExit=$earlyCancelled",
+            )
+            Log.i(
+                LYRICS_LOG_TAG,
+                "source=$logSource vid=${track.ytVideoId} cacheHit=false provider=\"${best.parsed.source}\" format=${formatLabel(best.parsed)} rank=${rankScore(best.parsed)} earlyExit=$earlyCancelled fetchMs=$fetchMs totalMs=$totalMs",
             )
             best.parsed
         } else {
             db?.saveLyricsCache(key, false, "", "", "")
             Log.i(TAG, "[lyrics] not_found title=\"$title\" trackKey=\"$key\" (saved 7-day miss cache)")
+            Log.i(
+                LYRICS_LOG_TAG,
+                "source=$logSource vid=${track.ytVideoId} cacheHit=false provider=none format=none earlyExit=false fetchMs=$fetchMs totalMs=$totalMs",
+            )
             null
         }
     }
@@ -552,8 +677,8 @@ object LyricsRepository {
             currentCoroutineContext().ensureActive()
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
                 setRequestProperty("User-Agent", USER_AGENT)
                 if (!ifNoneMatch.isNullOrBlank()) {
                     setRequestProperty("If-None-Match", ifNoneMatch)

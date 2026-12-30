@@ -1,5 +1,6 @@
 package com.mochy.android.ui
 
+import android.util.Log
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.lyrics.ParsedLyrics
@@ -10,7 +11,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Coordinates lyrics fetching, cache clearing, and per-track timing offset persistence
- * with automatic cancellation across track switches.
+ * with automatic cancellation and generationId staleness guards across track switches.
  */
 internal class LyricsCoordinator(
     private val scope: CoroutineScope,
@@ -22,9 +23,11 @@ internal class LyricsCoordinator(
     private val onOffsetUpdated: (expectedKey: String, offsetMs: Long) -> Unit,
 ) {
     private var lyricsJob: Job? = null
+    private var generationId: Long = 0L
 
     fun fetchFor(track: Track, bypassCache: Boolean = false) {
         val key = trackKeyOf(track)
+        val gen = ++generationId
         lyricsJob?.cancel()
         lyricsJob = scope.launch {
             onLoading()
@@ -32,9 +35,12 @@ internal class LyricsCoordinator(
                 track = track,
                 bypassCache = bypassCache,
                 allowOnline = allowOnline(),
+                logSource = "active",
             )
-            if (currentTrackKey() == key) {
+            if (LyricsRepository.shouldPublishLyricsResult(key, currentTrackKey(), gen, generationId)) {
                 onLoaded(key, result)
+            } else {
+                Log.i("MochyLyrics", "source=active vid=${track.ytVideoId} droppedStale=true")
             }
         }
     }
@@ -64,6 +70,7 @@ internal class LyricsCoordinator(
     fun loadSavedOffset(track: Track): Long = LyricsRepository.getSavedOffset(track)
 
     fun cancel() {
+        generationId++
         lyricsJob?.cancel()
     }
 }

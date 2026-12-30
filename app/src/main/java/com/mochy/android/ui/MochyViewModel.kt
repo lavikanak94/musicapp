@@ -193,6 +193,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private val preloader = NextTrackPreloader(
         scope = viewModelScope,
         allowLowBandwidthFallback = { settingsStore.settings.value.allowLowBandwidthFallback },
+        allowLyricsOnline = { settingsStore.settings.value.lyricsOnlineEnabled },
         currentGenerationId = { recovery.currentGenerationId() },
     )
 

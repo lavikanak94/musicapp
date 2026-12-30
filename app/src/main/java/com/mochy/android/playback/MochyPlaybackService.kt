@@ -299,7 +299,14 @@ private class PerUrlHeadersDataSource(
             .build()
         val urlStr = uri.toString()
         val t0 = android.os.SystemClock.elapsedRealtime()
-        val opened = ds.open(sliceSpec)
+        val opened = try {
+            ds.open(sliceSpec)
+        } catch (ex: HttpDataSource.InvalidResponseCodeException) {
+            if (ex.responseCode == 403) {
+                logSlice403(ds, urlStr, curPos, chunkLen)
+            }
+            throw ex
+        }
         val elapsed = android.os.SystemClock.elapsedRealtime() - t0
         delegate = ds
         if (endPos == C.LENGTH_UNSET.toLong()) {
@@ -313,9 +320,10 @@ private class PerUrlHeadersDataSource(
         val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
         val isFirstSlice = isFirstSliceInOpen || curPos == 0L
         isFirstSliceInOpen = false
+        val stackTag = if (ds is DefaultHttpDataSource) "DefaultHttp" else "HttpEngine"
         Log.i(
             "MochyStream",
-            "slice open client=$client itag=$itag curPos=$curPos chunkLen=$chunkLen opened=$opened endPos=$endPos contentRange='$contentRange' ${if (isFirstSlice) "slice1Ms=$elapsed" else "elapsedMs=$elapsed"}",
+            "slice open stack=$stackTag client=$client itag=$itag curPos=$curPos chunkLen=$chunkLen opened=$opened endPos=$endPos contentRange='$contentRange' ${if (isFirstSlice) "slice1Ms=$elapsed" else "elapsedMs=$elapsed"}",
         )
         // Guard against servers ignoring Range on a mid-stream reopen (only trust Content-Range for curPos > 0).
         if (curPos > 0L && extractContentRangeTotal(ds.responseHeaders) == null) {
@@ -326,6 +334,27 @@ private class PerUrlHeadersDataSource(
         }
         sliceRemaining = if (opened != C.LENGTH_UNSET.toLong()) opened else chunkLen
         return true
+    }
+
+    private fun logSlice403(ds: HttpDataSource, urlStr: String, pos: Long, len: Long) {
+        val parsedUri = runCatching { Uri.parse(urlStr) }.getOrNull()
+        val host = parsedUri?.host.orEmpty()
+        val cParam = parsedUri?.getQueryParameter("c").orEmpty()
+        val itag = parsedUri?.getQueryParameter("itag").orEmpty()
+        val clen = parsedUri?.getQueryParameter("clen").orEmpty()
+        val ipBits = parsedUri?.getQueryParameter("ipbits").orEmpty()
+        val ipParam = parsedUri?.getQueryParameter("ip").orEmpty()
+        val ipFamily = when {
+            ipParam.contains(':') -> "v6"
+            ipParam.contains('.') -> "v4"
+            ipParam.isEmpty() -> "none"
+            else -> "other"
+        }
+        val stackTag = if (ds is DefaultHttpDataSource) "DefaultHttp" else "HttpEngine"
+        Log.w(
+            "MochyStream",
+            "slice-403 stack=$stackTag host=$host c=$cParam itag=$itag clen=$clen ipbits=$ipBits ipFamily=$ipFamily range=bytes=$pos-${pos + len - 1}",
+        )
     }
 
     override fun open(dataSpec: DataSpec): Long {

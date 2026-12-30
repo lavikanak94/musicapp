@@ -4,6 +4,8 @@ object StreamRecovery {
     const val MIN_USABLE_BITRATE_BPS = 80_000
     const val MAX_STREAM_RETRIES = 3
     const val ONE_MIB_BYTES = 1_048_576L
+    const val DEFAULT_PROBE_SLICE_BYTES = 1_048_576L
+    const val MOBILE_PROBE_SLICE_BYTES = 524_288L
     private val CLEN_REGEX = Regex("""[?&]clen=(\d+)""")
 
     /**
@@ -113,15 +115,21 @@ object StreamRecovery {
         CLEN_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
 
     /**
-     * Returns a lightweight 1-byte Range header probing just past the 1 MiB cutoff (`1,048,576` bytes)
-     * when [contentLengthBytes] exceeds [thresholdBytes]; returns `null` otherwise (no invalid 416 range).
+     * Returns a Range header strictly past the 1 MiB cutoff (`1,048,576` bytes) matching the actual
+     * slice length ExoPlayer requests (1 MiB progressive / 512 KiB mobile, capped to `clen - 1`).
+     * Avoids 1-byte probe false positives where YouTube returns 206 for `bytes=1048576-1048576`
+     * while rejecting multi-KiB slices crossing/past 1 MiB with HTTP 403.
+     * Returns `null` when [contentLengthBytes] <= [thresholdBytes] (no invalid 416 range).
      */
     fun buildPastThresholdProbeRange(
         contentLengthBytes: Long,
         thresholdBytes: Long = ONE_MIB_BYTES,
+        maxProbeSliceBytes: Long = DEFAULT_PROBE_SLICE_BYTES,
     ): String? {
         if (contentLengthBytes <= thresholdBytes) return null
-        return "bytes=$thresholdBytes-$thresholdBytes"
+        val safeSlice = maxProbeSliceBytes.coerceAtLeast(1L)
+        val endByte = minOf(contentLengthBytes - 1L, thresholdBytes + safeSlice - 1L)
+        return "bytes=$thresholdBytes-$endByte"
     }
 
     /**

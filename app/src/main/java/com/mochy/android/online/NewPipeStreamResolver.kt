@@ -611,12 +611,19 @@ object NewPipeStreamResolver {
     suspend fun resolveAudioStream(videoId: String): ResolvedStream? = resolveAudioStreams(videoId).firstOrNull()
 
     /**
-     * Lightweight single 1-byte Range check strictly past the 1 MiB cutoff (`1,048,576`).
-     * Returns `206` immediately for short streams (`clen <= 1_048_576`) without sending a 416 range.
+     * Lightweight Range check strictly past the 1 MiB cutoff (`1,048,576`) using the actual
+     * slice length ExoPlayer requests (1 MiB progressive / 512 KiB mobile, capped to `clen - 1`).
+     * Avoids 1-byte probe false positives where YouTube returns 206 for `bytes=1048576-1048576`
+     * but 403 for real slices. Reads only 1 byte and disconnects immediately (no body drain).
      */
     suspend fun probePastThresholdOnly(urlStr: String, headers: StreamHttpHeaders): Int {
         val clen = StreamRecovery.extractContentLengthFromUrl(urlStr)
-        val range = StreamRecovery.buildPastThresholdProbeRange(clen) ?: return 206
+        val sliceBytes = if (isMobileSliceClient(urlStr)) {
+            StreamRecovery.MOBILE_PROBE_SLICE_BYTES
+        } else {
+            StreamRecovery.DEFAULT_PROBE_SLICE_BYTES
+        }
+        val range = StreamRecovery.buildPastThresholdProbeRange(clen, maxProbeSliceBytes = sliceBytes) ?: return 206
         currentCoroutineContext().ensureActive()
         var conn: HttpURLConnection? = null
         var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
@@ -638,7 +645,7 @@ object NewPipeStreamResolver {
             currentCoroutineContext().ensureActive()
             val code = opened.responseCode
             if (code !in 200..299) return code
-            val read = opened.inputStream.use { it.read() }
+            val read = opened.inputStream.read()
             if (read >= 0) code else -1
         } catch (ce: CancellationException) {
             throw ce
