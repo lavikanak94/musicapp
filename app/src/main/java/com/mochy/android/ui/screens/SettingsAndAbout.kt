@@ -206,9 +206,6 @@ fun SettingsScreen(
                 GlassToggleRow("Prefer Local Lossless Match", "Play matching FLAC/ALAC/WAV masters on disk automatically.", s.preferLocalLosslessMatch) { v ->
                     onUpdateSettings { it.copy(preferLocalLosslessMatch = v) }
                 }
-                GlassToggleRow("Official Versions Only", "Prefer official song releases over user uploads.", s.officialVersionsOnly) { v ->
-                    onUpdateSettings { it.copy(officialVersionsOnly = v) }
-                }
                 GlassToggleRow("Online Lyrics Lookup", "Fetch synced lyrics online and cache results locally.", s.lyricsOnlineEnabled) { v ->
                     onUpdateSettings { it.copy(lyricsOnlineEnabled = v) }
                 }

@@ -169,6 +169,24 @@ object QueueLogic {
     }
 
     /**
+     * Inserts [track] immediately after [currentTrack] (index 0 of [upcomingQueue], ahead of existing
+     * queued items and Automix). Guards against duplicating [currentTrack] or the track already at
+     * index 0; if [track] already sits later in [upcomingQueue], moves it to the front without duplicating.
+     */
+    fun enqueuePlayNext(
+        currentTrack: Track?,
+        upcomingQueue: List<Track>,
+        track: Track,
+    ): List<Track> {
+        val newKey = stableTrackKey(track)
+        if (newKey.isEmpty()) return upcomingQueue
+        if (currentTrack != null && stableTrackKey(currentTrack) == newKey) return upcomingQueue
+        if (upcomingQueue.isNotEmpty() && stableTrackKey(upcomingQueue.first()) == newKey) return upcomingQueue
+        val rest = upcomingQueue.filterNot { stableTrackKey(it) == newKey }
+        return listOf(track) + rest
+    }
+
+    /**
      * Appends [track] to the end of the user Up Next / stepped-back block, strictly BEFORE Automix (FIFO).
      * Guards consecutive duplicate entries by [stableTrackKey] without disturbing existing queued tracks.
      */

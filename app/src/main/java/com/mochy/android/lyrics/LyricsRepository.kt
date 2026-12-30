@@ -5,7 +5,6 @@ import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.Track
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -143,17 +142,6 @@ object LyricsRepository {
         return resolveSavedOffset(cacheKeyCandidates(track)) { database.getLyricOffsetOrNull(it) }
     }
 
-    fun saveOffset(track: Track, offsetMs: Long) {
-        val database = db ?: return
-        val primary = cacheKey(track)
-        database.saveLyricOffset(primary, offsetMs)
-        for (alt in cacheKeyCandidates(track)) {
-            if (alt != primary) {
-                database.clearLyricOffsetIfExists(alt)
-            }
-        }
-    }
-
     fun clearCacheFor(track: Track) {
         val keys = cacheKeyCandidates(track)
         clearUnisonEtagsForKeys(keys)
@@ -260,7 +248,6 @@ object LyricsRepository {
                     if (!cached.found) {
                         if (k == key) {
                             val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
-                            Log.i(TAG, "Lyrics 7-day miss cache hit for \"${track.title}\"")
                             Log.i(LYRICS_LOG_TAG, "source=$logSource vid=${track.ytVideoId} cacheHit=true tier=sqlite-miss provider=none format=none fetchMs=0 totalMs=$totalMs")
                             return@withContext null
                         }
@@ -268,7 +255,6 @@ object LyricsRepository {
                         val validLyrics = cached.lyrics!!
                         memoryCache[key] = validLyrics
                         val totalMs = android.os.SystemClock.elapsedRealtime() - tTotalStart
-                        Log.i(TAG, "Lyrics SQLite hit key=\"$k\" source=\"${validLyrics.source}\" lines=${validLyrics.lines.size}")
                         Log.i(LYRICS_LOG_TAG, "source=$logSource vid=${track.ytVideoId} cacheHit=true tier=sqlite provider=\"${validLyrics.source}\" format=${formatLabel(validLyrics)} fetchMs=0 totalMs=$totalMs")
                         return@withContext validLyrics
                     }
@@ -367,17 +353,12 @@ object LyricsRepository {
                 )
             }
             Log.i(
-                TAG,
-                "[lyrics] winner=\"${best.parsed.source}\" trackKey=\"$key\" rank=${rankScore(best.parsed)} wordSynced=${best.parsed.isWordSynced} synced=${best.parsed.isSynced} lines=${best.parsed.lines.size} writers=${best.parsed.songWriters.size} notModified=${best.isNotModified} hash=${best.rawPayload.hashCode()} candidates=${collected.size} earlyExit=$earlyCancelled",
-            )
-            Log.i(
                 LYRICS_LOG_TAG,
                 "source=$logSource vid=${track.ytVideoId} cacheHit=false provider=\"${best.parsed.source}\" format=${formatLabel(best.parsed)} rank=${rankScore(best.parsed)} earlyExit=$earlyCancelled fetchMs=$fetchMs totalMs=$totalMs",
             )
             best.parsed
         } else {
             db?.saveLyricsCache(key, false, "", "", "")
-            Log.i(TAG, "[lyrics] not_found title=\"$title\" trackKey=\"$key\" (saved 7-day miss cache)")
             Log.i(
                 LYRICS_LOG_TAG,
                 "source=$logSource vid=${track.ytVideoId} cacheHit=false provider=none format=none earlyExit=false fetchMs=$fetchMs totalMs=$totalMs",

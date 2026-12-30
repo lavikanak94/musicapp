@@ -202,8 +202,7 @@ internal class NextTrackPreloader(
             }
             val clen = StreamRecovery.extractContentLengthFromUrl(chosen.url)
             val headTargetBytes = PreloadTargetSelector.computeHeadSliceLength(clen)
-            val headers = StreamHeadersRegistry.get(chosen.url)
-                ?: NewPipeStreamResolver.headersForUrlClient(chosen.url)
+            val headers = NewPipeStreamResolver.resolveHeaders(chosen.url)
             StreamHeadersRegistry.register(chosen.url, headers)
 
             val artDeferred = async(Dispatchers.IO) {

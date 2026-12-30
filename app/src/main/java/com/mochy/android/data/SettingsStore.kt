@@ -12,7 +12,6 @@ data class MochySettings(
     val ambientMotion: String = "On", // On | Paused | Static
     val autoHideLyricsControls: Boolean = true,
     val preferLocalLosslessMatch: Boolean = true,
-    val officialVersionsOnly: Boolean = true,
     val allowLowBandwidthFallback: Boolean = false,
     val onlineDiscoveryEnabled: Boolean = true,
     val lyricsOnlineEnabled: Boolean = true,
@@ -35,7 +34,6 @@ class SettingsStore(context: Context) {
         ambientMotion = normalizeAmbientMotion(prefs.getString("ambientMotion", "On")),
         autoHideLyricsControls = prefs.getBoolean("autoHideLyricsControls", true),
         preferLocalLosslessMatch = prefs.getBoolean("preferLocalLosslessMatch", true),
-        officialVersionsOnly = prefs.getBoolean("officialVersionsOnly", true),
         allowLowBandwidthFallback = prefs.getBoolean("allowLowBandwidthFallback", false),
         onlineDiscoveryEnabled = prefs.getBoolean("onlineDiscoveryEnabled", true),
         lyricsOnlineEnabled = prefs.getBoolean("lyricsOnlineEnabled", true),
@@ -65,7 +63,6 @@ class SettingsStore(context: Context) {
             .putString("ambientMotion", next.ambientMotion)
             .putBoolean("autoHideLyricsControls", next.autoHideLyricsControls)
             .putBoolean("preferLocalLosslessMatch", next.preferLocalLosslessMatch)
-            .putBoolean("officialVersionsOnly", next.officialVersionsOnly)
             .putBoolean("allowLowBandwidthFallback", next.allowLowBandwidthFallback)
             .putBoolean("onlineDiscoveryEnabled", next.onlineDiscoveryEnabled)
             .putBoolean("lyricsOnlineEnabled", next.lyricsOnlineEnabled)

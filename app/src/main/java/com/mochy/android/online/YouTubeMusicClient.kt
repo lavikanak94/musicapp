@@ -598,25 +598,6 @@ object YouTubeMusicClient {
         )
     }
 
-    /**
-     * Anonymous direct player fallback — verifies past 1 MiB using VISIONOS -> IOS -> ANDROID_VR
-     * (never falls back blindly to ANDROID).
-     */
-    suspend fun resolveVerifiedAudioStreams(
-        videoId: String,
-        excludedClients: Set<String> = emptySet(),
-    ): List<ResolvedStream> =
-        resolveDirectAudioStreams(
-            videoId = videoId,
-            excludedClients = excludedClients,
-            verifyPast1MiB = true,
-        ).streams
-
-    suspend fun resolveAudioStream(videoId: String): ResolvedStream? =
-        resolveVerifiedAudioStreams(videoId).firstOrNull()
-
-    // ---- Pure parsers (unit-tested) ----
-
     internal fun encodeQueryParam(value: String): String =
         URLEncoder.encode(value, Charsets.UTF_8.name())
 

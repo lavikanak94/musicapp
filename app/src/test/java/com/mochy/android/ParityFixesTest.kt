@@ -46,6 +46,7 @@ import com.mochy.android.playback.StepPreviousResult
 import com.mochy.android.ui.BackAction
 import com.mochy.android.ui.BackNavSnapshot
 import com.mochy.android.ui.LyricsPageState
+import com.mochy.android.ui.PlaybackRecoveryController
 import com.mochy.android.ui.onLyricsButtonTap
 import com.mochy.android.ui.onQueueButtonTap
 import com.mochy.android.ui.onTrackOrLyricsChanged
@@ -2347,5 +2348,67 @@ class ParityFixesTest {
                 maxProbeSliceBytes = StreamRecovery.MOBILE_PROBE_SLICE_BYTES,
             ),
         )
+    }
+
+    @Test
+    fun extractItagAndContentLengthHandleMissingZeroAndQueryDelimiters() {
+        // itag extraction works for both `?` and `&` delimiters and ignores non-numeric / missing values.
+        assertEquals("251", StreamRecovery.extractItagFromUrl("https://rr1.googlevideo.com/videoplayback?itag=251&clen=4218105"))
+        assertEquals("140", StreamRecovery.extractItagFromUrl("https://rr1.googlevideo.com/videoplayback?expire=1&itag=140&c=VISIONOS"))
+        assertEquals("", StreamRecovery.extractItagFromUrl("https://rr1.googlevideo.com/videoplayback?myitag=251"))
+        assertEquals("", StreamRecovery.extractItagFromUrl("https://rr1.googlevideo.com/videoplayback?itag=abc"))
+        assertEquals("", StreamRecovery.extractItagFromUrl("https://rr1.googlevideo.com/videoplayback"))
+
+        // clen extraction returns -1L for missing, zero, or non-numeric values.
+        assertEquals(4_218_105L, StreamRecovery.extractContentLengthFromUrl("https://rr1.googlevideo.com/videoplayback?clen=4218105&itag=251"))
+        assertEquals(-1L, StreamRecovery.extractContentLengthFromUrl("https://rr1.googlevideo.com/videoplayback?clen=0"))
+        assertEquals(-1L, StreamRecovery.extractContentLengthFromUrl("https://rr1.googlevideo.com/videoplayback?clen=xyz"))
+        assertEquals(-1L, StreamRecovery.extractContentLengthFromUrl("https://rr1.googlevideo.com/videoplayback?myclen=9999"))
+    }
+
+    @Test
+    fun playNextInsertsAtFrontOfUpcomingWhileAddToQueueAppendsFifo() {
+        val cur = testTrack(1, online = true)
+        val a = testTrack(2, online = true)
+        val b = testTrack(3, online = true)
+        val c = testTrack(4, online = true)
+
+        // Add Queue appends FIFO: [a] -> [a, b].
+        val fifo = QueueLogic.enqueueUpNextFifo(cur, QueueLogic.enqueueUpNextFifo(cur, emptyList(), a), b)
+        assertEquals(listOf(a.ytVideoId, b.ytVideoId), fifo.map { it.ytVideoId })
+
+        // Play Next inserts at index 0 ahead of [a, b]: [c, a, b].
+        val withPlayNext = QueueLogic.enqueuePlayNext(cur, fifo, c)
+        assertEquals(listOf(c.ytVideoId, a.ytVideoId, b.ytVideoId), withPlayNext.map { it.ytVideoId })
+
+        // Play Next on a track already later in upcoming moves it to front without duplicating.
+        val moved = QueueLogic.enqueuePlayNext(cur, withPlayNext, b)
+        assertEquals(listOf(b.ytVideoId, c.ytVideoId, a.ytVideoId), moved.map { it.ytVideoId })
+
+        // Guards current track and already-first item as no-ops.
+        assertEquals(moved, QueueLogic.enqueuePlayNext(cur, moved, cur))
+        assertEquals(moved, QueueLogic.enqueuePlayNext(cur, moved, b))
+    }
+
+    @Test
+    fun preloadedStreamEvictionClearsSlotOnRejectedUrl() {
+        val badUrl = "https://rr1.googlevideo.com/videoplayback?itag=251&clen=4218105&id=bad"
+        val otherUrl = "https://rr1.googlevideo.com/videoplayback?itag=251&clen=4218105&id=other"
+        PreloadedHeadCache.put(badUrl, byteArrayOf(1, 2, 3), 4_218_105L)
+        val controller = PlaybackRecoveryController(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined),
+            trackKeyOf = { it?.ytVideoId.orEmpty() },
+            currentTrackKey = { "" },
+            allowLowBandwidthFallback = { false },
+            onResolvingChanged = {},
+            onStartResolvedStream = { _, _, _ -> },
+            onError = {},
+        )
+        // Evicting an unrelated URL keeps the slotted entry intact.
+        controller.evictRejectedStreamUrl(otherUrl)
+        assertNotNull(PreloadedHeadCache.get(badUrl))
+        // Evicting the rejected URL clears PreloadedHeadCache cleanly (matching onPlayerError).
+        controller.evictRejectedStreamUrl(badUrl)
+        assertNull(PreloadedHeadCache.get(badUrl))
     }
 }

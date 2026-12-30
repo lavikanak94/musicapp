@@ -60,6 +60,7 @@ object AudioDspBridge {
         "Late Night" to shortArrayOf(-200, 100, 200, 0, -150),
     )
 
+    @androidx.annotation.OptIn(UnstableApi::class)
     @Synchronized
     fun attachSession(sessionId: Int) {
         if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
@@ -148,19 +149,23 @@ private class AudioHttpTransport(context: Context) {
 
     init {
         val sdkInt = Build.VERSION.SDK_INT
-        val sExt = if (sdkInt >= Build.VERSION_CODES.R) {
+        val sExt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S)
         } else {
             0
         }
         if (shouldUseHttpEngine(sdkInt, sExt)) {
-            val initResult = runCatching { initPlatformEngine(context.applicationContext) }
-            if (initResult.isSuccess) {
-                Log.i("MochyStream", "httpStack=HttpEngine(h2,quic) sdk=$sdkInt sExt=$sExt")
-            } else {
-                val err = initResult.exceptionOrNull()
-                Log.w("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=${err?.javaClass?.simpleName}: ${err?.message})")
-                release()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
+            ) {
+                val initResult = runCatching { initPlatformEngine(context.applicationContext) }
+                if (initResult.isSuccess) {
+                    Log.i("MochyStream", "httpStack=HttpEngine(h2,quic) sdk=$sdkInt sExt=$sExt")
+                } else {
+                    val err = initResult.exceptionOrNull()
+                    Log.w("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=${err?.javaClass?.simpleName}: ${err?.message})")
+                    release()
+                }
             }
         } else {
             Log.i("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=sdk_${sdkInt}_sExt_$sExt)")
@@ -269,17 +274,18 @@ private class PerUrlHeadersDataSource(
         delegate?.addTransferListener(transferListener)
     }
 
-    private fun extractContentRangeTotal(hdrs: Map<String, List<String>>): Long? {
-        val contentRange = hdrs.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+    private fun contentRangeHeader(hdrs: Map<String, List<String>>): String =
+        hdrs.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
             ?.value?.firstOrNull().orEmpty()
-        return contentRange.substringAfter('/', "").toLongOrNull()?.takeIf { it > 0L }
-    }
+
+    private fun extractContentRangeTotal(hdrs: Map<String, List<String>>): Long? =
+        contentRangeHeader(hdrs).substringAfter('/', "").toLongOrNull()?.takeIf { it > 0L }
 
     private fun extractTotalLength(url: String, hdrs: Map<String, List<String>>): Long {
         val slashTotal = extractContentRangeTotal(hdrs)
         if (slashTotal != null) return slashTotal
-        val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
-        return clen ?: C.LENGTH_UNSET.toLong()
+        val clen = StreamRecovery.extractContentLengthFromUrl(url)
+        return if (clen > 0L) clen else C.LENGTH_UNSET.toLong()
     }
 
     private fun openNextChunk(): Boolean {
@@ -313,11 +319,9 @@ private class PerUrlHeadersDataSource(
             val total = extractTotalLength(urlStr, ds.responseHeaders)
             if (total > 0L) endPos = total
         }
-        val contentRange = ds.responseHeaders.entries
-            .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
-            ?.value?.firstOrNull().orEmpty()
+        val contentRange = contentRangeHeader(ds.responseHeaders)
         val client = NewPipeStreamResolver.extractUrlClient(urlStr).ifEmpty { "UNKNOWN" }
-        val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
+        val itag = StreamRecovery.extractItagFromUrl(urlStr)
         val isFirstSlice = isFirstSliceInOpen || curPos == 0L
         isFirstSliceInOpen = false
         val stackTag = if (ds is DefaultHttpDataSource) "DefaultHttp" else "HttpEngine"
@@ -388,10 +392,10 @@ private class PerUrlHeadersDataSource(
             return ds.open(dataSpec)
         }
 
-        val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val clen = StreamRecovery.extractContentLengthFromUrl(url)
         endPos = when {
             dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.position + dataSpec.length
-            clen != null && clen > 0L -> clen
+            clen > 0L -> clen
             else -> C.LENGTH_UNSET.toLong()
         }
 
@@ -404,7 +408,7 @@ private class PerUrlHeadersDataSource(
             }
             headCursor = HeadSliceCursor(cachedHead.bytes, dataSpec.position)
             val client = NewPipeStreamResolver.extractUrlClient(url).ifEmpty { "UNKNOWN" }
-            val itag = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.getOrNull(1).orEmpty()
+            val itag = StreamRecovery.extractItagFromUrl(url)
             Log.i(
                 "MochyStream",
                 "slice open client=$client itag=$itag curPos=$curPos chunkLen=${cachedHead.bytes.size} opened=${cachedHead.bytes.size} endPos=$endPos contentRange='memory-head' slice1Ms=0 headBytes=${cachedHead.bytes.size}",
@@ -424,7 +428,7 @@ private class PerUrlHeadersDataSource(
         val firstDs = delegate
         if (!isMobileClient && firstDs != null && extractContentRangeTotal(firstDs.responseHeaders) == null) {
             val client = NewPipeStreamResolver.extractUrlClient(url).ifEmpty { "UNKNOWN" }
-            val itag = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.getOrNull(1).orEmpty()
+            val itag = StreamRecovery.extractItagFromUrl(url)
             Log.i("MochyStream", "open non-sliced 200 client=$client itag=$itag endPos=$endPos")
             chunkedMode = false
         }

@@ -47,6 +47,7 @@ import com.mochy.android.playback.StepNextResult
 import com.mochy.android.playback.StepPreviousResult
 import com.mochy.android.ui.theme.ArtworkPaletteExtractor
 import com.mochy.android.ui.theme.MosaicPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -101,7 +102,6 @@ data class MochyUiState(
     val ytAccountName: String = "",
     val ytAccountHandle: String = "",
     val ytAccounts: List<AccountProfile> = emptyList(),
-    val ytAuthBusy: Boolean = false,
     val ytPlaylists: List<OnlinePlaylist> = emptyList(),
     val ytHomeShelves: List<OnlineShelf> = emptyList(),
     val ytHomeLoading: Boolean = false,
@@ -167,6 +167,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var lastPreloadHitAtMs: Long = 0L
     private val trackById = mutableMapOf<String, Track>()
     private var lastQueueSaveMs: Long = 0L
+    private val dbCloseLock = Any()
+    @Volatile
+    private var isCleared: Boolean = false
     private var automixContinuation: String = ""
     private var automixSeedVideoId: String = ""
     private var lastActivatedKey: String = ""
@@ -354,6 +357,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             activateTrackMetadata(track)
         }
 
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
             val cur = _state.value.currentTrack ?: return
             for (group in tracks.groups) {
@@ -425,14 +429,15 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun playNextFromAutomix() {
-        val cur = _state.value
-        if (cur.automixTracks.isEmpty()) return
-        val nextTrack = cur.automixTracks.first()
+    private fun advanceAutomix(
+        cur: MochyUiState,
+        nextTrack: Track,
+        nextHistory: List<Track>,
+        logPrefix: String,
+    ) {
         val remaining = cur.automixTracks.drop(1)
-        val nextHistory = QueueLogic.pushHistory(cur.playedHistory, cur.currentTrack)
         _state.update { it.copy(automixTracks = remaining) }
-        Log.i(TAG, "Automix (∞) advancing -> \"${nextTrack.title}\" (history=${nextHistory.size} remaining=${remaining.size})")
+        Log.i(TAG, "$logPrefix -> \"${nextTrack.title}\" (history=${nextHistory.size} remaining=${remaining.size})")
         playTracks(
             listOf(nextTrack),
             0,
@@ -443,6 +448,14 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         if (remaining.size < 3 && cur.settings.upNextAutoplay) {
             refillAutomixIfNeeded(nextTrack)
         }
+    }
+
+    private fun playNextFromAutomix() {
+        val cur = _state.value
+        if (cur.automixTracks.isEmpty()) return
+        val nextTrack = cur.automixTracks.first()
+        val nextHistory = QueueLogic.pushHistory(cur.playedHistory, cur.currentTrack)
+        advanceAutomix(cur, nextTrack, nextHistory, "Automix (∞) advancing")
     }
 
     private fun refillAutomixIfNeeded(seedTrack: Track) {
@@ -540,6 +553,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(statusError = "") }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun connectController() {
         val ctx = getApplication<Application>()
         val token = SessionToken(ctx, ComponentName(ctx, MochyPlaybackService::class.java))
@@ -595,11 +609,15 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         _state.update { it.copy(durationMs = dur, isPlaying = c.isPlaying, isPlayIntended = intended) }
                     }
                     val now = System.currentTimeMillis()
-                    if (now - lastQueueSaveMs > 6_000L && cur.queue.isNotEmpty()) {
+                    if (now - lastQueueSaveMs > 6_000L && cur.queue.isNotEmpty() && !isCleared) {
                         lastQueueSaveMs = now
                         val q = cur.queue
                         val idx = cur.queueIndex.coerceAtLeast(0)
-                        viewModelScope.launch(Dispatchers.IO) { db.saveQueueState(q, idx, pos) }
+                        viewModelScope.launch(Dispatchers.IO) {
+                            synchronized(dbCloseLock) {
+                                if (!isCleared) db.saveQueueState(q, idx, pos)
+                            }
+                        }
                     }
                 }
                 delay(if (_state.value.isPlaying) 32L else 250L)
@@ -613,12 +631,15 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         dismissError()
         val includeVoice = settingsStore.settings.value.includeVoiceNotes
         viewModelScope.launch {
-            val found = runCatching { MediaScanner.scanDeviceAudio(getApplication(), includeVoiceNotes = includeVoice) }
-                .getOrElse { e ->
-                    Log.e(TAG, "MediaStore scan failed", e)
-                    showTransientError("Couldn't scan audio: ${e.message}")
-                    emptyList()
-                }
+            val found = try {
+                MediaScanner.scanDeviceAudio(getApplication(), includeVoiceNotes = includeVoice)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e(TAG, "MediaStore scan failed", e)
+                showTransientError("Couldn't scan audio: ${e.message}")
+                emptyList()
+            }
             found.forEach { trackById[it.id.toString()] = it }
             _state.update { it.copy(tracks = found, isScanning = false) }
             Log.i(TAG, "Scanned ${found.size} local music tracks (includeVoice=$includeVoice)")
@@ -751,9 +772,40 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         return c != null && !curTrack.isOnline && c.mediaItemCount == before.queue.size
     }
 
-    // Play Next / Add to Queue both append FIFO to User Queue ("Up Next"), strictly ahead of Automix.
+    // "Play Next" inserts immediately after current track (ahead of existing queue & Automix).
     fun addNextInQueue(track: Track) {
-        addToEndOfQueue(track)
+        val before = _state.value
+        val insertPos = (before.queueIndex + 1).coerceIn(0, before.queue.size)
+        val beforeUpcoming = before.queue.drop(insertPos)
+        val updatedUpcoming = QueueLogic.enqueuePlayNext(before.currentTrack, beforeUpcoming, track)
+        if (updatedUpcoming == beforeUpcoming) return
+        val existingOffset = beforeUpcoming.indexOfFirst {
+            QueueLogic.stableTrackKey(it) == QueueLogic.stableTrackKey(track)
+        }
+        trackById[track.id.toString()] = track
+        var insertedIdx = -1
+        _state.update { cur ->
+            val splitIdx = (cur.queueIndex + 1).coerceIn(0, cur.queue.size)
+            val prefix = cur.queue.take(splitIdx)
+            val upcoming = cur.queue.drop(splitIdx)
+            val nextUpcoming = QueueLogic.enqueuePlayNext(cur.currentTrack, upcoming, track)
+            if (nextUpcoming == upcoming) cur
+            else {
+                insertedIdx = splitIdx
+                cur.copy(queue = prefix + nextUpcoming)
+            }
+        }
+        val c = controller
+        if (insertedIdx >= 0 && isLocalQueueSynced(c, before) && !track.isOnline && track.uriString.isNotEmpty()) {
+            val existingIdx = if (existingOffset >= 0) insertPos + existingOffset else -1
+            if (existingIdx in 0 until c!!.mediaItemCount && existingIdx != c.currentMediaItemIndex) {
+                c.moveMediaItem(existingIdx, insertedIdx.coerceIn(0, c.mediaItemCount - 1))
+            } else {
+                c.addMediaItem(insertedIdx.coerceIn(0, c.mediaItemCount), buildMediaItem(track))
+            }
+        }
+        PlaybackTransportBridge.notifyCommandsChanged()
+        refreshPreloadAfterReady("play-next")
     }
 
     fun addToEndOfQueue(track: Track) {
@@ -958,7 +1010,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshYouTube(verifyAccount: Boolean = auth.isSignedIn()) {
         if (!settingsStore.settings.value.onlineDiscoveryEnabled) return
         viewModelScope.launch {
-            _state.update { it.copy(ytHomeLoading = true, ytAuthBusy = verifyAccount) }
+            _state.update { it.copy(ytHomeLoading = true) }
             val headers = auth.authHeaders()
             if (verifyAccount && headers.isNotEmpty()) {
                 val info = YouTubeMusicClient.fetchAccountMenu(headers)
@@ -997,7 +1049,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         ytAccountName = displayName,
                         ytAccountHandle = displayHandle,
                         ytAccounts = profiles,
-                        ytAuthBusy = false,
                     )
                 }
                 val activeHeaders = auth.authHeaders()
@@ -1007,8 +1058,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     _state.update { it.copy(ytPlaylists = emptyList()) }
                 }
-            } else {
-                _state.update { it.copy(ytAuthBusy = false) }
             }
             val shelves = YouTubeMusicClient.fetchHomeShelves(auth.authHeaders())
             _state.update { it.copy(ytHomeShelves = shelves, ytHomeLoading = false) }
@@ -1162,6 +1211,10 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         dismissError()
         pendingRestorePositionMs = 0L
         pendingRestoreTrackKey = ""
+        if (!_state.value.settings.upNextAutoplay) {
+            automixJob?.cancel()
+            automixJob = null
+        }
         val safeStartPos = startPositionMs.coerceAtLeast(0L)
         val curState = _state.value
         val nextHistory = explicitHistory ?: QueueLogic.onStartManualTrack(
@@ -1170,7 +1223,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             track,
         )
         // Immediately stop previous song and reset timestamp/lyrics atomically so old song state
-        // never flashes under "Resolving..." while NewPipe resolves the new stream.
+        // never flashes under the loading spinner while the new stream resolves.
         controller?.stop()
         controller?.clearMediaItems()
         _positionMs.value = safeStartPos
@@ -1228,21 +1281,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             showTransientError("Playback service unavailable.")
             return
         }
-        val item = MediaItem.Builder()
-            .setMediaId(resolved.id.toString())
-            .setUri(Uri.parse(stream.url))
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(resolved.title)
-                    .setArtist(resolved.artist)
-                    .setAlbumTitle(resolved.album)
-                    .build(),
-            )
-            .build()
+        val item = buildMediaItem(resolved)
         _positionMs.value = safePos
         awaitingReadyAfterResolve = true
         lastPrepareAtMs = android.os.SystemClock.elapsedRealtime()
-        // Keep spinner/Resolving active until ExoPlayer reaches STATE_READY (eliminates premature flip + silent gap).
+        // Keep loading spinner active until ExoPlayer reaches STATE_READY (eliminates premature flip + silent gap).
         _state.update { it.copy(currentTrack = resolved, durationMs = resolved.durationMs, isResolvingStream = true, isEnded = false) }
         c.setMediaItem(item, safePos)
         c.prepare()
@@ -1308,19 +1351,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             StepNextResult.None -> Unit
             is StepNextResult.PlayTrack -> {
                 if (step.usedAutomixFallback) {
-                    val remaining = cur.automixTracks.drop(1)
-                    _state.update { it.copy(automixTracks = remaining) }
-                    Log.i(TAG, "Next(Automix) -> \"${step.target.title}\" (history=${step.state.playedHistory.size} remaining=${remaining.size})")
-                    playTracks(
-                        listOf(step.target),
-                        0,
-                        preserveAutomix = true,
-                        pushCurrentToHistory = false,
-                        explicitHistory = step.state.playedHistory,
-                    )
-                    if (remaining.size < 3 && cur.settings.upNextAutoplay) {
-                        refillAutomixIfNeeded(step.target)
-                    }
+                    advanceAutomix(cur, step.target, step.state.playedHistory, "Next(Automix)")
                 } else {
                     val nextIdx = cur.queueIndex + 1
                     val canSeekLocal = isLocalQueueSynced(c, cur) &&
@@ -1330,6 +1361,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         _state.update { it.copy(queueIndex = nextIdx, playedHistory = step.state.playedHistory) }
                         c.seekTo(nextIdx, 0L)
                         PlaybackTransportBridge.notifyCommandsChanged()
+                        refreshPreloadAfterReady("next-local")
                         Log.i(TAG, "Next(Local) -> \"${step.target.title}\" (history=${step.state.playedHistory.size})")
                     } else {
                         val (uiQ, uiIdx) = QueueLogic.toUiQueueAndIndex(step.target, step.state.upcomingQueue)
@@ -1377,6 +1409,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     _state.update { it.copy(queueIndex = prevIdx, playedHistory = step.state.playedHistory) }
                     c.seekTo(prevIdx, 0L)
                     PlaybackTransportBridge.notifyCommandsChanged()
+                    refreshPreloadAfterReady("prev-local")
                     Log.i(TAG, "Previous(Local) -> \"${step.target.title}\" (history=${step.state.playedHistory.size})")
                 } else {
                     val (uiQ, uiIdx) = QueueLogic.toUiQueueAndIndex(step.target, step.state.upcomingQueue)
@@ -1414,16 +1447,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSearchQuery(query: String) {
         _state.update { it.copy(searchQuery = query) }
-    }
-
-    fun adjustLyricOffset(deltaMs: Long) {
-        val track = _state.value.currentTrack ?: return
-        lyricsCoordinator.adjustOffset(track, _state.value.lyricOffsetMs, deltaMs)
-    }
-
-    fun resetLyricOffset() {
-        val track = _state.value.currentTrack ?: return
-        lyricsCoordinator.resetOffset(track)
     }
 
     fun refetchLyrics() {
@@ -1500,6 +1523,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        isCleared = true
         progressJob?.cancel()
         enrichJob?.cancel()
         lyricsCoordinator.cancel()
@@ -1512,7 +1536,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         PlaybackTransportBridge.unregister(transportCallbacks)
         controller?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
-        db.close()
+        synchronized(dbCloseLock) {
+            db.close()
+        }
         super.onCleared()
     }
 

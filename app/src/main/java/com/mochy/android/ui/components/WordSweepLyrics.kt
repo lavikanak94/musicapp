@@ -216,8 +216,8 @@ private fun measureCurrentAudioLeadMs(am: AudioManager?): Double {
     }
     val hasBt = outputs.any {
         it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-            it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+            (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
     }
     val hasUsb = outputs.any {
         it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
@@ -505,7 +505,6 @@ fun WordSweepLyricsPanel(
         val followsCollapsingDots = (prevEntry is LyricDisplayEntry.IntroDots || prevEntry is LyricDisplayEntry.MidInterludeDots) &&
             curEntry is LyricDisplayEntry.Line
         if (followsCollapsingDots && isFirstLineStarting) {
-            // Check if the item is already close to the top anchor; only correct if scrolled far off.
             val info = listState.layoutInfo
             val visible = info.visibleItemsInfo.firstOrNull { it.index == desiredItem }
             val desiredOffset = computeAndroidTopAnchorOffsetPx(info.beforeContentPadding) - info.beforeContentPadding

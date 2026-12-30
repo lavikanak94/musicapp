@@ -45,18 +45,6 @@ internal class LyricsCoordinator(
         }
     }
 
-    fun adjustOffset(track: Track, currentOffsetMs: Long, deltaMs: Long): Long {
-        val next = (currentOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)
-        scope.launch(Dispatchers.IO) { LyricsRepository.saveOffset(track, next) }
-        onOffsetUpdated(trackKeyOf(track), next)
-        return next
-    }
-
-    fun resetOffset(track: Track) {
-        scope.launch(Dispatchers.IO) { LyricsRepository.saveOffset(track, 0L) }
-        onOffsetUpdated(trackKeyOf(track), 0L)
-    }
-
     fun refetch(track: Track) {
         LyricsRepository.clearCacheFor(track)
         fetchFor(track, bypassCache = true)

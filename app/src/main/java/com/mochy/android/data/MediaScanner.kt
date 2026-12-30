@@ -178,9 +178,7 @@ object MediaScanner {
                     if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
                         bitrate = fmt.getInteger(MediaFormat.KEY_BIT_RATE)
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
-                        fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
-                    ) {
+                    if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                         bitsPerSample = when (fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)) {
                             android.media.AudioFormat.ENCODING_PCM_8BIT -> 8
                             android.media.AudioFormat.ENCODING_PCM_16BIT -> 16

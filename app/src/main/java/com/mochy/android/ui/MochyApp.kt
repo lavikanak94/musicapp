@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -83,7 +82,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -109,7 +107,6 @@ import com.mochy.android.ui.screens.SettingsScreen
 import com.mochy.android.ui.theme.InterFontFamily
 import com.mochy.android.ui.theme.MochyTypography
 import kotlinx.coroutines.flow.StateFlow
-import kotlin.math.roundToInt
 
 private val MOOD_CHIPS = listOf(
     "Podcasts", "Relax", "Romance", "Feel good", "Party",

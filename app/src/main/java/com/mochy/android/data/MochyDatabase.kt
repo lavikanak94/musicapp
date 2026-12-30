@@ -123,7 +123,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         android.util.Log.i("MochyDb", "onUpgrade oldVersion=$oldVersion newVersion=$newVersion (no migrations for v$oldVersion)")
     }
 
-    // ---- Likes ----
     fun isLiked(track: Track): Boolean {
         val key = trackKey(track)
         readableDatabase.rawQuery("SELECT 1 FROM likes WHERE track_key = ? LIMIT 1", arrayOf(key)).use {
@@ -156,7 +155,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         return out
     }
 
-    // ---- Playlists ----
     fun getPlaylists(): List<SavedPlaylist> {
         val out = mutableListOf<SavedPlaylist>()
         readableDatabase.rawQuery(
@@ -186,10 +184,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         return writableDatabase.insertWithOnConflict("playlists", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
-    fun deletePlaylist(playlistId: Long) {
-        writableDatabase.delete("playlists", "id = ?", arrayOf(playlistId.toString()))
-    }
-
     fun addTrackToPlaylist(playlistId: Long, track: Track) {
         val db = writableDatabase
         val nextPos = db.rawQuery(
@@ -216,7 +210,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         return out
     }
 
-    // ---- Play History ----
     fun recordPlay(track: Track) {
         val db = writableDatabase
         val cv = ContentValues().apply {
@@ -250,7 +243,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         writableDatabase.delete("play_history", null, null)
     }
 
-    // ---- Queue State ----
     fun saveQueueState(queue: List<Track>, activeIndex: Int, positionMs: Long) {
         val arr = JSONArray()
         for (t in queue.take(150)) arr.put(encodeTrack(t))
@@ -277,7 +269,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             }
     }
 
-    // ---- Recent Searches ----
     fun addRecentSearch(query: String, title: String = "", artUrl: String = "") {
         val clean = query.trim()
         if (clean.length < 2) return
@@ -311,7 +302,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         return out
     }
 
-    // ---- Lyrics Cache (with 7-day miss cache + per-track offset_ms) ----
     fun getLyricsCache(cacheKey: String): CachedLyricsEntry? {
         readableDatabase.rawQuery(
             "SELECT found, raw_format, source, raw_payload, offset_ms, expires_at FROM lyrics_cache WHERE cache_key = ?",
@@ -354,15 +344,6 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             "SELECT offset_ms FROM lyrics_cache WHERE cache_key = ?",
             arrayOf(cacheKey),
         ).use { c -> return if (c.moveToFirst()) c.getLong(0) else null }
-    }
-
-    fun clearLyricOffsetIfExists(cacheKey: String) {
-        writableDatabase.update(
-            "lyrics_cache",
-            ContentValues().apply { put("offset_ms", 0L) },
-            "cache_key = ?",
-            arrayOf(cacheKey),
-        )
     }
 
     fun saveLyricOffset(cacheKey: String, offsetMs: Long) {

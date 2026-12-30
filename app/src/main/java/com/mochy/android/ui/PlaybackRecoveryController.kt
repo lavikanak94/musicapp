@@ -8,6 +8,7 @@ import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamHeadersRegistry
 import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.playback.PreloadedHeadCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -95,6 +96,19 @@ internal class PlaybackRecoveryController(
         )
     }
 
+    internal fun clearFailedTrackingFor(videoId: String) {
+        if (videoId.isBlank()) return
+        failedUrlsByVid.remove(videoId)
+        failedClientItagsByVid.remove(videoId)
+        proactivelySwappedClientsByVid.remove(videoId)
+    }
+
+    internal fun evictRejectedStreamUrl(url: String) {
+        if (url.isBlank()) return
+        recentUrlCache.evictUrl(url)
+        PreloadedHeadCache.evict(url)
+    }
+
     /**
      * Starts an already past-1-MiB-verified preloaded stream immediately (zero resolve / probe wait).
      * Also records it in [recentUrlCache] so stepping back via `Previous` hits `url-cache-hit`.
@@ -105,6 +119,7 @@ internal class PlaybackRecoveryController(
         if (safeStartPos > 0L) lastValidPositionMs = safeStartPos
         activeStreamUrl = stream.url
         activeVideoId = track.ytVideoId
+        clearFailedTrackingFor(track.ytVideoId)
         streamCandidates = listOf(stream)
         streamAttemptIndex = 0
         recentUrlCache.put(track.ytVideoId, stream)
@@ -122,16 +137,13 @@ internal class PlaybackRecoveryController(
         val expectedKey = trackKeyOf(track)
         val t0 = android.os.SystemClock.elapsedRealtime()
         activeVideoId = track.ytVideoId
-        failedUrlsByVid.remove(track.ytVideoId)
-        failedClientItagsByVid.remove(track.ytVideoId)
-        proactivelySwappedClientsByVid.remove(track.ytVideoId)
+        clearFailedTrackingFor(track.ytVideoId)
 
         // Lookup order: preload-hit (handled by caller) -> url-cache-hit -> direct-VISIONOS -> NewPipe fallback.
         val cached = recentUrlCache.get(track.ytVideoId)
         if (cached != null) {
             val stream = cached.stream
-            val reg = StreamHeadersRegistry.get(stream.url)
-                ?: NewPipeStreamResolver.headersForUrlClient(stream.url)
+            val reg = NewPipeStreamResolver.resolveHeaders(stream.url)
             StreamHeadersRegistry.register(stream.url, reg)
             val cacheAgeMs = (System.currentTimeMillis() - cached.cachedAtMs).coerceAtLeast(0L)
             activeStreamUrl = stream.url
@@ -179,8 +191,7 @@ internal class PlaybackRecoveryController(
     private suspend fun verifyCandidatePast1MiB(candidate: ResolvedStream, vid: String): Boolean {
         val clen = StreamRecovery.extractContentLengthFromUrl(candidate.url)
         if (StreamRecovery.buildPastThresholdProbeRange(clen) == null) return true
-        val hdrs = StreamHeadersRegistry.get(candidate.url)
-            ?: NewPipeStreamResolver.headersForUrlClient(candidate.url)
+        val hdrs = NewPipeStreamResolver.resolveHeaders(candidate.url)
         val pastCode = withContext(Dispatchers.IO) {
             NewPipeStreamResolver.probePastThresholdOnly(candidate.url, hdrs)
         }
@@ -206,8 +217,7 @@ internal class PlaybackRecoveryController(
     ) {
         val clen = StreamRecovery.extractContentLengthFromUrl(chosen.url)
         if (StreamRecovery.buildPastThresholdProbeRange(clen) == null) return
-        val hdrs = StreamHeadersRegistry.get(chosen.url)
-            ?: NewPipeStreamResolver.headersForUrlClient(chosen.url)
+        val hdrs = NewPipeStreamResolver.resolveHeaders(chosen.url)
         val clientKey = chosen.client.ifEmpty { NewPipeStreamResolver.extractUrlClient(chosen.url) }.uppercase()
         asyncProbeJob?.cancel()
         asyncProbeJob = scope.launch {
@@ -222,7 +232,7 @@ internal class PlaybackRecoveryController(
                 "probe client=$clientKey vid=${track.ytVideoId} itag=${chosen.itag} probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode concurrentProbeMs=$probeMs mode=async clen=$clen",
             )
             if (StreamRecovery.shouldFailFastOnHttpStatus(pastCode)) {
-                recentUrlCache.evictUrl(chosen.url)
+                evictRejectedStreamUrl(chosen.url)
             }
             val swappedSet = proactivelySwappedClientsByVid.getOrPut(track.ytVideoId) { mutableSetOf() }
             if (!StreamRecovery.shouldTriggerProactive403Recovery(

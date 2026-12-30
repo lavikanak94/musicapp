@@ -7,6 +7,7 @@ object StreamRecovery {
     const val DEFAULT_PROBE_SLICE_BYTES = 1_048_576L
     const val MOBILE_PROBE_SLICE_BYTES = 524_288L
     private val CLEN_REGEX = Regex("""[?&]clen=(\d+)""")
+    private val ITAG_REGEX = Regex("""[?&]itag=(\d+)""")
 
     /**
      * Filters out sub-usable (< 80 kbps) low-bandwidth streams unless the caller explicitly allows
@@ -113,6 +114,10 @@ object StreamRecovery {
     /** Extracts `clen=<bytes>` query parameter from a googlevideo stream URL, or -1L if absent. */
     fun extractContentLengthFromUrl(url: String): Long =
         CLEN_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+
+    /** Extracts `itag=<num>` query parameter from a googlevideo stream URL, or empty string if absent. */
+    fun extractItagFromUrl(url: String): String =
+        ITAG_REGEX.find(url)?.groupValues?.getOrNull(1).orEmpty()
 
     /**
      * Returns a Range header strictly past the 1 MiB cutoff (`1,048,576` bytes) matching the actual

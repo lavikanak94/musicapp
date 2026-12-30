@@ -4,7 +4,6 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -153,11 +152,6 @@ object NewPipeStreamResolver {
     }
 
     /**
-     * Resolves verified playable audio-only streams concurrently (~1.5-3s):
-     * runs NewPipeExtractor + TVHTML5 Samsung in parallel, keeping only streams that pass
-     * ExoPlayer's un-ranged GET + open-Range check (never hands ExoPlayer a 403 URL).
-     */
-    /**
      * Hot path: tries direct InnerTube /youtubei/v1/player (VISIONOS -> IOS -> ANDROID_VR) first,
      * skipping player-JS download & deobfuscation. Falls back to NewPipeExtractor + TVHTML5 only
      * when every direct client fails.
@@ -208,15 +202,6 @@ object NewPipeStreamResolver {
             cpnPrefix = direct.cpnPrefix,
         )
     }
-
-    suspend fun resolveAudioStreams(
-        videoId: String,
-        excludedClients: Set<String> = emptySet(),
-    ): List<ResolvedStream> = resolveAudioStreamsWithMeta(
-        videoId = videoId,
-        excludedClients = excludedClients,
-        verifyPast1MiB = true,
-    ).streams
 
     private suspend fun resolveViaFallbackRace(
         videoId: String,
@@ -409,7 +394,7 @@ object NewPipeStreamResolver {
                 val avgBps = f.optInt("averageBitrate", 0).coerceAtLeast(0)
                 val peakBps = f.optInt("bitrate", 0).coerceAtLeast(0)
                 val bps = StreamRecovery.resolveStreamBitrateBps(avgBps, peakBps)
-                val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                val clen = StreamRecovery.extractContentLengthFromUrl(url)
                 Log.i(
                     "MochyStream",
                     "candidate client=TVHTML5 vid=$videoId itag=$itag avgKbps=${avgBps / 1000} peakKbps=${peakBps / 1000} chosenKbps=${bps / 1000} clen=$clen",
@@ -453,7 +438,6 @@ object NewPipeStreamResolver {
                 verified += stream
                 break
             } else {
-                Log.w(TAG, "[TVHTML5] rejected vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
                 Log.w("MochyStream", "rejected client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
             }
         }
@@ -526,7 +510,7 @@ object NewPipeStreamResolver {
                 val urlClient = extractUrlClient(candidateUrl).ifEmpty { "WEB" }
                 if (urlClient.uppercase() in excludedClients) continue
                 val bps = (stream.averageBitrate.coerceAtLeast(0)) * 1000
-                val clen = Regex("""[?&]clen=(\d+)""").find(candidateUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                val clen = StreamRecovery.extractContentLengthFromUrl(candidateUrl)
                 Log.i(
                     "MochyStream",
                     "candidate client=NewPipe/$urlClient vid=$videoId itag=${stream.itag} avgKbps=${bps / 1000} clen=$clen",
@@ -574,7 +558,6 @@ object NewPipeStreamResolver {
                 verified += stream
                 break
             } else {
-                Log.w(TAG, "[NewPipe] rejected vid=$videoId mime=${stream.mimeType} kbps=${stream.bitrateBps / 1000} code=$code")
                 Log.w("MochyStream", "rejected client=${stream.client} vid=$videoId itag=${stream.itag} kbps=${stream.bitrateBps / 1000} probeCode=$code")
                 if (StreamRecovery.shouldFailFastSiblingProbesOn403(idx, code)) {
                     break
@@ -596,6 +579,9 @@ object NewPipeStreamResolver {
         return c.startsWith("ANDROID") || c.startsWith("IOS")
     }
 
+    internal fun resolveHeaders(url: String): StreamHttpHeaders =
+        StreamHeadersRegistry.get(url) ?: headersForUrlClient(url)
+
     internal fun headersForUrlClient(url: String): StreamHttpHeaders {
         val c = extractUrlClient(url)
         return when {
@@ -607,8 +593,6 @@ object NewPipeStreamResolver {
             else -> StreamHttpHeaders(userAgent = STREAM_UA, referer = "https://www.youtube.com/", origin = "https://www.youtube.com")
         }
     }
-
-    suspend fun resolveAudioStream(videoId: String): ResolvedStream? = resolveAudioStreams(videoId).firstOrNull()
 
     /**
      * Lightweight Range check strictly past the 1 MiB cutoff (`1,048,576`) using the actual
@@ -659,8 +643,9 @@ object NewPipeStreamResolver {
     }
 
     /**
-     * Tests the EXACT request ExoPlayer DefaultHttpDataSource executes (un-ranged GET reading >=4 KB)
-     * plus an open-ended Range check so 403-gated streams never slip through a tiny 2KB slice probe.
+     * Probes candidate playability via `bytes=0-0` for short streams (`clen <= 1 MiB`) or delegates
+     * to [probePastThresholdOnly] (real-slice Range past `1,048,576` bytes, reading 1 byte only)
+     * for longer streams so 403-gated URLs are rejected before ExoPlayer `prepare()`.
      */
     suspend fun probePlayableCode(urlStr: String, headers: StreamHttpHeaders): Int = coroutineScope {
         suspend fun singleProbe(range: String?): Int {
@@ -703,7 +688,7 @@ object NewPipeStreamResolver {
         if (pastThresholdRange != null) {
             val pastCode = probePastThresholdOnly(urlStr, headers)
             val urlClient = extractUrlClient(urlStr).ifEmpty { "UNKNOWN" }
-            val itag = Regex("""[?&]itag=(\d+)""").find(urlStr)?.groupValues?.getOrNull(1).orEmpty()
+            val itag = StreamRecovery.extractItagFromUrl(urlStr)
             Log.i(
                 "MochyStream",
                 "probe client=$urlClient itag=$itag probeOffset=${StreamRecovery.ONE_MIB_BYTES} probeCode=$pastCode clen=$clen",
