@@ -203,12 +203,6 @@ internal fun NowPlayingScreen(
     val showBottomControlsState = rememberUpdatedState(showBottomControls)
     val controlsAlphaState = rememberUpdatedState(controlsAlpha)
     val pokeControlsState = rememberUpdatedState(pokeControls)
-    // Desktop NowPlayingView.qml:1209-1213: 280 ms OutCubic subtle vertical settle for lyrics scrim/chrome.
-    val lyricsChromeShift by animateFloatAsState(
-        targetValue = if (activePage == "lyrics" && !showLyricsControls) 1f else 0f,
-        animationSpec = tween(durationMillis = 280, easing = OutCubicEase),
-        label = "lyricsChromeShift",
-    )
 
     var controlsPanelHeightPx by remember { mutableIntStateOf(initialControlsHeightPx) }
     val fallbackBlockPx = with(density) { 235.dp.roundToPx() }
@@ -222,7 +216,6 @@ internal fun NowPlayingScreen(
         fallbackBlockPx
     }
     val guardZoneHeightPx = maxOf(controlsPanelHeightPx, fallbackBlockPx)
-    val hideShiftPx = with(density) { 10.dp.toPx() }
     val bottomScrimTarget = if (activePage == "lyrics") 1f else 0f
     val bottomScrimAlpha by animateFloatAsState(
         targetValue = bottomScrimTarget,
@@ -696,7 +689,6 @@ internal fun NowPlayingScreen(
                 .fillMaxWidth()
                 .graphicsLayer {
                     alpha = controlsAlpha
-                    translationY = lyricsChromeShift * hideShiftPx
                 },
         ) {
             // Seamless gradient scrim rendered in Lyrics mode so scrolled lines stay legible behind transport icons.
@@ -722,78 +714,86 @@ internal fun NowPlayingScreen(
                             onControlsHeightChanged(it.height)
                         }
                     }
-                    .pointerInput(Unit) {
-                        // Initial-pass gate: while controls are hidden or mid-fade (< 0.5 alpha), latch and consume
-                        // the entire gesture so no faded button, slider, or ripple can fire blindly; a clean tap
-                        // release reveals controls and resets the auto-hide timer. When visible, consume nothing.
-                        val touchSlop = viewConfiguration.touchSlop
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            val blockedGesture = shouldBlockFadedControlsInput(
-                                controlsVisible = showBottomControlsState.value,
-                                controlsAlpha = controlsAlphaState.value,
-                            )
-                            if (!blockedGesture) {
-                                pokeControlsState.value()
-                                return@awaitEachGesture
-                            }
-                            val startPos = down.position
-                            var exceededSlop = false
-                            down.consume()
-                            while (true) {
-                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                                val isReleaseEvent = event.type == PointerEventType.Release
-                                var pointerStillDown = false
-                                for (change in event.changes) {
-                                    if (change.id == down.id) {
-                                        if (!exceededSlop && (change.position - startPos).getDistance() > touchSlop) {
-                                            exceededSlop = true
-                                        }
-                                        val isUp = change.changedToUpIgnoreConsumed()
-                                        change.consume()
-                                        if (isUp && isReleaseEvent && !exceededSlop) {
-                                            pokeControlsState.value()
-                                        }
-                                        if (change.pressed) pointerStillDown = true
-                                    } else if (change.pressed || change.changedToDownIgnoreConsumed() || change.changedToUpIgnoreConsumed()) {
-                                        change.consume()
-                                        if (change.pressed) pointerStillDown = true
-                                    }
+                    // Keep the 56dp gradient scrim lead-in non-clickable so taps pass through to the Artwork
+                    // title row's Heart and "..." buttons beneath it.
+                    .padding(top = 56.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            // Initial-pass gate: while controls are hidden or mid-fade (< 0.5 alpha), latch and consume
+                            // the entire gesture so no faded button, slider, or ripple can fire blindly; a clean tap
+                            // release reveals controls and resets the auto-hide timer. When visible, consume nothing.
+                            val touchSlop = viewConfiguration.touchSlop
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                val blockedGesture = shouldBlockFadedControlsInput(
+                                    controlsVisible = showBottomControlsState.value,
+                                    controlsAlpha = controlsAlphaState.value,
+                                )
+                                if (!blockedGesture) {
+                                    pokeControlsState.value()
+                                    return@awaitEachGesture
                                 }
-                                if (!pointerStillDown) break
+                                val startPos = down.position
+                                var exceededSlop = false
+                                down.consume()
+                                while (true) {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val isReleaseEvent = event.type == PointerEventType.Release
+                                    var pointerStillDown = false
+                                    for (change in event.changes) {
+                                        if (change.id == down.id) {
+                                            if (!exceededSlop && (change.position - startPos).getDistance() > touchSlop) {
+                                                exceededSlop = true
+                                            }
+                                            val isUp = change.changedToUpIgnoreConsumed()
+                                            change.consume()
+                                            if (isUp && isReleaseEvent && !exceededSlop) {
+                                                pokeControlsState.value()
+                                            }
+                                            if (change.pressed) pointerStillDown = true
+                                        } else if (change.pressed || change.changedToDownIgnoreConsumed() || change.changedToUpIgnoreConsumed()) {
+                                            change.consume()
+                                            if (change.pressed) pointerStillDown = true
+                                        }
+                                    }
+                                    if (!pointerStillDown) break
+                                }
                             }
                         }
-                    }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {
-                        pokeControls()
-                    }
-                    .navigationBarsPadding()
-                    .padding(horizontal = NowPlayingPagePadX)
-                    .padding(top = 56.dp, bottom = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                NowPlayingTransportBlock(
-                    track = track,
-                    state = state,
-                    positionMsFlow = positionMsFlow,
-                    activePage = activePage,
-                    lyricsArmed = lyricsArmed,
-                    isLyricsMorphedContext = isLyricsMorphedContext,
-                    morphProgressProvider = { morphProgress },
-                    onSeek = onSeek,
-                    onOpenQualityDialog = onOpenQualityDialog,
-                    onToggleShuffle = onToggleShuffle,
-                    onPrevious = onPrevious,
-                    onPlayPause = onPlayPause,
-                    onNext = onNext,
-                    onCycleRepeat = onCycleRepeat,
-                    onPageChange = onPageChange,
-                    onLyricsTap = onLyricsTap,
-                    onQueueTap = onQueueTap,
-                )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            pokeControls()
+                        }
+                        .navigationBarsPadding()
+                        .padding(horizontal = NowPlayingPagePadX)
+                        .padding(bottom = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    NowPlayingTransportBlock(
+                        track = track,
+                        state = state,
+                        positionMsFlow = positionMsFlow,
+                        activePage = activePage,
+                        lyricsArmed = lyricsArmed,
+                        isLyricsMorphedContext = isLyricsMorphedContext,
+                        morphProgressProvider = { morphProgress },
+                        onSeek = onSeek,
+                        onOpenQualityDialog = onOpenQualityDialog,
+                        onToggleShuffle = onToggleShuffle,
+                        onPrevious = onPrevious,
+                        onPlayPause = onPlayPause,
+                        onNext = onNext,
+                        onCycleRepeat = onCycleRepeat,
+                        onPageChange = onPageChange,
+                        onLyricsTap = onLyricsTap,
+                        onQueueTap = onQueueTap,
+                    )
+                }
             }
         }
     }
