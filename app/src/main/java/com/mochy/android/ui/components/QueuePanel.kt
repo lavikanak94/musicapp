@@ -498,10 +498,8 @@ fun QueueContentPanel(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                val badge = if (currentTrack.isOnline) "YT Music" else FormatBadge.codecLabel(currentTrack.mimeType, currentTrack.filePath)
-                                val subtitle = listOf(currentTrack.artist, badge)
-                                    .filter { it.isNotBlank() }
-                                    .joinToString(" • ")
+                                val codec = if (currentTrack.isOnline) "" else FormatBadge.codecLabel(currentTrack.mimeType, currentTrack.filePath)
+                                val subtitle = FormatBadge.formatTrackSubtitle(currentTrack.artist, currentTrack.album, codec)
                                 Text(
                                     text = subtitle,
                                     color = Color.White.copy(alpha = 0.72f),

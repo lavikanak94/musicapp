@@ -142,47 +142,170 @@ internal fun shouldUseHttpEngine(sdkInt: Int, sExtensionVersion: Int): Boolean =
     sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
         (sdkInt >= Build.VERSION_CODES.S && sExtensionVersion >= 7)
 
+/**
+ * Combined runtime gate ensuring both the API level and `android.net.http.HttpEngine` class
+ * availability hold before loading [PlatformHttpEngineBackend].
+ */
+internal fun shouldActivateHttpEngine(
+    sdkInt: Int,
+    sExtensionVersion: Int,
+    classAvailable: Boolean,
+): Boolean = shouldUseHttpEngine(sdkInt, sExtensionVersion) && classAvailable
+
+/**
+ * Selects the safe HTTP transport name without touching platform `HttpEngine` bytecode.
+ */
+internal fun selectHttpTransportLabel(
+    sdkInt: Int,
+    sExtensionVersion: Int,
+    classAvailable: Boolean,
+): String = if (shouldActivateHttpEngine(sdkInt, sExtensionVersion, classAvailable)) {
+    "HttpEngine(h2,quic)"
+} else {
+    "DefaultHttpDataSource"
+}
+
+@UnstableApi
+internal interface HttpTransportBackend {
+    fun createFactory(
+        userAgent: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+    ): HttpDataSource.Factory
+
+    fun release()
+}
+
+@UnstableApi
+private class DefaultHttpTransportBackend : HttpTransportBackend {
+    override fun createFactory(
+        userAgent: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+    ): HttpDataSource.Factory = DefaultHttpDataSource.Factory()
+        .setUserAgent(userAgent)
+        .setAllowCrossProtocolRedirects(true)
+        .setConnectTimeoutMs(connectMs)
+        .setReadTimeoutMs(readMs)
+        .setDefaultRequestProperties(headers)
+
+    override fun release() = Unit
+}
+
+/**
+ * Isolated wrapper for API 34+ / S-ext-7+ platform [HttpEngine] + [HttpEngineDataSource].
+ * Kept separate via ProGuard rules so R8 cannot merge/inline `android.net.http.HttpEngine`
+ * references into classes verified on Android 8–13 (fixes NoClassDefFoundError on SDK < 34).
+ */
+@UnstableApi
+@RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
+internal class PlatformHttpEngineBackend private constructor(
+    private var httpEngine: HttpEngine?,
+    private var executor: ExecutorService?,
+) : HttpTransportBackend {
+    override fun createFactory(
+        userAgent: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+    ): HttpDataSource.Factory {
+        val engine = httpEngine
+        val exec = executor
+        if (engine == null || exec == null) {
+            return DefaultHttpTransportBackend().createFactory(userAgent, headers, connectMs, readMs)
+        }
+        return HttpEngineDataSource.Factory(engine, exec)
+            .setUserAgent(userAgent)
+            .setConnectionTimeoutMs(connectMs)
+            .setReadTimeoutMs(readMs)
+            .setResetTimeoutOnRedirects(true)
+            .setDefaultRequestProperties(headers)
+    }
+
+    override fun release() {
+        val engine = httpEngine
+        val exec = executor
+        httpEngine = null
+        executor = null
+        if (engine != null) {
+            runCatching { engine.shutdown() }
+        }
+        runCatching { exec?.shutdownNow() }
+    }
+
+    companion object {
+        fun create(appContext: Context): PlatformHttpEngineBackend {
+            val engine = HttpEngine.Builder(appContext)
+                .setEnableHttp2(true)
+                .setEnableQuic(true)
+                .build()
+            val exec = Executors.newCachedThreadPool { r ->
+                Thread(r, "mochy-http-engine").apply { isDaemon = true }
+            }
+            return PlatformHttpEngineBackend(engine, exec)
+        }
+    }
+}
+
 @UnstableApi
 private class AudioHttpTransport(context: Context) {
-    private var httpEngine: HttpEngine? = null
-    private var executor: ExecutorService? = null
+    private val defaultBackend: HttpTransportBackend = DefaultHttpTransportBackend()
+    private val backend: HttpTransportBackend
 
     init {
         val sdkInt = Build.VERSION.SDK_INT
         val sExt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S)
+            runCatching { SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) }.getOrDefault(0)
         } else {
             0
         }
-        if (shouldUseHttpEngine(sdkInt, sExt)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
-            ) {
-                val initResult = runCatching { initPlatformEngine(context.applicationContext) }
-                if (initResult.isSuccess) {
-                    Log.i("MochyStream", "httpStack=HttpEngine(h2,quic) sdk=$sdkInt sExt=$sExt")
+        val classAvailable = if (shouldUseHttpEngine(sdkInt, sExt)) {
+            isHttpEngineClassAvailable()
+        } else {
+            false
+        }
+        backend = if (shouldActivateHttpEngine(sdkInt, sExt, classAvailable)) {
+            val initResult = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
+                ) {
+                    Result.success(PlatformHttpEngineBackend.create(context.applicationContext))
                 } else {
-                    val err = initResult.exceptionOrNull()
-                    Log.w("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=${err?.javaClass?.simpleName}: ${err?.message})")
-                    release()
+                    Result.failure(UnsupportedOperationException("sdk_${sdkInt}_sExt_$sExt"))
                 }
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            val created = initResult.getOrNull()
+            if (created != null) {
+                Log.i("MochyStream", "httpStack=HttpEngine(h2,quic) sdk=$sdkInt sExt=$sExt")
+                created
+            } else {
+                val err = initResult.exceptionOrNull()
+                Log.w(
+                    "MochyStream",
+                    "httpStack=DefaultHttpDataSource(fallbackReason=${err?.javaClass?.simpleName}: ${err?.message})",
+                )
+                defaultBackend
             }
         } else {
-            Log.i("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=sdk_${sdkInt}_sExt_$sExt)")
+            val reason = if (shouldUseHttpEngine(sdkInt, sExt)) {
+                "missing_HttpEngine_class"
+            } else {
+                "sdk_${sdkInt}_sExt_$sExt"
+            }
+            Log.i("MochyStream", "httpStack=DefaultHttpDataSource(fallbackReason=$reason)")
+            defaultBackend
         }
     }
 
-    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
-    private fun initPlatformEngine(appContext: Context) {
-        val engine = HttpEngine.Builder(appContext)
-            .setEnableHttp2(true)
-            .setEnableQuic(true)
-            .build()
-        val exec = Executors.newCachedThreadPool { r ->
-            Thread(r, "mochy-http-engine").apply { isDaemon = true }
-        }
-        httpEngine = engine
-        executor = exec
+    private fun isHttpEngineClassAvailable(): Boolean = try {
+        Class.forName("android.net.http.HttpEngine", false, AudioHttpTransport::class.java.classLoader)
+        true
+    } catch (_: Throwable) {
+        false
     }
 
     fun createFactory(
@@ -190,53 +313,10 @@ private class AudioHttpTransport(context: Context) {
         headers: Map<String, String>,
         connectMs: Int = 7_000,
         readMs: Int = 8_000,
-    ): HttpDataSource.Factory {
-        val engine = httpEngine
-        val exec = executor
-        if (engine != null && exec != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
-        ) {
-            return createHttpEngineFactory(engine, exec, userAgent, headers, connectMs, readMs)
-        }
-        return DefaultHttpDataSource.Factory()
-            .setUserAgent(userAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(connectMs)
-            .setReadTimeoutMs(readMs)
-            .setDefaultRequestProperties(headers)
-    }
-
-    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
-    private fun createHttpEngineFactory(
-        engine: HttpEngine,
-        exec: ExecutorService,
-        userAgent: String,
-        headers: Map<String, String>,
-        connectMs: Int,
-        readMs: Int,
-    ): HttpDataSource.Factory = HttpEngineDataSource.Factory(engine, exec)
-        .setUserAgent(userAgent)
-        .setConnectionTimeoutMs(connectMs)
-        .setReadTimeoutMs(readMs)
-        .setResetTimeoutOnRedirects(true)
-        .setDefaultRequestProperties(headers)
+    ): HttpDataSource.Factory = backend.createFactory(userAgent, headers, connectMs, readMs)
 
     fun release() {
-        val engine = httpEngine
-        val exec = executor
-        httpEngine = null
-        executor = null
-        if (engine != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7
-        ) {
-            runCatching { shutdownEngine(engine) }
-        }
-        runCatching { exec?.shutdownNow() }
-    }
-
-    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
-    private fun shutdownEngine(engine: HttpEngine) {
-        engine.shutdown()
+        backend.release()
     }
 }
 

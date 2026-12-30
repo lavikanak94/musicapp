@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.R
+import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.hasUsableLyrics
 import com.mochy.android.ui.components.QueueContentPanel
@@ -139,6 +140,7 @@ internal fun NowPlayingScreen(
     onPlayAutomixIndex: (Int) -> Unit,
     onMoreTrack: (Track) -> Unit,
     onPlayPlayedHistoryIndex: (Int) -> Unit = {},
+    onArtistClick: (() -> Unit)? = null,
     errorText: String = "",
     onDismissError: () -> Unit = {},
 ) {
@@ -381,9 +383,7 @@ internal fun NowPlayingScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val sub = listOf(track.artist, track.album.takeIf { it.isNotEmpty() && it != "Unknown Album" }.orEmpty())
-                            .filter { it.isNotEmpty() }
-                            .joinToString(" • ")
+                        val sub = FormatBadge.formatTrackSubtitle(track.artist, track.album)
                         Text(
                             sub,
                             color = Color.White.copy(alpha = 0.78f),
@@ -392,6 +392,11 @@ internal fun NowPlayingScreen(
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = if (onArtistClick != null && !isMorphed && morphProgress < 0.5f && track.artist.isNotBlank() && track.artist != "Unknown Artist") {
+                                Modifier.clickable(onClick = onArtistClick)
+                            } else {
+                                Modifier
+                            },
                         )
                     }
                     Spacer(Modifier.width(8.dp))

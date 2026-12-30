@@ -9,6 +9,7 @@ enum class BackAction {
     CLOSE_NOW_PLAYING,
     CLOSE_ONLINE_PLAYLIST,
     CLOSE_LOCAL_PLAYLIST,
+    CLOSE_ARTIST_PAGE,
     CLEAR_SEARCH_QUERY,
     SWITCH_TO_HOME,
     MOVE_TO_BACKGROUND,
@@ -23,6 +24,7 @@ data class BackNavSnapshot(
     val nowPlayingPage: String = "artwork",
     val hasOpenOnlinePlaylist: Boolean = false,
     val hasOpenLocalPlaylist: Boolean = false,
+    val hasOpenArtistPage: Boolean = false,
     val activeTab: Int = 0,
     val searchQuery: String = "",
 )
@@ -44,6 +46,7 @@ fun resolveBackAction(snapshot: BackNavSnapshot): BackAction = when {
     snapshot.nowPlayingOpen -> BackAction.CLOSE_NOW_PLAYING
     snapshot.hasOpenOnlinePlaylist -> BackAction.CLOSE_ONLINE_PLAYLIST
     snapshot.hasOpenLocalPlaylist -> BackAction.CLOSE_LOCAL_PLAYLIST
+    snapshot.hasOpenArtistPage -> BackAction.CLOSE_ARTIST_PAGE
     snapshot.activeTab == 1 && snapshot.searchQuery.isNotEmpty() -> BackAction.CLEAR_SEARCH_QUERY
     snapshot.activeTab != 0 -> BackAction.SWITCH_TO_HOME
     else -> BackAction.MOVE_TO_BACKGROUND

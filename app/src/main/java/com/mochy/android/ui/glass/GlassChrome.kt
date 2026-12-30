@@ -157,9 +157,9 @@ fun GlassPillBar(
             .fillMaxWidth()
             .height(62.dp),
         cornerRadius = 31.dp,
-        tintAlpha = 0.80f,
-        tintColor = Color(0xFF10131D),
-        borderAlpha = 0.36f,
+        tintAlpha = 0.94f,
+        tintColor = Color(0xFF0E111A),
+        borderAlpha = 0.30f,
     ) {
         val itemCount = items.size.coerceAtLeast(1)
         val pillPos by animateFloatAsState(

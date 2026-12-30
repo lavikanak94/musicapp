@@ -6,3 +6,7 @@
 -dontwarn java.beans.**
 -dontwarn javax.script.**
 -dontwarn jdk.dynalink.**
+
+# Keep API 34+ / S-ext-7+ HttpEngine wrapper isolated so R8 cannot merge or inline
+# android.net.http.HttpEngine references into classes verified on Android 8-13.
+-keep class com.mochy.android.playback.PlatformHttpEngineBackend { *; }

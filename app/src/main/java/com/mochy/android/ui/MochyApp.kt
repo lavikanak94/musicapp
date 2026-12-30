@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -87,13 +88,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mochy.android.R
+import com.mochy.android.data.FollowedArtist
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.SavedPlaylist
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.hasUsableLyrics
+import com.mochy.android.online.ArtistSummary
 import com.mochy.android.online.ArtworkLoader
+import com.mochy.android.online.OnlineAlbumPage
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.ui.components.AudioQualityDialog
@@ -103,6 +107,7 @@ import com.mochy.android.ui.components.TrackContextSheet
 import com.mochy.android.ui.glass.LiquidGlassSurface
 import com.mochy.android.ui.glass.MeshBackdrop
 import com.mochy.android.ui.screens.ActionPill
+import com.mochy.android.ui.screens.ArtistPageScreen
 import com.mochy.android.ui.screens.SettingsScreen
 import com.mochy.android.ui.theme.InterFontFamily
 import com.mochy.android.ui.theme.MochyTypography
@@ -216,6 +221,7 @@ fun MochyApp(
             nowPlayingPage = npPage,
             hasOpenOnlinePlaylist = state.openPlaylist != null,
             hasOpenLocalPlaylist = state.openLocalPlaylist != null,
+            hasOpenArtistPage = state.artistStack.isNotEmpty,
             activeTab = activeTab,
             searchQuery = state.searchQuery,
         ),
@@ -238,6 +244,7 @@ fun MochyApp(
             BackAction.CLOSE_NOW_PLAYING -> nowPlayingOpen = false
             BackAction.CLOSE_ONLINE_PLAYLIST -> viewModel.closeOnlinePlaylist()
             BackAction.CLOSE_LOCAL_PLAYLIST -> viewModel.closeLocalPlaylist()
+            BackAction.CLOSE_ARTIST_PAGE -> viewModel.closeArtistPage()
             BackAction.CLEAR_SEARCH_QUERY -> {
                 focusManager.clearFocus(force = true)
                 keyboardController?.hide()
@@ -303,6 +310,7 @@ fun MochyApp(
                     },
             ) {
                 // Keep main content shell mounted (preserves Home state & prevents Liked Music heart card reload blink).
+                val isFullBleedArtist = state.artistStack.isNotEmpty && state.openPlaylist == null && state.openLocalPlaylist == null
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -310,9 +318,9 @@ fun MochyApp(
                             scaleX = homeScale
                             scaleY = homeScale
                         }
-                        .statusBarsPadding(),
+                        .then(if (isFullBleedArtist) Modifier else Modifier.statusBarsPadding()),
                 ) {
-                    if (state.openPlaylist == null && state.openLocalPlaylist == null) {
+                    if (state.openPlaylist == null && state.openLocalPlaylist == null && !isFullBleedArtist) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -369,6 +377,7 @@ fun MochyApp(
                     val screenKey = when {
                         state.openPlaylist != null -> "pl_online_${state.openPlaylist.playlistId}"
                         state.openLocalPlaylist != null -> "pl_local_${state.openLocalPlaylist.id}"
+                        state.artistStack.isNotEmpty -> "artist_${state.artistStack.current?.browseId.orEmpty()}_${state.artistStack.current?.name.orEmpty()}"
                         else -> "tab_$activeTab"
                     }
                     // Direct hardware layer scroll viewport with smooth tab/detail AnimatedContent transition.
@@ -384,13 +393,34 @@ fun MochyApp(
                         ) { targetKey ->
                             when {
                                 targetKey.startsWith("pl_online_") && state.openPlaylist != null -> {
+                                    val albumPage = state.openAlbumPage
                                     PlaylistDetailView(
-                                        title = state.openPlaylist.title,
-                                        subtitle = "${state.openPlaylistTracks.size} tracks",
+                                        title = albumPage?.title?.ifBlank { state.openPlaylist.title } ?: state.openPlaylist.title,
+                                        subtitle = if (albumPage?.isAlbum == true) {
+                                            listOf(albumPage.year, "${state.openPlaylistTracks.size} tracks")
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" • ")
+                                        } else {
+                                            "${state.openPlaylistTracks.size} tracks"
+                                        },
                                         tracks = state.openPlaylistTracks,
                                         loading = state.openPlaylistLoading,
                                         currentTrackId = state.currentTrack?.id,
                                         bottomPad = bottomContentPad,
+                                        albumPage = albumPage?.takeIf { it.isAlbum },
+                                        onOpenArtist = {
+                                            val artistName = albumPage?.artistName.orEmpty()
+                                            val artistId = albumPage?.artistBrowseId.orEmpty()
+                                            if (artistId.isNotBlank() || artistName.isNotBlank()) {
+                                                viewModel.openArtist(artistId, artistName, albumPage?.artworkUrl.orEmpty())
+                                            }
+                                        },
+                                        onShuffle = {
+                                            if (state.openPlaylistTracks.isNotEmpty()) {
+                                                viewModel.playTracks(state.openPlaylistTracks.shuffled(), 0)
+                                                nowPlayingOpen = true
+                                            }
+                                        },
                                         onBack = viewModel::closeOnlinePlaylist,
                                         onPlay = { idx ->
                                             viewModel.playTracks(state.openPlaylistTracks, idx)
@@ -413,6 +443,57 @@ fun MochyApp(
                                             nowPlayingOpen = true
                                         },
                                         onMore = { contextSheetTrack = it },
+                                    )
+                                }
+                                targetKey.startsWith("artist_") && state.artistStack.isNotEmpty -> {
+                                    val navEntry = state.artistStack.current
+                                    val activePage = state.artistPage
+                                    val followed = activePage?.browseId?.let { it in state.followedArtistIds } == true
+                                    ArtistPageScreen(
+                                        artistPage = activePage,
+                                        fallbackName = navEntry?.name.orEmpty(),
+                                        fallbackArtUrl = navEntry?.artUrl.orEmpty(),
+                                        loading = state.artistLoading,
+                                        errorMessage = state.artistError,
+                                        isFollowed = followed,
+                                        currentTrackId = state.currentTrack?.id,
+                                        bottomPad = bottomContentPad,
+                                        onBack = viewModel::closeArtistPage,
+                                        onRetry = viewModel::retryArtistPage,
+                                        onPlayTopSongs = { idx ->
+                                            viewModel.playArtistTopSongs(idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onShuffle = {
+                                            viewModel.shuffleArtist()
+                                            nowPlayingOpen = true
+                                        },
+                                        onStartRadio = {
+                                            viewModel.startArtistRadio()
+                                            nowPlayingOpen = true
+                                        },
+                                        onToggleFollow = {
+                                            activePage?.let { p ->
+                                                viewModel.toggleFollowArtist(
+                                                    FollowedArtist(
+                                                        browseId = p.browseId,
+                                                        name = p.name,
+                                                        thumbnailUrl = p.thumbnailUrl,
+                                                        subscribers = p.subscribers,
+                                                    ),
+                                                )
+                                            }
+                                        },
+                                        onMoreTrack = { contextSheetTrack = it },
+                                        onOpenRelease = viewModel::openAlbumRelease,
+                                        onOpenVideo = { vid ->
+                                            viewModel.playVideoRelease(vid)
+                                            nowPlayingOpen = true
+                                        },
+                                        onOpenPlaylist = viewModel::openOnlinePlaylist,
+                                        onOpenRelatedArtist = { rel ->
+                                            viewModel.openArtist(rel.browseId, rel.name, rel.thumbnailUrl)
+                                        },
                                     )
                                 }
                                 targetKey == "tab_0" -> {
@@ -452,6 +533,7 @@ fun MochyApp(
                                             nowPlayingOpen = true
                                         },
                                         onMore = { contextSheetTrack = it },
+                                        onOpenArtist = { a -> viewModel.openArtist(a.browseId, a.name, a.thumbnailUrl) },
                                     )
                                 }
                                 targetKey == "tab_2" -> {
@@ -466,6 +548,7 @@ fun MochyApp(
                                         onCreatePlaylist = { showCreatePlaylist = true },
                                         onOpenLocalPlaylist = viewModel::openLocalPlaylist,
                                         onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
+                                        onOpenArtist = { a -> viewModel.openArtist(a.browseId, a.name, a.thumbnailUrl) },
                                         onPlayTracks = { list, idx ->
                                             viewModel.playTracks(list, idx)
                                             nowPlayingOpen = true
@@ -541,6 +624,7 @@ fun MochyApp(
                         activeTab = it
                         viewModel.closeOnlinePlaylist()
                         viewModel.closeLocalPlaylist()
+                        viewModel.clearArtistStack()
                     },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
@@ -690,6 +774,10 @@ fun MochyApp(
                     onPlayAutomixIndex = viewModel::playAutomixIndex,
                     onPlayPlayedHistoryIndex = viewModel::jumpToPlayedHistoryIndex,
                     onMoreTrack = { contextSheetTrack = it },
+                    onArtistClick = {
+                        nowPlayingOpen = false
+                        viewModel.openArtist(currentTrack.artistBrowseId, currentTrack.artist, currentTrack.artUrl)
+                    },
                     errorText = state.statusError,
                     onDismissError = viewModel::dismissError,
                 )
@@ -762,6 +850,14 @@ fun MochyApp(
                     onCreatePlaylist = { showCreatePlaylist = true },
                     onRefetchLyrics = viewModel::refetchLyrics,
                     onQualityInfo = { qualityDialogOpen = true },
+                    onGoToArtist = {
+                        nowPlayingOpen = false
+                        viewModel.openArtist(target.artistBrowseId, target.artist, target.artUrl)
+                    },
+                    onGoToAlbum = {
+                        nowPlayingOpen = false
+                        viewModel.openAlbumByTrack(target)
+                    },
                 )
             }
 
@@ -947,6 +1043,7 @@ private fun SearchScreen(
     onTapRecent: (String) -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
     onMore: (Track) -> Unit,
+    onOpenArtist: (ArtistSummary) -> Unit = {},
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         OutlinedTextField(
@@ -1022,8 +1119,43 @@ private fun SearchScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (state.ytArtistResults.isNotEmpty()) {
+                    item { Text("Artists", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    item {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(state.ytArtistResults, key = { "sa_${it.browseId}" }) { artist ->
+                                val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(artist.thumbnailUrl, 220), artist.thumbnailUrl) {
+                                    if (value == null && artist.thumbnailUrl.isNotEmpty()) value = ArtworkLoader.load(artist.thumbnailUrl, maxDimPx = 220)
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .width(92.dp)
+                                        .clickable { onOpenArtist(artist) },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(80.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0x55181C2C))
+                                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (bmp != null) {
+                                            Image(bmp!!.asImageBitmap(), contentDescription = artist.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                        } else {
+                                            Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(30.dp))
+                                        }
+                                    }
+                                    Text(artist.name, color = Color.White, fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (state.ytSearchResults.isNotEmpty()) {
-                    item { Text("YouTube Music", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    item { Text("Songs", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                     itemsIndexed(state.ytSearchResults, key = { i, t -> "yt_${t.ytVideoId}_$i" }) { _, track ->
                         TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
                             onPlayTrack(listOf(track), 0)
@@ -1058,6 +1190,7 @@ private fun LibraryScreen(
     onCreatePlaylist: () -> Unit,
     onOpenLocalPlaylist: (SavedPlaylist) -> Unit,
     onOpenOnlinePlaylist: (OnlinePlaylist) -> Unit,
+    onOpenArtist: (FollowedArtist) -> Unit = {},
     onPlayTracks: (List<Track>, Int) -> Unit,
     onMore: (Track) -> Unit,
 ) {
@@ -1169,7 +1302,10 @@ private fun LibraryScreen(
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(pl.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                Text("${pl.subtitle.ifEmpty { "YouTube Music" }} • Online", color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                                val plSub = FormatBadge.cleanDisplayLabel(pl.subtitle)
+                                if (plSub.isNotEmpty()) {
+                                    Text(plSub, color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -1203,6 +1339,43 @@ private fun LibraryScreen(
                 }
             }
             "Artists" -> {
+                if (state.followedArtists.isNotEmpty()) {
+                    item { Text("Following", color = Color.White.copy(alpha = 0.78f), fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    items(state.followedArtists, key = { "fa_${it.browseId}" }) { artist ->
+                        val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(artist.thumbnailUrl, 192), artist.thumbnailUrl) {
+                            if (value == null && artist.thumbnailUrl.isNotEmpty()) value = ArtworkLoader.load(artist.thumbnailUrl, maxDimPx = 192)
+                        }
+                        LiquidGlassSurface(
+                            modifier = Modifier.fillMaxWidth().clickable { onOpenArtist(artist) },
+                            cornerRadius = 16.dp,
+                            tintAlpha = 0.52f,
+                            borderAlpha = 0.24f,
+                            elevation = 6.dp,
+                        ) {
+                            Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0x55181C2C))
+                                        .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (bmp != null) {
+                                        Image(bmp!!.asImageBitmap(), contentDescription = artist.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                    } else {
+                                        Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(artist.name, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(artist.subscribers.ifBlank { "Following" }, color = Color.White.copy(alpha = 0.66f), fontFamily = InterFontFamily, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
                 items(artistGroups.entries.toList(), key = { it.key }) { (artist, list) ->
                     LiquidGlassSurface(
                         modifier = Modifier.fillMaxWidth().clickable { onPlayTracks(list, 0) },
@@ -1331,6 +1504,9 @@ private fun PlaylistDetailView(
     loading: Boolean,
     currentTrackId: Long?,
     bottomPad: Dp,
+    albumPage: OnlineAlbumPage? = null,
+    onOpenArtist: () -> Unit = {},
+    onShuffle: () -> Unit = {},
     onBack: () -> Unit,
     onPlay: (Int) -> Unit,
     onMore: (Track) -> Unit,
@@ -1340,25 +1516,176 @@ private fun PlaylistDetailView(
             IconButton(onClick = onBack) {
                 Icon(painterResource(R.drawable.ic_back), contentDescription = "Back", tint = Color.White, modifier = Modifier.size(20.dp))
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, color = Color.White, fontFamily = InterFontFamily, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(subtitle, color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp)
+            if (albumPage == null) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, color = Color.White, fontFamily = InterFontFamily, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(subtitle, color = Color.White.copy(alpha = 0.72f), fontFamily = InterFontFamily, fontSize = 12.sp)
+                }
             }
         }
-        if (loading) {
+        if (loading && albumPage == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White) }
-        } else if (tracks.isEmpty()) {
+        } else if (tracks.isEmpty() && albumPage == null) {
             EmptyNote("No tracks found in this playlist.")
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                itemsIndexed(tracks, key = { idx, t -> "pl_${t.id}_$idx" }) { idx, track ->
-                    TrackRow(track, isCurrent = currentTrackId == track.id, onMore = { onMore(track) }) { onPlay(idx) }
+                if (albumPage != null) {
+                    item(key = "album_header") {
+                        val coverBmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(albumPage.artworkUrl, 600), albumPage.artworkUrl) {
+                            if (value == null && albumPage.artworkUrl.isNotBlank()) value = ArtworkLoader.load(albumPage.artworkUrl, maxDimPx = 600)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            ArtworkBox(bitmap = coverBmp, size = 210.dp, corner = 18.dp)
+                            Text(
+                                title,
+                                color = Color.White,
+                                fontFamily = InterFontFamily,
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val cleanArtist = FormatBadge.cleanDisplayLabel(albumPage.artistName)
+                            if (cleanArtist.isNotEmpty()) {
+                                Text(
+                                    cleanArtist,
+                                    color = Color.White.copy(alpha = 0.86f),
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable(onClick = onOpenArtist),
+                                )
+                            }
+                            if (subtitle.isNotBlank()) {
+                                Text(
+                                    subtitle,
+                                    color = Color.White.copy(alpha = 0.62f),
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ActionPill(
+                                    text = "Play",
+                                    primary = true,
+                                    iconRes = R.drawable.ic_play,
+                                    onClick = { if (tracks.isNotEmpty()) onPlay(0) },
+                                )
+                                ActionPill(
+                                    text = "Shuffle",
+                                    iconRes = R.drawable.ic_shuffle,
+                                    onClick = onShuffle,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (loading) {
+                    item(key = "album_loading") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp)
+                        }
+                    }
+                } else if (tracks.isEmpty()) {
+                    item(key = "album_empty") {
+                        EmptyNote("No tracks found in this release.")
+                    }
+                } else {
+                    itemsIndexed(tracks, key = { idx, t -> "pl_${t.id}_$idx" }) { idx, track ->
+                        if (albumPage != null) {
+                            AlbumTrackRow(
+                                number = idx + 1,
+                                track = track,
+                                albumArtist = albumPage.artistName,
+                                isCurrent = currentTrackId == track.id,
+                                onMore = { onMore(track) },
+                                onClick = { onPlay(idx) },
+                            )
+                        } else {
+                            TrackRow(track, isCurrent = currentTrackId == track.id, onMore = { onMore(track) }) { onPlay(idx) }
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AlbumTrackRow(
+    number: Int,
+    track: Track,
+    albumArtist: String,
+    isCurrent: Boolean,
+    onMore: () -> Unit,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(start = 10.dp, end = 2.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "$number",
+            color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.52f),
+            fontFamily = InterFontFamily,
+            fontSize = 14.sp,
+            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.width(26.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                track.title,
+                color = Color.White,
+                fontFamily = InterFontFamily,
+                fontSize = 15.sp,
+                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val cleanArtist = FormatBadge.cleanDisplayLabel(track.artist)
+            val cleanAlbumArtist = FormatBadge.cleanDisplayLabel(albumArtist)
+            if (cleanArtist.isNotEmpty() && !cleanArtist.equals(cleanAlbumArtist, ignoreCase = true)) {
+                Text(
+                    cleanArtist,
+                    color = Color.White.copy(alpha = 0.66f),
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (track.durationMs > 0L) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                FormatBadge.formatDuration(track.durationMs),
+                color = Color.White.copy(alpha = 0.58f),
+                fontFamily = InterFontFamily,
+                fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        IconButton(onClick = onMore, modifier = Modifier.size(34.dp)) {
+            Icon(painterResource(R.drawable.ic_more), contentDescription = "Options", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -1394,14 +1721,21 @@ internal fun TrackRow(track: Track, isCurrent: Boolean, onMore: () -> Unit, onCl
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    "${track.artist} • ${if (track.isOnline) "YT Music" else FormatBadge.codecLabel(track.mimeType, track.filePath)}",
-                    color = Color.White.copy(alpha = 0.70f),
-                    fontFamily = InterFontFamily,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                val sub = FormatBadge.formatTrackSubtitle(
+                    artist = track.artist,
+                    album = track.album,
+                    extra = if (track.isOnline) "" else FormatBadge.codecLabel(track.mimeType, track.filePath),
                 )
+                if (sub.isNotEmpty()) {
+                    Text(
+                        sub,
+                        color = Color.White.copy(alpha = 0.70f),
+                        fontFamily = InterFontFamily,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (track.durationMs > 0L) {
                 Spacer(Modifier.width(8.dp))

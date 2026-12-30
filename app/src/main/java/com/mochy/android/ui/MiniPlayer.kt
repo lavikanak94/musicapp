@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mochy.android.R
+import com.mochy.android.data.FormatBadge
 import com.mochy.android.ui.components.AudioQualityBadge
 import com.mochy.android.ui.glass.LiquidGlassSurface
 import com.mochy.android.ui.theme.InterFontFamily
@@ -83,9 +84,9 @@ internal fun MiniPlayerBar(
             .height(64.dp)
             .clickable(onClick = onOpen),
         cornerRadius = 32.dp,
-        tintAlpha = 0.80f,
-        tintColor = Color(0xFF10131D),
-        borderAlpha = 0.36f,
+        tintAlpha = 0.94f,
+        tintColor = Color(0xFF0E111A),
+        borderAlpha = 0.32f,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             MiniPlayerProgressBar(
@@ -121,15 +122,18 @@ internal fun MiniPlayerBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Text(
-                            track.artist,
-                            color = Color.White.copy(alpha = 0.70f),
-                            fontFamily = InterFontFamily,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                        val cleanArtist = FormatBadge.cleanDisplayLabel(track.artist)
+                        if (cleanArtist.isNotEmpty()) {
+                            Text(
+                                cleanArtist,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
                         AudioQualityBadge(track = track, compact = true, onClick = onQualityClick)
                     }
                 }

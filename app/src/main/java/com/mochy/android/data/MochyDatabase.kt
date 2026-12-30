@@ -16,6 +16,14 @@ data class SavedPlaylist(
     val trackCount: Int,
 )
 
+data class FollowedArtist(
+    val browseId: String,
+    val name: String,
+    val thumbnailUrl: String = "",
+    val subscribers: String = "",
+    val followedAtMs: Long = 0L,
+)
+
 data class RecentSearchEntry(
     val query: String,
     val title: String = "",
@@ -33,7 +41,7 @@ data class CachedLyricsEntry(
 /**
  * SQLite WAL persistence for likes, playlists, play history, queue state, recent searches, and lyrics cache.
  */
-class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", null, 1) {
+class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", null, 2) {
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
@@ -115,12 +123,81 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             )
             """.trimIndent(),
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS followed_artists (
+                browse_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                thumbnail_url TEXT NOT NULL DEFAULT '',
+                subscribers TEXT NOT NULL DEFAULT '',
+                followed_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Schema v1 is the initial shipped schema; add explicit versioned ALTER TABLE migrations
-        // here (e.g., `if (oldVersion < 2) { ... }`) whenever DATABASE_VERSION is bumped.
-        android.util.Log.i("MochyDb", "onUpgrade oldVersion=$oldVersion newVersion=$newVersion (no migrations for v$oldVersion)")
+        if (oldVersion < 2) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS followed_artists (
+                    browse_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    thumbnail_url TEXT NOT NULL DEFAULT '',
+                    subscribers TEXT NOT NULL DEFAULT '',
+                    followed_at INTEGER NOT NULL
+                )
+                """.trimIndent(),
+            )
+        }
+        android.util.Log.i("MochyDb", "onUpgrade oldVersion=$oldVersion newVersion=$newVersion")
+    }
+
+    fun isArtistFollowed(browseId: String): Boolean {
+        if (browseId.isBlank()) return false
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM followed_artists WHERE browse_id = ? LIMIT 1",
+            arrayOf(browseId.trim()),
+        ).use { return it.moveToFirst() }
+    }
+
+    fun toggleFollowArtist(artist: FollowedArtist): Boolean {
+        val key = artist.browseId.trim()
+        if (key.isEmpty()) return false
+        val db = writableDatabase
+        return if (isArtistFollowed(key)) {
+            db.delete("followed_artists", "browse_id = ?", arrayOf(key))
+            false
+        } else {
+            val cv = ContentValues().apply {
+                put("browse_id", key)
+                put("name", artist.name.trim().ifEmpty { "Artist" })
+                put("thumbnail_url", artist.thumbnailUrl)
+                put("subscribers", artist.subscribers)
+                put("followed_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("followed_artists", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            true
+        }
+    }
+
+    fun getFollowedArtists(): List<FollowedArtist> {
+        val out = mutableListOf<FollowedArtist>()
+        readableDatabase.rawQuery(
+            "SELECT browse_id, name, thumbnail_url, subscribers, followed_at FROM followed_artists ORDER BY followed_at DESC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += FollowedArtist(
+                    browseId = c.getString(0),
+                    name = c.getString(1),
+                    thumbnailUrl = c.getString(2),
+                    subscribers = c.getString(3),
+                    followedAtMs = c.getLong(4),
+                )
+            }
+        }
+        return out
     }
 
     fun isLiked(track: Track): Boolean {
@@ -459,6 +536,8 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             if (t.albumArtist.isNotEmpty()) put("albumArtist", t.albumArtist)
             if (t.year > 0) put("year", t.year)
             if (t.matchedLocalPath.isNotEmpty()) put("matchedLocalPath", t.matchedLocalPath)
+            if (t.artistBrowseId.isNotEmpty()) put("artistBrowseId", t.artistBrowseId)
+            if (t.albumBrowseId.isNotEmpty()) put("albumBrowseId", t.albumBrowseId)
         }
 
         private fun decodeTrack(raw: String): Track? = runCatching {
@@ -483,6 +562,8 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
                 albumArtist = o.optString("albumArtist"),
                 year = o.optInt("year", 0),
                 matchedLocalPath = o.optString("matchedLocalPath"),
+                artistBrowseId = o.optString("artistBrowseId"),
+                albumBrowseId = o.optString("albumBrowseId"),
             )
         }.getOrNull()
     }

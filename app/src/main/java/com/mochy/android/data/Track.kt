@@ -22,6 +22,9 @@ data class Track(
     val albumArtist: String = "",
     val year: Int = 0,
     val matchedLocalPath: String = "",
+    val artistBrowseId: String = "",
+    val albumBrowseId: String = "",
+    val musicVideoType: String = "",
 )
 
 object FormatBadge {
@@ -83,5 +86,45 @@ object FormatBadge {
     fun formatRemaining(positionMs: Long, durationMs: Long): String {
         val rem = (durationMs - positionMs).coerceAtLeast(0L)
         return "-" + formatDuration(rem)
+    }
+
+    private val sourceLabelRegex = Regex("""\b(you\s*tube\s*music|yt\s*music)\b""", RegexOption.IGNORE_CASE)
+
+    fun cleanDisplayLabel(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw.split("•")
+            .map { it.trim() }
+            .filter { part ->
+                part.isNotEmpty() && !sourceLabelRegex.matches(part)
+            }
+            .joinToString(" • ") { part ->
+                part.replace(sourceLabelRegex, "")
+                    .replace(Regex("""\s{2,}"""), " ")
+                    .trim(' ', '-', '·', '•')
+            }
+            .split("•")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" • ")
+    }
+
+    fun cleanDisplayAlbum(raw: String?): String {
+        val cleaned = cleanDisplayLabel(raw)
+        return if (cleaned.equals("Unknown Album", ignoreCase = true)) "" else cleaned
+    }
+
+    fun formatTrackSubtitle(
+        artist: String?,
+        album: String? = null,
+        extra: String? = null,
+    ): String {
+        val parts = mutableListOf<String>()
+        val cleanArtist = cleanDisplayLabel(artist).takeUnless { it.equals("Unknown Artist", ignoreCase = true) }.orEmpty()
+        val cleanAlbum = cleanDisplayAlbum(album)
+        val cleanExtra = cleanDisplayLabel(extra)
+        if (cleanArtist.isNotEmpty()) parts += cleanArtist
+        if (cleanAlbum.isNotEmpty() && !cleanAlbum.equals(cleanArtist, ignoreCase = true)) parts += cleanAlbum
+        if (cleanExtra.isNotEmpty() && parts.none { it.equals(cleanExtra, ignoreCase = true) }) parts += cleanExtra
+        return parts.joinToString(" • ")
     }
 }

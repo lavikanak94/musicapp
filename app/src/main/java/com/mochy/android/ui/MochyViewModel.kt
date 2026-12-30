@@ -15,6 +15,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.mochy.android.data.FollowedArtist
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.MochySettings
@@ -26,8 +27,12 @@ import com.mochy.android.lyrics.LyricsRepository
 import com.mochy.android.lyrics.ParsedLyrics
 import com.mochy.android.lyrics.hasUsableLyrics
 import com.mochy.android.online.AccountProfile
+import com.mochy.android.online.ArtistRelease
+import com.mochy.android.online.ArtistSummary
 import com.mochy.android.online.ArtworkLoader
 import com.mochy.android.online.LocalTrackMatcher
+import com.mochy.android.online.OnlineAlbumPage
+import com.mochy.android.online.OnlineArtistPage
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.OnlineShelf
 import com.mochy.android.online.ResolvedStream
@@ -50,6 +55,8 @@ import com.mochy.android.ui.theme.MosaicPalette
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -90,6 +97,8 @@ data class MochyUiState(
     // Persistence
     val likedTracks: List<Track> = emptyList(),
     val likedKeys: Set<String> = emptySet(),
+    val followedArtists: List<FollowedArtist> = emptyList(),
+    val followedArtistIds: Set<String> = emptySet(),
     val savedPlaylists: List<SavedPlaylist> = emptyList(),
     val history: List<Track> = emptyList(),
     val recentSearches: List<RecentSearchEntry> = emptyList(),
@@ -106,11 +115,17 @@ data class MochyUiState(
     val ytHomeShelves: List<OnlineShelf> = emptyList(),
     val ytHomeLoading: Boolean = false,
     val ytSearchResults: List<Track> = emptyList(),
+    val ytArtistResults: List<ArtistSummary> = emptyList(),
     val ytSearchLoading: Boolean = false,
     val selectedMoodFilter: String = "",
     val openPlaylist: OnlinePlaylist? = null,
+    val openAlbumPage: OnlineAlbumPage? = null,
     val openPlaylistTracks: List<Track> = emptyList(),
     val openPlaylistLoading: Boolean = false,
+    val artistStack: ArtistNavStack = ArtistNavStack(),
+    val artistPage: OnlineArtistPage? = null,
+    val artistLoading: Boolean = false,
+    val artistError: String = "",
     val isResolvingStream: Boolean = false,
 )
 
@@ -136,7 +151,12 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var progressJob: Job? = null
     private var enrichJob: Job? = null
     private var searchJob: Job? = null
+    private var artistJob: Job? = null
+    private val artistGuard = ArtistRequestGuard()
+    private val artistCache = ArtistPageCache(maxEntries = 16)
     private var automixJob: Job? = null
+    private var officialAudioJob: Job? = null
+    private var officialAudioToken: Long = 0L
     private var errorClearJob: Job? = null
     private data class PendingPlayRequest(
         val tracks: List<Track>,
@@ -498,6 +518,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadDbSnapshot() {
         viewModelScope.launch(Dispatchers.IO) {
             val likes = db.getLikedTracks()
+            val followed = db.getFollowedArtists()
             val pls = db.getPlaylists()
             val hist = db.getHistory(40)
             val recents = db.getRecentSearches(12)
@@ -523,6 +544,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     stateNow.copy(
                         likedTracks = likes,
                         likedKeys = likes.map { MochyDatabase.trackKey(it) }.toSet(),
+                        followedArtists = followed,
+                        followedArtistIds = followed.map { it.browseId }.toSet(),
                         savedPlaylists = pls,
                         history = hist,
                         recentSearches = recents,
@@ -1069,37 +1092,367 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(searchQuery = query) }
         searchJob?.cancel()
         if (q.length < 2) {
-            _state.update { it.copy(ytSearchResults = emptyList(), ytSearchLoading = false) }
+            _state.update { it.copy(ytSearchResults = emptyList(), ytArtistResults = emptyList(), ytSearchLoading = false) }
             return
         }
         searchJob = viewModelScope.launch {
             delay(260L)
             _state.update { it.copy(ytSearchLoading = true) }
-            val results = YouTubeMusicClient.searchSongs(q, auth.authHeaders())
-            Log.i(TAG, "YT search len=${q.length} results=${results.size}")
+            val headers = auth.authHeaders()
+            val (results, artists) = coroutineScope {
+                val songsDef = async { YouTubeMusicClient.searchSongs(q, headers) }
+                val artistsDef = async { YouTubeMusicClient.searchArtists(q, headers) }
+                songsDef.await() to artistsDef.await()
+            }
+            Log.i(TAG, "YT search len=${q.length} results=${results.size} artists=${artists.size}")
             if (_state.value.searchQuery.trim() == q) {
-                _state.update { it.copy(ytSearchResults = results, ytSearchLoading = false) }
+                _state.update { it.copy(ytSearchResults = results, ytArtistResults = artists, ytSearchLoading = false) }
                 if (results.isNotEmpty()) recordRecentSearch(q, results.first().title, results.first().artUrl)
             }
         }
     }
 
-    fun openOnlinePlaylist(playlist: OnlinePlaylist) {
+    fun openArtist(browseId: String, name: String = "", artUrl: String = "") {
+        val cleanId = browseId.trim()
+        if (cleanId.isEmpty()) {
+            if (name.isNotBlank()) openArtistByName(name, artUrl)
+            return
+        }
+        val entry = ArtistNavEntry(cleanId, name.trim(), artUrl)
+        _state.update { cur ->
+            val nextStack = cur.artistStack.push(entry)
+            val cached = artistCache.get(cleanId)
+            cur.copy(
+                openPlaylist = null,
+                openLocalPlaylist = null,
+                artistStack = nextStack,
+                artistPage = cached,
+                artistLoading = cached == null,
+                artistError = "",
+            )
+        }
+        fetchArtistIntoState(entry, forceRefresh = false)
+    }
+
+    fun openArtistByName(artistName: String, fallbackArtUrl: String = "") {
+        val clean = artistName.substringBefore(",").substringBefore(" feat.").substringBefore(" ft.")
+            .substringBefore(" & ").substringBefore(" x ").trim()
+        if (clean.isEmpty() || clean.equals("Unknown Artist", ignoreCase = true) || clean.equals("YouTube Music", ignoreCase = true)) {
+            showTransientError("Artist info unavailable for this track.")
+            return
+        }
+        val entry = ArtistNavEntry(browseId = "", name = clean, artUrl = fallbackArtUrl)
+        artistJob?.cancel()
+        val token = artistGuard.next()
+        _state.update { cur ->
+            cur.copy(
+                openPlaylist = null,
+                openLocalPlaylist = null,
+                artistStack = cur.artistStack.push(entry),
+                artistPage = null,
+                artistLoading = true,
+                artistError = "",
+            )
+        }
+        artistJob = viewModelScope.launch {
+            try {
+                val headers = auth.authHeaders()
+                val match = YouTubeMusicClient.searchArtists(clean, headers).firstOrNull()
+                if (!artistGuard.isCurrent(token)) return@launch
+                if (match == null) {
+                    _state.update {
+                        it.copy(
+                            artistLoading = false,
+                            artistError = "Couldn't find an artist page for \"$clean\".",
+                        )
+                    }
+                    return@launch
+                }
+                val resolvedEntry = ArtistNavEntry(
+                    browseId = match.browseId,
+                    name = match.name.ifBlank { clean },
+                    artUrl = match.thumbnailUrl.ifBlank { fallbackArtUrl },
+                )
+                val cached = artistCache.get(match.browseId)
+                _state.update { cur ->
+                    cur.copy(
+                        artistStack = cur.artistStack.replaceTop(resolvedEntry),
+                        artistPage = cached,
+                        artistLoading = cached == null,
+                        artistError = "",
+                    )
+                }
+                if (cached != null) return@launch
+                val page = YouTubeMusicClient.fetchArtistPage(match.browseId, headers)
+                if (!artistGuard.isCurrent(token)) return@launch
+                if (page != null) {
+                    artistCache.put(match.browseId, page)
+                    _state.update { it.copy(artistPage = page, artistLoading = false, artistError = "") }
+                } else {
+                    _state.update { it.copy(artistLoading = false, artistError = "Unable to load artist right now.") }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (artistGuard.isCurrent(token)) {
+                    _state.update { it.copy(artistLoading = false, artistError = "Unable to load artist right now.") }
+                }
+            }
+        }
+    }
+
+    private fun fetchArtistIntoState(entry: ArtistNavEntry, forceRefresh: Boolean) {
+        artistJob?.cancel()
+        val cached = if (!forceRefresh) artistCache.get(entry.browseId) else null
+        if (cached != null) {
+            artistGuard.invalidate()
+            _state.update { it.copy(artistPage = cached, artistLoading = false, artistError = "") }
+            return
+        }
+        val token = artistGuard.next()
+        artistJob = viewModelScope.launch {
+            try {
+                val page = YouTubeMusicClient.fetchArtistPage(entry.browseId, auth.authHeaders())
+                if (!artistGuard.isCurrent(token)) return@launch
+                if (page != null) {
+                    artistCache.put(entry.browseId, page)
+                    _state.update { cur ->
+                        if (cur.artistStack.current?.browseId == entry.browseId) {
+                            cur.copy(artistPage = page, artistLoading = false, artistError = "")
+                        } else cur
+                    }
+                } else {
+                    _state.update { cur ->
+                        if (cur.artistStack.current?.browseId == entry.browseId) {
+                            cur.copy(artistLoading = false, artistError = "Unable to load artist right now.")
+                        } else cur
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (artistGuard.isCurrent(token)) {
+                    _state.update { cur ->
+                        if (cur.artistStack.current?.browseId == entry.browseId) {
+                            cur.copy(artistLoading = false, artistError = "Unable to load artist right now.")
+                        } else cur
+                    }
+                }
+            }
+        }
+    }
+
+    fun retryArtistPage() {
+        val current = _state.value.artistStack.current ?: return
+        if (current.browseId.isNotEmpty()) {
+            _state.update { it.copy(artistPage = null, artistLoading = true, artistError = "") }
+            fetchArtistIntoState(current, forceRefresh = true)
+        } else {
+            openArtistByName(current.name, current.artUrl)
+        }
+    }
+
+    fun closeArtistPage() {
+        artistJob?.cancel()
+        artistGuard.invalidate()
+        val popped = _state.value.artistStack.pop()
+        val prev = popped.current
+        if (prev == null) {
+            _state.update { it.copy(artistStack = popped, artistPage = null, artistLoading = false, artistError = "") }
+            return
+        }
+        val cached = if (prev.browseId.isNotEmpty()) artistCache.get(prev.browseId) else null
         _state.update {
-            it.copy(openPlaylist = playlist, openLocalPlaylist = null, openPlaylistTracks = emptyList(), openPlaylistLoading = true)
+            it.copy(
+                artistStack = popped,
+                artistPage = cached,
+                artistLoading = cached == null,
+                artistError = "",
+            )
+        }
+        if (cached == null && prev.browseId.isNotEmpty()) {
+            fetchArtistIntoState(prev, forceRefresh = false)
+        }
+    }
+
+    fun clearArtistStack() {
+        artistJob?.cancel()
+        artistGuard.invalidate()
+        _state.update { it.copy(artistStack = ArtistNavStack(), artistPage = null, artistLoading = false, artistError = "") }
+    }
+
+    fun openAlbumRelease(release: ArtistRelease) {
+        val artistPage = _state.value.artistPage
+        val pl = OnlinePlaylist(
+            playlistId = release.browseId,
+            title = release.title,
+            subtitle = listOf(release.year, if (release.isSingle) "Single" else "Album").filter { it.isNotBlank() }.joinToString(" • "),
+            artUrl = release.thumbnailUrl,
+        )
+        openOnlinePlaylist(
+            playlist = pl,
+            fallbackArtistName = artistPage?.name.orEmpty(),
+            fallbackArtistBrowseId = artistPage?.browseId.orEmpty(),
+        )
+    }
+
+    fun openAlbumByTrack(track: Track) {
+        if (track.albumBrowseId.isNotBlank()) {
+            openOnlinePlaylist(
+                playlist = OnlinePlaylist(
+                    playlistId = track.albumBrowseId,
+                    title = track.album.ifBlank { "Album" },
+                    subtitle = track.artist,
+                    artUrl = track.artUrl,
+                ),
+                fallbackArtistName = track.artist,
+                fallbackArtistBrowseId = track.artistBrowseId,
+            )
+            return
+        }
+        if (track.artistBrowseId.isNotBlank()) {
+            openArtist(track.artistBrowseId, track.artist, track.artUrl)
+        } else {
+            openArtistByName(track.artist, track.artUrl)
+        }
+    }
+
+    fun playVideoRelease(video: ArtistRelease) {
+        if (video.browseId.isBlank()) return
+        val artistName = _state.value.artistPage?.name.orEmpty()
+        val artistId = _state.value.artistPage?.browseId.orEmpty()
+        val t = Track(
+            id = YouTubeMusicClient.stableOnlineTrackId(video.browseId),
+            uriString = "",
+            title = video.title,
+            artist = artistName,
+            album = "",
+            durationMs = 0L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = video.browseId,
+            artUrl = video.thumbnailUrl,
+            isOnline = true,
+            artistBrowseId = artistId,
+            year = video.year.toIntOrNull() ?: 0,
+        )
+        playTracks(listOf(t), 0)
+    }
+
+    fun playArtistTopSongs(startIndex: Int = 0) {
+        val songs = _state.value.artistPage?.topSongs.orEmpty()
+        if (songs.isEmpty()) return
+        playTracks(songs, startIndex.coerceIn(0, songs.lastIndex))
+    }
+
+    fun shuffleArtist() {
+        val page = _state.value.artistPage ?: return
+        if (page.topSongs.isNotEmpty()) {
+            playTracks(page.topSongs.shuffled(), 0)
+            return
+        }
+        if (page.shufflePlaylistId.isNotEmpty()) {
+            viewModelScope.launch {
+                val tracks = YouTubeMusicClient.fetchPlaylistTracks(page.shufflePlaylistId, auth.authHeaders())
+                if (tracks.isNotEmpty()) {
+                    playTracks(tracks.shuffled(), 0)
+                } else {
+                    showTransientError("No playable tracks found for ${page.name}.")
+                }
+            }
+        }
+    }
+
+    fun startArtistRadio() {
+        val page = _state.value.artistPage ?: return
+        val seed = page.topSongs.firstOrNull()
+        if (seed != null) {
+            playTracks(listOf(seed), 0)
+            startAutomixFrom(seed)
+            return
+        }
+        if (page.radioPlaylistId.isNotEmpty()) {
+            viewModelScope.launch {
+                val tracks = YouTubeMusicClient.fetchPlaylistTracks(page.radioPlaylistId, auth.authHeaders())
+                if (tracks.isNotEmpty()) {
+                    playTracks(tracks, 0)
+                } else {
+                    showTransientError("Radio is unavailable for ${page.name}.")
+                }
+            }
+        }
+    }
+
+    fun toggleFollowArtist(artist: FollowedArtist) {
+        if (artist.browseId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.toggleFollowArtist(artist)
+            val followed = db.getFollowedArtists()
+            _state.update {
+                it.copy(
+                    followedArtists = followed,
+                    followedArtistIds = followed.map { a -> a.browseId }.toSet(),
+                )
+            }
+        }
+    }
+
+    fun openOnlinePlaylist(
+        playlist: OnlinePlaylist,
+        fallbackArtistName: String = "",
+        fallbackArtistBrowseId: String = "",
+    ) {
+        val isAlbum = playlist.playlistId.startsWith("MPRE") || playlist.playlistId.startsWith("OLAK")
+        val initialAlbum = if (isAlbum) {
+            OnlineAlbumPage(
+                browseId = playlist.playlistId,
+                title = playlist.title,
+                artistName = fallbackArtistName,
+                artistBrowseId = fallbackArtistBrowseId,
+                year = Regex("""\b(19|20)\d{2}\b""").find(playlist.subtitle)?.value.orEmpty(),
+                subtitle = playlist.subtitle,
+                artworkUrl = playlist.artUrl,
+                isAlbum = true,
+            )
+        } else null
+        _state.update {
+            it.copy(
+                openPlaylist = playlist,
+                openAlbumPage = initialAlbum,
+                openLocalPlaylist = null,
+                openPlaylistTracks = emptyList(),
+                openPlaylistLoading = true,
+            )
         }
         viewModelScope.launch {
-            val tracks = YouTubeMusicClient.fetchPlaylistTracks(playlist.playlistId, auth.authHeaders())
+            val page = YouTubeMusicClient.fetchAlbumOrPlaylistPage(
+                playlistId = playlist.playlistId,
+                authHeaders = auth.authHeaders(),
+                fallbackTitle = playlist.title,
+                fallbackArtworkUrl = playlist.artUrl,
+                fallbackArtistName = fallbackArtistName,
+                fallbackArtistBrowseId = fallbackArtistBrowseId,
+                fallbackSubtitle = playlist.subtitle,
+            )
             _state.update { cur ->
                 if (cur.openPlaylist?.playlistId == playlist.playlistId) {
-                    cur.copy(openPlaylistTracks = tracks, openPlaylistLoading = false)
+                    cur.copy(
+                        openPlaylist = cur.openPlaylist.copy(
+                            title = page.title.ifBlank { cur.openPlaylist.title },
+                            artUrl = page.artworkUrl.ifBlank { cur.openPlaylist.artUrl },
+                            subtitle = page.subtitle.ifBlank { cur.openPlaylist.subtitle },
+                        ),
+                        openAlbumPage = if (page.isAlbum) page else null,
+                        openPlaylistTracks = page.tracks,
+                        openPlaylistLoading = false,
+                    )
                 } else cur
             }
         }
     }
 
     fun closeOnlinePlaylist() {
-        _state.update { it.copy(openPlaylist = null, openPlaylistTracks = emptyList(), openPlaylistLoading = false) }
+        _state.update { it.copy(openPlaylist = null, openAlbumPage = null, openPlaylistTracks = emptyList(), openPlaylistLoading = false) }
     }
 
     fun playTracks(
@@ -1141,6 +1494,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             playOnlineTrack(target, tracks, safeIndex, safeStartPos, explicitHistory = nextHistory)
             return
         }
+        officialAudioToken++
+        officialAudioJob?.cancel()
+        officialAudioJob = null
         tracks.forEach { trackById[it.id.toString()] = it }
 
         val c = controller
@@ -1209,6 +1565,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         explicitHistory: List<Track>? = null,
     ) {
         dismissError()
+        officialAudioToken++
+        officialAudioJob?.cancel()
+        officialAudioJob = null
         pendingRestorePositionMs = 0L
         pendingRestoreTrackKey = ""
         if (!_state.value.settings.upNextAutoplay) {
@@ -1216,11 +1575,19 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             automixJob = null
         }
         val safeStartPos = startPositionMs.coerceAtLeast(0L)
+        val safeIndex = indexInList.coerceIn(0, contextList.lastIndex.coerceAtLeast(0))
+        val cachedOfficial = YouTubeMusicClient.getCachedOfficialAudioTrack(track)
+        val immediateTrack = cachedOfficial ?: track
+        val immediateQueue = if (cachedOfficial != null && safeIndex in contextList.indices) {
+            contextList.toMutableList().apply { set(safeIndex, cachedOfficial) }
+        } else {
+            contextList
+        }
         val curState = _state.value
         val nextHistory = explicitHistory ?: QueueLogic.onStartManualTrack(
             curState.playedHistory,
             curState.currentTrack,
-            track,
+            immediateTrack,
         )
         // Immediately stop previous song and reset timestamp/lyrics atomically so old song state
         // never flashes under the loading spinner while the new stream resolves.
@@ -1229,11 +1596,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _positionMs.value = safeStartPos
         _state.update {
             it.copy(
-                currentTrack = track,
-                queue = contextList,
-                queueIndex = indexInList.coerceIn(0, contextList.lastIndex.coerceAtLeast(0)),
+                currentTrack = immediateTrack,
+                queue = immediateQueue,
+                queueIndex = safeIndex,
                 playedHistory = nextHistory,
-                durationMs = track.durationMs,
+                durationMs = immediateTrack.durationMs,
                 isPlaying = false,
                 isPlayIntended = true,
                 isResolvingStream = true,
@@ -1247,21 +1614,70 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         PlaybackTransportBridge.notifyCommandsChanged()
         lastTrackTapAtMs = android.os.SystemClock.elapsedRealtime()
         lastPreloadHitAtMs = 0L
-        val preloaded = if (safeStartPos == 0L) preloader.consumeIfReady(track) else null
+        if (cachedOfficial != null) {
+            Log.i(
+                "MochyStream",
+                "officialAudioSwap source=cache oldVid=${track.ytVideoId} newVid=${cachedOfficial.ytVideoId} mvt=${track.musicVideoType} -> ${cachedOfficial.musicVideoType} durMs=${cachedOfficial.durationMs}",
+            )
+        } else if (YouTubeMusicClient.isNonOfficialVideoType(track.musicVideoType)) {
+            preloader.cancelAndInvalidate("official-audio-resolve")
+            val token = officialAudioToken
+            val tResolve = android.os.SystemClock.elapsedRealtime()
+            officialAudioJob = viewModelScope.launch {
+                val resolvedTrack = YouTubeMusicClient.resolveOfficialAudioTrack(track, auth.authHeaders())
+                if (token != officialAudioToken || isCleared) return@launch
+                if (resolvedTrack.ytVideoId != track.ytVideoId) {
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - tResolve
+                    Log.i(
+                        "MochyStream",
+                        "officialAudioSwap source=search oldVid=${track.ytVideoId} newVid=${resolvedTrack.ytVideoId} mvt=${track.musicVideoType} -> ${resolvedTrack.musicVideoType} durMs=${resolvedTrack.durationMs} elapsedMs=$elapsed",
+                    )
+                    _state.update { cur ->
+                        val updatedQueue = if (cur.queueIndex in cur.queue.indices && cur.queue[cur.queueIndex].id == track.id) {
+                            cur.queue.toMutableList().apply { set(cur.queueIndex, resolvedTrack) }
+                        } else {
+                            cur.queue
+                        }
+                        cur.copy(
+                            currentTrack = resolvedTrack,
+                            queue = updatedQueue,
+                            durationMs = resolvedTrack.durationMs,
+                        )
+                    }
+                }
+                val preloaded = if (safeStartPos == 0L) preloader.consumeIfReady(resolvedTrack) else null
+                if (preloaded != null) {
+                    lastPreloadHitAtMs = lastTrackTapAtMs
+                    val preloadAgeMs = (System.currentTimeMillis() - preloaded.preloadedAtMs).coerceAtLeast(0L)
+                    val artCached = ArtworkLoader.getMemoryCached(resolvedTrack.artUrl) != null
+                    Log.i(
+                        "MochyStream",
+                        "resolveSource=preload-hit vid=${resolvedTrack.ytVideoId} client=${preloaded.stream.client} itag=${preloaded.stream.itag} preloadAgeMs=$preloadAgeMs headBytes=${preloaded.headBytes} artCached=$artCached origSource=${preloaded.resolveSource}",
+                    )
+                    activateTrackMetadata(resolvedTrack)
+                    recovery.startPreloadedStream(resolvedTrack, preloaded.stream, safeStartPos)
+                } else {
+                    activateTrackMetadata(resolvedTrack)
+                    recovery.resolveAndPlay(resolvedTrack, safeStartPos)
+                }
+            }
+            return
+        }
+        val preloaded = if (safeStartPos == 0L) preloader.consumeIfReady(immediateTrack) else null
         if (preloaded != null) {
             lastPreloadHitAtMs = lastTrackTapAtMs
             val preloadAgeMs = (System.currentTimeMillis() - preloaded.preloadedAtMs).coerceAtLeast(0L)
-            val artCached = ArtworkLoader.getMemoryCached(track.artUrl) != null
+            val artCached = ArtworkLoader.getMemoryCached(immediateTrack.artUrl) != null
             Log.i(
                 "MochyStream",
-                "resolveSource=preload-hit vid=${track.ytVideoId} client=${preloaded.stream.client} itag=${preloaded.stream.itag} preloadAgeMs=$preloadAgeMs headBytes=${preloaded.headBytes} artCached=$artCached origSource=${preloaded.resolveSource}",
+                "resolveSource=preload-hit vid=${immediateTrack.ytVideoId} client=${preloaded.stream.client} itag=${preloaded.stream.itag} preloadAgeMs=$preloadAgeMs headBytes=${preloaded.headBytes} artCached=$artCached origSource=${preloaded.resolveSource}",
             )
-            activateTrackMetadata(track)
-            recovery.startPreloadedStream(track, preloaded.stream, safeStartPos)
+            activateTrackMetadata(immediateTrack)
+            recovery.startPreloadedStream(immediateTrack, preloaded.stream, safeStartPos)
         } else {
             preloader.cancelAndInvalidate("track-start")
-            activateTrackMetadata(track)
-            recovery.resolveAndPlay(track, safeStartPos)
+            activateTrackMetadata(immediateTrack)
+            recovery.resolveAndPlay(immediateTrack, safeStartPos)
         }
     }
 
@@ -1531,6 +1947,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         recovery.clearUrlCache()
         preloader.cancelAndInvalidate("onCleared")
         searchJob?.cancel()
+        officialAudioToken++
+        officialAudioJob?.cancel()
         automixJob?.cancel()
         errorClearJob?.cancel()
         PlaybackTransportBridge.unregister(transportCallbacks)

@@ -70,6 +70,8 @@ fun TrackContextSheet(
     onCreatePlaylist: () -> Unit,
     onRefetchLyrics: () -> Unit,
     onQualityInfo: () -> Unit,
+    onGoToArtist: (() -> Unit)? = null,
+    onGoToAlbum: (() -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -114,10 +116,10 @@ fun TrackContextSheet(
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val sub = listOf(track.artist, track.album.takeIf { it.isNotEmpty() && it != "Unknown Album" }.orEmpty())
-                        .filter { it.isNotEmpty() }
-                        .joinToString(" • ")
-                    Text(sub, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val sub = FormatBadge.formatTrackSubtitle(track.artist, track.album)
+                    if (sub.isNotEmpty()) {
+                        Text(sub, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 AudioQualityBadge(track = track, compact = true, onClick = {
                     onDismiss(); onQualityInfo()
@@ -148,6 +150,18 @@ fun TrackContextSheet(
             ) {
                 SheetRow(R.drawable.ic_lossless_wave, "Audio Quality (${FormatBadge.formatAudioBadge(track)})") {
                     onDismiss(); onQualityInfo()
+                }
+                if (onGoToArtist != null && track.artist.isNotBlank() && track.artist != "Unknown Artist") {
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    SheetRow(R.drawable.ic_library, "Go to Artist") {
+                        onDismiss(); onGoToArtist()
+                    }
+                }
+                if (onGoToAlbum != null && (track.albumBrowseId.isNotBlank() || (track.album.isNotBlank() && track.album != "Unknown Album"))) {
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    SheetRow(R.drawable.ic_home, "Go to Album") {
+                        onDismiss(); onGoToAlbum()
+                    }
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                 SheetRow(R.drawable.ic_refresh, "Refetch Synced Lyrics") {

@@ -1,5 +1,6 @@
 package com.mochy.android
 
+import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.SettingsStore
 import com.mochy.android.data.Track
@@ -34,12 +35,18 @@ import com.mochy.android.online.ResolvedStream
 import com.mochy.android.online.StreamRecovery
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
+import com.mochy.android.ui.ArtistNavEntry
+import com.mochy.android.ui.ArtistNavStack
+import com.mochy.android.ui.ArtistPageCache
+import com.mochy.android.ui.ArtistRequestGuard
 import com.mochy.android.playback.HeadSliceCursor
 import com.mochy.android.playback.PlaybackHistoryState
 import com.mochy.android.playback.PreloadTargetSelector
 import com.mochy.android.playback.PreloadedHeadCache
 import com.mochy.android.playback.QueueLogic
 import com.mochy.android.playback.RepeatModeState
+import com.mochy.android.playback.selectHttpTransportLabel
+import com.mochy.android.playback.shouldActivateHttpEngine
 import com.mochy.android.playback.shouldUseHttpEngine
 import com.mochy.android.playback.StepNextResult
 import com.mochy.android.playback.StepPreviousResult
@@ -2436,5 +2443,497 @@ class ParityFixesTest {
         // Next gesture starting after release evaluates fresh visibility state and is allowed.
         blockedGesture = controlsFadeInMidGesture
         assertFalse(blockedGesture)
+    }
+
+    @Test
+    fun parseArtistPageHandlesFullOacAndMinimalTopicChannel() {
+        val oacJson = """
+            {
+              "header": {
+                "musicImmersiveHeaderRenderer": {
+                  "title": { "runs": [ { "text": "The Weeknd" } ] },
+                  "description": { "runs": [ { "text": "Canadian singer and songwriter." } ] },
+                  "subscriptionButton": {
+                    "subscribeButtonRenderer": {
+                      "subscriberCountText": { "simpleText": "37.2M subscribers" }
+                    }
+                  },
+                  "thumbnail": {
+                    "musicThumbnailRenderer": {
+                      "thumbnail": { "thumbnails": [ { "url": "https://lh3.googleusercontent.com/abc=w120-h120", "width": 120 } ] }
+                    }
+                  },
+                  "playButton": {
+                    "buttonRenderer": {
+                      "navigationEndpoint": { "watchEndpoint": { "videoId": "3_g2un5M350", "playlistId": "OLAK5uy_shuffle" } }
+                    }
+                  },
+                  "startRadioButton": {
+                    "buttonRenderer": {
+                      "navigationEndpoint": { "watchEndpoint": { "playlistId": "RDEMweeknd" } }
+                    }
+                  }
+                }
+              },
+              "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [
+                            {
+                              "musicShelfRenderer": {
+                                "bottomEndpoint": { "browseEndpoint": { "browseId": "VLPLtopsongs" } },
+                                "contents": [
+                                  {
+                                    "musicResponsiveListItemRenderer": {
+                                      "playlistItemData": { "videoId": "3_g2un5M350" },
+                                      "flexColumns": [
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Starboy" } ] } } },
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                          { "text": "The Weeknd", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ" } } },
+                                          { "text": " • " },
+                                          { "text": "Starboy", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_starboy" } } },
+                                          { "text": " • 3:50" }
+                                        ] } } }
+                                      ]
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [ { "text": "Albums" } ] } } },
+                                "contents": [{
+                                  "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [ { "text": "After Hours" } ] },
+                                    "subtitle": { "runs": [ { "text": "Album • 2020" } ] },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_afterhours" } }
+                                  }
+                                }]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [ { "text": "Singles & EPs" } ] } } },
+                                "contents": [{
+                                  "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [ { "text": "Timeless" } ] },
+                                    "subtitle": { "runs": [ { "text": "Single • 2024" } ] },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_timeless" } }
+                                  }
+                                }]
+                              }
+                            },
+                            {
+                              "musicCarouselShelfRenderer": {
+                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [ { "text": "Fans might also like" } ] } } },
+                                "contents": [{
+                                  "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [ { "text": "Hans Zimmer" } ] },
+                                    "subtitle": { "runs": [ { "text": "2M subscribers" } ] },
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UCzimmer123" } }
+                                  }
+                                }]
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+        val oac = YouTubeMusicClient.parseArtistPage("UC0WP5P-ufpRfjbNrmOWwLBQ", oacJson)
+        assertNotNull(oac)
+        assertEquals("The Weeknd", oac!!.name)
+        assertEquals("37.2M subscribers", oac.subscribers)
+        assertEquals("Canadian singer and songwriter.", oac.description)
+        assertTrue(oac.thumbnailUrl.contains("=w1080-h1080"))
+        assertEquals("OLAK5uy_shuffle", oac.shufflePlaylistId)
+        assertEquals("RDEMweeknd", oac.radioPlaylistId)
+        assertEquals("VLPLtopsongs", oac.topSongsPlaylistId)
+        assertEquals(1, oac.topSongs.size)
+        assertEquals("MPREb_starboy", oac.topSongs.first().albumBrowseId)
+        assertEquals(1, oac.albums.size)
+        assertEquals("2020", oac.albums.first().year)
+        assertEquals(1, oac.singles.size)
+        assertTrue(oac.singles.first().isSingle)
+        assertEquals(1, oac.relatedArtists.size)
+        assertEquals("UCzimmer123", oac.relatedArtists.first().browseId)
+
+        // Minimal Topic channel: missing bio, subscribers, singles, radio, and shuffle playlists.
+        val topicJson = """
+            {
+              "header": {
+                "musicVisualHeaderRenderer": {
+                  "title": { "runs": [ { "text": "Satinder Sartaaj" } ] }
+                }
+              },
+              "contents": {
+                "musicShelfRenderer": {
+                  "contents": [{
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": { "videoId": "WqHzTIjoooQ" },
+                      "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Udaarian" } ] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Satinder Sartaaj • 4:28" } ] } } }
+                      ]
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+        val topic = YouTubeMusicClient.parseArtistPage("UCsartaajTopic", topicJson)
+        assertNotNull(topic)
+        assertEquals("Satinder Sartaaj", topic!!.name)
+        assertEquals("", topic.description)
+        assertEquals("", topic.subscribers)
+        assertEquals("", topic.radioPlaylistId)
+        assertTrue(topic.albums.isEmpty())
+        assertTrue(topic.singles.isEmpty())
+        assertTrue(topic.relatedArtists.isEmpty())
+        assertEquals(1, topic.topSongs.size)
+        assertEquals("UCsartaajTopic", topic.topSongs.first().artistBrowseId)
+    }
+
+    @Test
+    fun artistNavStackSupportsRelatedArtistBackNavigationAndDedup() {
+        var stack = ArtistNavStack()
+        val weeknd = ArtistNavEntry("UCweeknd", "The Weeknd")
+        val zimmer = ArtistNavEntry("UCzimmer", "Hans Zimmer")
+        stack = stack.push(weeknd).push(weeknd) // consecutive duplicate ignored
+        assertEquals(1, stack.entries.size)
+        stack = stack.push(zimmer)
+        assertEquals("UCzimmer", stack.current?.browseId)
+        stack = stack.pop()
+        assertEquals("UCweeknd", stack.current?.browseId)
+        stack = stack.pop()
+        assertFalse(stack.isNotEmpty)
+    }
+
+    @Test
+    fun artistRequestGuardDiscardsStaleFetchAndCacheRetainsRecentPage() {
+        val guard = ArtistRequestGuard()
+        val t1 = guard.next()
+        val t2 = guard.next()
+        assertFalse(guard.isCurrent(t1))
+        assertTrue(guard.isCurrent(t2))
+        guard.invalidate()
+        assertFalse(guard.isCurrent(t2))
+
+        val cache = ArtistPageCache(maxEntries = 2)
+        val p1 = com.mochy.android.online.OnlineArtistPage("UC1", "The Weeknd")
+        val p2 = com.mochy.android.online.OnlineArtistPage("UC2", "Satinder Sartaaj")
+        val p3 = com.mochy.android.online.OnlineArtistPage("UC3", "Hans Zimmer")
+        cache.put("UC1", p1)
+        cache.put("UC2", p2)
+        assertNotNull(cache.get("UC1")) // touch UC1 so UC2 becomes oldest
+        cache.put("UC3", p3)
+        assertNotNull(cache.get("UC1"))
+        assertNull(cache.get("UC2"))
+        assertNotNull(cache.get("UC3"))
+    }
+
+    @Test
+    fun backActionPopsOnlineAlbumBeforeArtistPage() {
+        val albumOverArtist = BackNavSnapshot(
+            hasOpenOnlinePlaylist = true,
+            hasOpenArtistPage = true,
+            activeTab = 1,
+        )
+        assertEquals(BackAction.CLOSE_ONLINE_PLAYLIST, resolveBackAction(albumOverArtist))
+
+        val artistOnly = BackNavSnapshot(
+            hasOpenOnlinePlaylist = false,
+            hasOpenArtistPage = true,
+            activeTab = 1,
+            searchQuery = "the weeknd",
+        )
+        assertEquals(BackAction.CLOSE_ARTIST_PAGE, resolveBackAction(artistOnly))
+    }
+
+    @Test
+    fun formatTrackSubtitleStripsYtMusicLabelsWithoutDanglingSeparators() {
+        assertEquals("", FormatBadge.cleanDisplayAlbum("YT Music"))
+        assertEquals("", FormatBadge.cleanDisplayAlbum("youtube music"))
+        assertEquals("After Hours", FormatBadge.cleanDisplayAlbum("After Hours • YT Music"))
+        assertEquals("The Weeknd", FormatBadge.formatTrackSubtitle("The Weeknd", "YT Music"))
+        assertEquals("The Weeknd • Starboy", FormatBadge.formatTrackSubtitle("The Weeknd", "Starboy"))
+        assertEquals("The Weeknd • After Hours", FormatBadge.formatTrackSubtitle("The Weeknd", "After Hours • YT Music"))
+        assertEquals("Satinder Sartaaj", FormatBadge.formatTrackSubtitle("Satinder Sartaaj", "Unknown Album", "YT Music"))
+    }
+
+    @Test
+    fun parseAlbumPagePropagatesHeaderArtworkAndMetadataWithoutYtMusicLabel() {
+        val albumJson = """
+            {
+              "header": {
+                "musicResponsiveHeaderRenderer": {
+                  "title": { "runs": [ { "text": "Starboy" } ] },
+                  "subtitle": { "runs": [ { "text": "Album • 2016" } ] },
+                  "straplineTextOne": {
+                    "runs": [
+                      { "text": "The Weeknd", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ" } } }
+                    ]
+                  },
+                  "thumbnail": {
+                    "musicThumbnailRenderer": {
+                      "thumbnail": { "thumbnails": [ { "url": "https://lh3.googleusercontent.com/starboy=w120-h120", "width": 120 } ] }
+                    }
+                  }
+                }
+              },
+              "contents": {
+                "musicShelfRenderer": {
+                  "contents": [
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "3_g2un5M350" },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Starboy" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "3:50" } ] } } }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val page = YouTubeMusicClient.parseAlbumPage("MPREb_starboy", albumJson)
+        assertTrue(page.isAlbum)
+        assertEquals("Starboy", page.title)
+        assertEquals("The Weeknd", page.artistName)
+        assertEquals("UC0WP5P-ufpRfjbNrmOWwLBQ", page.artistBrowseId)
+        assertEquals("2016", page.year)
+        assertTrue(page.artworkUrl.contains("=w544-h544"))
+        assertEquals(1, page.tracks.size)
+        val t = page.tracks.first()
+        assertEquals(page.artworkUrl, t.artUrl)
+        assertEquals("The Weeknd", t.artist)
+        assertEquals("Starboy", t.album)
+        assertEquals("MPREb_starboy", t.albumBrowseId)
+        assertEquals(2016, t.year)
+        assertFalse(t.artist.contains("YouTube Music", ignoreCase = true))
+
+        // Fallback card artwork is used when header omits thumbnail entirely.
+        val noHeaderArt = YouTubeMusicClient.parseAlbumPage(
+            browseId = "MPREb_fallback",
+            json = """{"header":{"musicDetailHeaderRenderer":{"title":{"runs":[{"text":"After Hours"}]}}},"contents":{}}""",
+            fallbackArtworkUrl = "https://example.com/fallback.jpg",
+            fallbackArtistName = "The Weeknd",
+        )
+        assertEquals("https://example.com/fallback.jpg", noHeaderArt.artworkUrl)
+        assertEquals("The Weeknd", noHeaderArt.artistName)
+    }
+
+    @Test
+    fun parseArtistPageOptionalShelvesDefaultEmptyOnMinimalTopicChannel() {
+        val minimal = YouTubeMusicClient.parseArtistPage(
+            "UCsartaajTopic",
+            """{"header":{"musicVisualHeaderRenderer":{"title":{"runs":[{"text":"Satinder Sartaaj"}]}}},"contents":{}}""",
+        )
+        assertNotNull(minimal)
+        assertNull(minimal!!.latestRelease)
+        assertTrue(minimal.musicVideos.isEmpty())
+        assertTrue(minimal.liveAlbums.isEmpty())
+        assertTrue(minimal.compilations.isEmpty())
+        assertTrue(minimal.appearsOn.isEmpty())
+        assertTrue(minimal.playlists.isEmpty())
+    }
+
+    @Test
+    fun officialAudioSwapPrefersAtvOverOmvAndUgcAndPreservesAlbumMetadata() {
+        val albumJson = """
+            {
+              "header": {
+                "musicResponsiveHeaderRenderer": {
+                  "title": { "runs": [ { "text": "The Highlights (Deluxe)" } ] },
+                  "subtitle": { "runs": [ { "text": "Album • 2024" } ] },
+                  "straplineTextOne": {
+                    "runs": [
+                      {
+                        "text": "The Weeknd",
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UC0WP5P-ufpRfjbNrmOWwLBQ" } }
+                      }
+                    ]
+                  },
+                  "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [ { "url": "https://lh3.googleusercontent.com/highlights=w226-h226" } ] } } }
+                }
+              },
+              "contents": {
+                "musicShelfRenderer": {
+                  "contents": [
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "uPD0QOGTmMI" },
+                        "overlay": {
+                          "musicItemThumbnailOverlayRenderer": {
+                            "content": {
+                              "musicPlayButtonRenderer": {
+                                "playNavigationEndpoint": {
+                                  "watchEndpoint": {
+                                    "videoId": "uPD0QOGTmMI",
+                                    "watchEndpointMusicSupportedConfigs": {
+                                      "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Die For You" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "4:40" } ] } } }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val albumTrack = YouTubeMusicClient.parseAlbumPage("MPREb_Ulsj5v7BPir", albumJson).tracks.single()
+        assertEquals("MUSIC_VIDEO_TYPE_OMV", albumTrack.musicVideoType)
+        assertTrue(YouTubeMusicClient.isNonOfficialVideoType(albumTrack.musicVideoType))
+
+        val candidates = listOf(
+            albumTrack.copy(ytVideoId = "omv1", musicVideoType = "MUSIC_VIDEO_TYPE_OMV"),
+            albumTrack.copy(ytVideoId = "ugc1", musicVideoType = "MUSIC_VIDEO_TYPE_UGC"),
+            Track(
+                id = 999L,
+                uriString = "",
+                title = "Die For You",
+                artist = "The Weeknd",
+                album = "Starboy",
+                durationMs = 260_000L,
+                mimeType = "audio/webm",
+                sizeBytes = 0L,
+                ytVideoId = "QLCpqdqeoII",
+                artUrl = "https://example.com/starboy.jpg",
+                isOnline = true,
+                musicVideoType = YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV,
+            ),
+        )
+        val picked = YouTubeMusicClient.selectOfficialAudioCandidate(albumTrack, candidates)
+        assertNotNull(picked)
+        val swapped = YouTubeMusicClient.applyOfficialAudioSwap(albumTrack, picked!!)
+        assertEquals(albumTrack.id, swapped.id)
+        assertEquals("QLCpqdqeoII", swapped.ytVideoId)
+        assertEquals(260_000L, swapped.durationMs)
+        assertEquals(YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV, swapped.musicVideoType)
+        assertEquals("The Highlights (Deluxe)", swapped.album)
+        assertEquals("MPREb_Ulsj5v7BPir", swapped.albumBrowseId)
+        assertEquals(albumTrack.artUrl, swapped.artUrl)
+        assertEquals("The Weeknd", swapped.artist)
+        assertEquals("UC0WP5P-ufpRfjbNrmOWwLBQ", swapped.artistBrowseId)
+        assertEquals(2024, swapped.year)
+    }
+
+    @Test
+    fun officialAudioMatchRejectsCoversRemixesLiveAndExtendedVariants() {
+        val target = Track(
+            id = 1L,
+            uriString = "",
+            title = "Die For You",
+            artist = "The Weeknd",
+            album = "The Highlights (Deluxe)",
+            durationMs = 280_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = "uPD0QOGTmMI",
+            isOnline = true,
+            musicVideoType = "MUSIC_VIDEO_TYPE_OMV",
+        )
+        val baseAtv = target.copy(ytVideoId = "QLCpqdqeoII", durationMs = 260_000L, musicVideoType = YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV)
+
+        assertFalse(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv.copy(artist = "Cover Band")))
+        assertFalse(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv.copy(title = "Die For You (Remix)")))
+        assertFalse(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv.copy(title = "Die For You (Live)")))
+        assertFalse(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv.copy(title = "Die For You (Slowed + Reverb)")))
+        assertFalse(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv.copy(title = "Die For You (Extended)")))
+        assertFalse(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv.copy(title = "Die For You (5th Year Anniversary Music Video)")))
+        assertTrue(YouTubeMusicClient.isStrictOfficialAudioMatch(target, baseAtv))
+
+        // Word-boundary check: "Deliver" must not be rejected for containing "live".
+        val deliverTarget = target.copy(title = "Deliver", artist = "The Weeknd")
+        assertTrue(
+            YouTubeMusicClient.isStrictOfficialAudioMatch(
+                deliverTarget,
+                deliverTarget.copy(ytVideoId = "atvDeliver", musicVideoType = YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV),
+            ),
+        )
+        // Featured artist syntax in title matches cleanly.
+        val starboyTarget = target.copy(title = "Starboy (feat. Daft Punk)", ytVideoId = "34Na4j8AVgA")
+        assertTrue(
+            YouTubeMusicClient.isStrictOfficialAudioMatch(
+                starboyTarget,
+                starboyTarget.copy(title = "Starboy", artist = "The Weeknd & Daft Punk", ytVideoId = "3_g2un5M350", musicVideoType = YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV),
+            ),
+        )
+    }
+
+    @Test
+    fun officialAudioMatchPreservesOriginalWhenNoAtvExists() {
+        val target = Track(
+            id = 2L,
+            uriString = "",
+            title = "São Paulo",
+            artist = "The Weeknd",
+            album = "Hurry Up Tomorrow",
+            durationMs = 209_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = "2kjolTLZ_Mg",
+            isOnline = true,
+            musicVideoType = "MUSIC_VIDEO_TYPE_OMV",
+        )
+        val nonAtvOnly = listOf(
+            target.copy(ytVideoId = "otherOmv", musicVideoType = "MUSIC_VIDEO_TYPE_OMV"),
+            target.copy(ytVideoId = "otherUgc", musicVideoType = "MUSIC_VIDEO_TYPE_UGC"),
+            target.copy(ytVideoId = "wrongSong", title = "São Paulo (Remix)", musicVideoType = YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV),
+        )
+        assertNull(YouTubeMusicClient.selectOfficialAudioCandidate(target, nonAtvOnly))
+        assertFalse(YouTubeMusicClient.isNonOfficialVideoType(YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV))
+        assertFalse(YouTubeMusicClient.isNonOfficialVideoType(""))
+    }
+
+    @Test
+    fun httpEngineDisabledOnAndroid11RegardlessOfExtensionVersion() {
+        // Exact failing device profile: samsung SM-A307FN (Android 11 / SDK 30).
+        assertFalse(shouldUseHttpEngine(sdkInt = 30, sExtensionVersion = 0))
+        assertFalse(shouldUseHttpEngine(sdkInt = 30, sExtensionVersion = 7))
+        assertFalse(shouldUseHttpEngine(sdkInt = 30, sExtensionVersion = 99))
+        assertEquals(
+            "DefaultHttpDataSource",
+            selectHttpTransportLabel(sdkInt = 30, sExtensionVersion = 0, classAvailable = false),
+        )
+        assertEquals(
+            "DefaultHttpDataSource",
+            selectHttpTransportLabel(sdkInt = 30, sExtensionVersion = 12, classAvailable = true),
+        )
+    }
+
+    @Test
+    fun httpEngineRequiresBothApiGateAndClassAvailability() {
+        assertFalse(shouldActivateHttpEngine(sdkInt = 34, sExtensionVersion = 0, classAvailable = false))
+        assertFalse(shouldActivateHttpEngine(sdkInt = 36, sExtensionVersion = 24, classAvailable = false))
+        assertEquals(
+            "DefaultHttpDataSource",
+            selectHttpTransportLabel(sdkInt = 34, sExtensionVersion = 0, classAvailable = false),
+        )
+        assertTrue(shouldActivateHttpEngine(sdkInt = 34, sExtensionVersion = 0, classAvailable = true))
+        assertTrue(shouldActivateHttpEngine(sdkInt = 31, sExtensionVersion = 7, classAvailable = true))
+        assertEquals(
+            "HttpEngine(h2,quic)",
+            selectHttpTransportLabel(sdkInt = 36, sExtensionVersion = 24, classAvailable = true),
+        )
     }
 }
