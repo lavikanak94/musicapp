@@ -43,6 +43,7 @@ import com.mochy.android.playback.RepeatModeState
 import com.mochy.android.playback.shouldUseHttpEngine
 import com.mochy.android.playback.StepNextResult
 import com.mochy.android.playback.StepPreviousResult
+import com.mochy.android.ui.shouldBlockFadedControlsInput
 import com.mochy.android.ui.BackAction
 import com.mochy.android.ui.BackNavSnapshot
 import com.mochy.android.ui.LyricsPageState
@@ -2410,5 +2411,30 @@ class ParityFixesTest {
         // Evicting the rejected URL clears PreloadedHeadCache cleanly (matching onPlayerError).
         controller.evictRejectedStreamUrl(badUrl)
         assertNull(PreloadedHeadCache.get(badUrl))
+    }
+
+    @Test
+    fun shouldBlockFadedControlsInputBlocksHiddenAndMidFadeAllowsVisible() {
+        assertTrue(shouldBlockFadedControlsInput(controlsVisible = false, controlsAlpha = 0f))
+        assertTrue(shouldBlockFadedControlsInput(controlsVisible = false, controlsAlpha = 0.85f))
+        assertTrue(shouldBlockFadedControlsInput(controlsVisible = false, controlsAlpha = 1f))
+        assertTrue(shouldBlockFadedControlsInput(controlsVisible = true, controlsAlpha = 0f))
+        assertTrue(shouldBlockFadedControlsInput(controlsVisible = true, controlsAlpha = 0.49f))
+        assertFalse(shouldBlockFadedControlsInput(controlsVisible = true, controlsAlpha = 0.5f))
+        assertFalse(shouldBlockFadedControlsInput(controlsVisible = true, controlsAlpha = 1f))
+    }
+
+    @Test
+    fun fadedControlsGestureLatchStaysBlockedUntilRelease() {
+        // DOWN arrives while faded -> latch blocked = true.
+        var blockedGesture = shouldBlockFadedControlsInput(controlsVisible = false, controlsAlpha = 0f)
+        assertTrue(blockedGesture)
+        // Even if controls become visible and opaque before MOVE/UP, the latched gesture stays blocked.
+        val controlsFadeInMidGesture = shouldBlockFadedControlsInput(controlsVisible = true, controlsAlpha = 1f)
+        assertFalse(controlsFadeInMidGesture)
+        assertTrue(blockedGesture)
+        // Next gesture starting after release evaluates fresh visibility state and is allowed.
+        blockedGesture = controlsFadeInMidGesture
+        assertFalse(blockedGesture)
     }
 }

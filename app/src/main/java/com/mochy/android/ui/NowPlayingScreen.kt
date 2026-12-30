@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,9 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -89,6 +93,12 @@ private val OutCubicEase = Easing { t -> val inv = 1f - t; 1f - inv * inv * inv 
 private val ControlsFadeInEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
 private val ControlsFadeOutEase = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)
 internal val NowPlayingPagePadX = 24.dp
+internal const val FADED_CONTROLS_MIN_INTERACTIVE_ALPHA = 0.5f
+
+internal fun shouldBlockFadedControlsInput(
+    controlsVisible: Boolean,
+    controlsAlpha: Float,
+): Boolean = !controlsVisible || controlsAlpha < FADED_CONTROLS_MIN_INTERACTIVE_ALPHA
 
 @Composable
 internal fun NowPlayingScreen(
@@ -190,6 +200,9 @@ internal fun NowPlayingScreen(
         ),
         label = "npControlsAlpha",
     )
+    val showBottomControlsState = rememberUpdatedState(showBottomControls)
+    val controlsAlphaState = rememberUpdatedState(controlsAlpha)
+    val pokeControlsState = rememberUpdatedState(pokeControls)
     // Desktop NowPlayingView.qml:1209-1213: 280 ms OutCubic subtle vertical settle for lyrics scrim/chrome.
     val lyricsChromeShift by animateFloatAsState(
         targetValue = if (activePage == "lyrics" && !showLyricsControls) 1f else 0f,
@@ -710,11 +723,45 @@ internal fun NowPlayingScreen(
                         }
                     }
                     .pointerInput(Unit) {
-                        // Non-consuming initial-pass wake hook: any tap or scrub on hidden/visible transport controls
-                        // reveals controls and resets the auto-hide timer while preserving Desktop tap-through behavior.
+                        // Initial-pass gate: while controls are hidden or mid-fade (< 0.5 alpha), latch and consume
+                        // the entire gesture so no faded button, slider, or ripple can fire blindly; a clean tap
+                        // release reveals controls and resets the auto-hide timer. When visible, consume nothing.
+                        val touchSlop = viewConfiguration.touchSlop
                         awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            pokeControls()
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val blockedGesture = shouldBlockFadedControlsInput(
+                                controlsVisible = showBottomControlsState.value,
+                                controlsAlpha = controlsAlphaState.value,
+                            )
+                            if (!blockedGesture) {
+                                pokeControlsState.value()
+                                return@awaitEachGesture
+                            }
+                            val startPos = down.position
+                            var exceededSlop = false
+                            down.consume()
+                            while (true) {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                val isReleaseEvent = event.type == PointerEventType.Release
+                                var pointerStillDown = false
+                                for (change in event.changes) {
+                                    if (change.id == down.id) {
+                                        if (!exceededSlop && (change.position - startPos).getDistance() > touchSlop) {
+                                            exceededSlop = true
+                                        }
+                                        val isUp = change.changedToUpIgnoreConsumed()
+                                        change.consume()
+                                        if (isUp && isReleaseEvent && !exceededSlop) {
+                                            pokeControlsState.value()
+                                        }
+                                        if (change.pressed) pointerStillDown = true
+                                    } else if (change.pressed || change.changedToDownIgnoreConsumed() || change.changedToUpIgnoreConsumed()) {
+                                        change.consume()
+                                        if (change.pressed) pointerStillDown = true
+                                    }
+                                }
+                                if (!pointerStillDown) break
+                            }
                         }
                     }
                     .clickable(
