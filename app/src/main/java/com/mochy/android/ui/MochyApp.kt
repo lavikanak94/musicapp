@@ -589,6 +589,11 @@ fun MochyApp(
                                             )
                                         },
                                         onOpenPlaylist = { pl -> viewModel.openOnlinePlaylist(pl) },
+                                        onSelectLosslessMode = viewModel::setLosslessSearchMode,
+                                        onPlayLossless = { list, idx ->
+                                            viewModel.playArchiveOrLosslessTrack(list, idx)
+                                            nowPlayingOpen = true
+                                        },
                                     )
                                 }
                                 targetKey == "tab_2" -> {
@@ -646,6 +651,10 @@ fun MochyApp(
                                         onClearLyricsCache = viewModel::clearAllLyricsCache,
                                         onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
                                         onPickFile = onPickFile,
+                                        onUpdateLosslessSettings = viewModel::updateLosslessSettings,
+                                        onSaveSubsonicConfig = viewModel::saveSubsonicConfig,
+                                        onTestSubsonicConfig = viewModel::testSubsonicConfig,
+                                        onClearSubsonicConfig = viewModel::clearSubsonicConfig,
                                     )
                                 }
                             }
@@ -1146,6 +1155,8 @@ private fun SearchScreen(
     onRetryCategory: () -> Unit = {},
     onOpenAlbum: (ArtistRelease) -> Unit = {},
     onOpenPlaylist: (OnlinePlaylist) -> Unit = {},
+    onSelectLosslessMode: (String) -> Unit = {},
+    onPlayLossless: (List<Track>, Int) -> Unit = { _, _ -> },
 ) {
     val resultsListState = rememberLazyListState()
     LaunchedEffect(state.selectedSearchCategory, state.searchQuery) {
@@ -1185,7 +1196,7 @@ private fun SearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(SearchCategory.entries, key = { it.name }) { cat ->
-                    val active = state.selectedSearchCategory == cat
+                    val active = state.losslessSearchMode == "youtube" && state.selectedSearchCategory == cat
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
@@ -1195,7 +1206,10 @@ private fun SearchScreen(
                                 color = if (active) Color.White else Color.White.copy(alpha = 0.22f),
                                 shape = RoundedCornerShape(50),
                             )
-                            .clickable { onSelectCategory(cat) }
+                            .clickable {
+                                if (state.losslessSearchMode != "youtube") onSelectLosslessMode("youtube")
+                                onSelectCategory(cat)
+                            }
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1209,7 +1223,108 @@ private fun SearchScreen(
                         )
                     }
                 }
+                if (state.losslessSettings.internetArchiveEnabled) {
+                    item(key = "lossless_archive") {
+                        val active = state.losslessSearchMode == "archive"
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (active) Color.White else Color(0x55121624))
+                                .border(
+                                    width = 1.dp,
+                                    color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
+                                    shape = RoundedCornerShape(50),
+                                )
+                                .clickable { onSelectLosslessMode("archive") }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Archive FLAC",
+                                color = if (active) Color(0xFF0C0D12) else Color.White.copy(alpha = 0.92f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                if (state.losslessSettings.subsonic.isConfigured) {
+                    item(key = "lossless_subsonic") {
+                        val active = state.losslessSearchMode == "subsonic"
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (active) Color.White else Color(0x55121624))
+                                .border(
+                                    width = 1.dp,
+                                    color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
+                                    shape = RoundedCornerShape(50),
+                                )
+                                .clickable { onSelectLosslessMode("subsonic") }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Lossless Server",
+                                color = if (active) Color(0xFF0C0D12) else Color.White.copy(alpha = 0.92f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
+        }
+
+        if (state.searchQuery.trim().isNotEmpty() && state.losslessSearchMode == "archive") {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.archiveSearchLoading) {
+                    item(key = "arch_loading") { EmptyNote("Searching Internet Archive FLAC items...") }
+                } else if (state.archiveSearchResults.isEmpty()) {
+                    item(key = "arch_empty") { EmptyNote("No downloadable Archive FLAC items found.") }
+                } else {
+                    itemsIndexed(state.archiveSearchResults, key = { i, t -> "arch_${t.losslessItemId}_$i" }) { idx, track ->
+                        TrackRow(
+                            track = track,
+                            isCurrent = state.currentTrack?.id == track.id,
+                            onMore = { onMore(track) },
+                            onClick = { onPlayLossless(state.archiveSearchResults, idx) },
+                        )
+                    }
+                }
+            }
+            return@Column
+        }
+        if (state.searchQuery.trim().isNotEmpty() && state.losslessSearchMode == "subsonic") {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.subsonicSearchLoading) {
+                    item(key = "sub_loading") { EmptyNote("Searching OpenSubsonic server...") }
+                } else if (state.subsonicSearchResults.isEmpty()) {
+                    item(key = "sub_empty") { EmptyNote("No matching tracks on your server.") }
+                } else {
+                    itemsIndexed(state.subsonicSearchResults, key = { i, t -> "sub_${t.losslessItemId}_$i" }) { idx, track ->
+                        TrackRow(
+                            track = track,
+                            isCurrent = state.currentTrack?.id == track.id,
+                            onMore = { onMore(track) },
+                            onClick = { onPlayLossless(state.subsonicSearchResults, idx) },
+                        )
+                    }
+                }
+            }
+            return@Column
         }
 
         if (state.searchQuery.trim().isEmpty()) {

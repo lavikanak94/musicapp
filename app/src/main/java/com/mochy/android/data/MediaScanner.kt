@@ -200,31 +200,40 @@ object MediaScanner {
             runCatching { extractor.release() }
         }
 
-        // Fallback: parse raw FLAC STREAMINFO metadata block when MediaExtractor omits bit depth or
-        // sample rate (prevents 24-bit / 96 kHz masters from being downgraded to "Lossless").
+        // Fallback: parse raw FLAC STREAMINFO + VORBIS_COMMENT metadata blocks when MediaExtractor
+        // omits bit depth, sample rate, or tags (prevents 24-bit / 96 kHz masters downgrading).
         val looksFlac = track.mimeType.contains("flac", ignoreCase = true) ||
             track.filePath.endsWith(".flac", ignoreCase = true)
-        if (looksFlac && (bitsPerSample == 0 || sampleRate == 0)) {
+        var enrichedTitle = track.title
+        var enrichedArtist = track.artist
+        var enrichedAlbum = track.album
+        var enrichedAlbumArtist = track.albumArtist
+        var enrichedYear = track.year
+        var enrichedIsrc = track.isrc
+        if (looksFlac && (bitsPerSample == 0 || sampleRate == 0 || enrichedIsrc.isEmpty())) {
             runCatching {
                 context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val header = ByteArray(42)
-                    var total = 0
-                    while (total < header.size) {
-                        val n = stream.read(header, total, header.size - total)
-                        if (n <= 0) break
-                        total += n
-                    }
-                    if (total >= 26) {
-                        parseFlacStreamInfo(header)?.let { (sr, bps) ->
-                            if (sampleRate == 0 && sr > 0) sampleRate = sr
-                            if (bitsPerSample == 0 && bps > 0) bitsPerSample = bps
-                        }
+                    FlacMetadataParser.parse(stream)?.let { meta ->
+                        if (sampleRate == 0 && meta.sampleRateHz > 0) sampleRate = meta.sampleRateHz
+                        if (bitsPerSample == 0 && meta.bitsPerSample > 0) bitsPerSample = meta.bitsPerSample
+                        if (enrichedTitle.isBlank() && meta.title.isNotBlank()) enrichedTitle = meta.title
+                        if ((enrichedArtist.isBlank() || enrichedArtist == "Unknown Artist") && meta.artist.isNotBlank()) enrichedArtist = meta.artist
+                        if ((enrichedAlbum.isBlank() || enrichedAlbum == "Unknown Album") && meta.album.isNotBlank()) enrichedAlbum = meta.album
+                        if (enrichedAlbumArtist.isBlank() && meta.albumArtist.isNotBlank()) enrichedAlbumArtist = meta.albumArtist
+                        if (enrichedYear == 0 && meta.year > 0) enrichedYear = meta.year
+                        if (enrichedIsrc.isBlank() && meta.isrc.isNotBlank()) enrichedIsrc = meta.isrc
                     }
                 }
             }
         }
 
         track.copy(
+            title = enrichedTitle,
+            artist = enrichedArtist,
+            album = enrichedAlbum,
+            albumArtist = enrichedAlbumArtist,
+            year = enrichedYear,
+            isrc = enrichedIsrc,
             sampleRateHz = sampleRate,
             bitsPerSample = bitsPerSample,
             bitrateBps = bitrate,
@@ -234,24 +243,8 @@ object MediaScanner {
     /**
      * Parses FLAC magic ("fLaC") + STREAMINFO block (type 0) to extract (sampleRateHz, bitsPerSample).
      */
-    internal fun parseFlacStreamInfo(header: ByteArray): Pair<Int, Int>? {
-        if (header.size < 26) return null
-        if (header[0] != 'f'.code.toByte() || header[1] != 'L'.code.toByte() ||
-            header[2] != 'a'.code.toByte() || header[3] != 'C'.code.toByte()
-        ) {
-            return null
-        }
-        val blockType = header[4].toInt() and 0x7F
-        if (blockType != 0) return null
-        // Bytes 18..20: 20-bit sample rate; bytes 20..21: 3-bit channels + 5-bit (bps - 1).
-        val b18 = header[18].toInt() and 0xFF
-        val b19 = header[19].toInt() and 0xFF
-        val b20 = header[20].toInt() and 0xFF
-        val b21 = header[21].toInt() and 0xFF
-        val sr = (b18 shl 12) or (b19 shl 4) or (b20 ushr 4)
-        val bps = (((b20 and 0x01) shl 4) or (b21 ushr 4)) + 1
-        return if (sr > 0 && bps in 4..32) sr to bps else null
-    }
+    internal fun parseFlacStreamInfo(header: ByteArray): Pair<Int, Int>? =
+        FlacMetadataParser.parseStreamInfoHeader(header)
 
     suspend fun loadTrackFromUri(context: Context, uri: Uri): Track? = withContext(Dispatchers.IO) {
         val mmr = MediaMetadataRetriever()

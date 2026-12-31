@@ -29,7 +29,10 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpEngineDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -795,12 +798,23 @@ class MochyPlaybackService : MediaSessionService() {
         val dataSourceFactory = DefaultDataSource.Factory(this, PerUrlHeadersDataSourceFactory(transport))
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 20_000,
-                /* maxBufferMs = */ 60_000,
+                /* minBufferMs = */ 25_000,
+                /* maxBufferMs = */ 90_000,
                 /* bufferForPlaybackMs = */ 600,
                 /* bufferForPlaybackAfterRebufferMs = */ 2_000,
             )
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(true)
+                .build()
+        }
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
             .setLoadErrorHandlingPolicy(MochyLoadErrorHandlingPolicy())
 
@@ -813,7 +827,7 @@ class MochyPlaybackService : MediaSessionService() {
                 .setMaxAudioBitrate(Int.MAX_VALUE)
                 .build()
         }
-        val exo = ExoPlayer.Builder(this)
+        val exo = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .setBandwidthMeter(bandwidthMeter)
@@ -860,6 +874,7 @@ class MochyPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         PlaybackTransportBridge.setCommandsChangedListener(null)
+        UsbDacMixerHelper.clearIfSupported(this)
         VideoPlaybackBridge.detachService()
         player?.removeListener(audioSessionListener)
         AudioDspBridge.release()

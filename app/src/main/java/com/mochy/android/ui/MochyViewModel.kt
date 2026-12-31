@@ -16,6 +16,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.mochy.android.data.FollowedArtist
+import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.MochyDatabase
 import com.mochy.android.data.MochySettings
@@ -142,17 +143,44 @@ data class MochyUiState(
     val artistLoading: Boolean = false,
     val artistError: String = "",
     val isResolvingStream: Boolean = false,
+    // $0 Lossless FLAC sources (Internet Archive & OpenSubsonic)
+    val losslessSettings: com.mochy.android.lossless.LosslessSettings = com.mochy.android.lossless.LosslessSettings(),
+    val subsonicTesting: Boolean = false,
+    val subsonicStatusOk: Boolean = false,
+    val subsonicStatusMessage: String = "",
+    val losslessSearchMode: String = "youtube", // "youtube" | "archive" | "subsonic"
+    val archiveSearchResults: List<Track> = emptyList(),
+    val archiveSearchLoading: Boolean = false,
+    val subsonicSearchResults: List<Track> = emptyList(),
+    val subsonicSearchLoading: Boolean = false,
 )
 
 class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private val auth = YouTubeAuthManager(application)
     private val db = MochyDatabase(application)
     private val settingsStore = SettingsStore(application)
+    private val losslessSettingsStore = com.mochy.android.lossless.LosslessSettingsStore(application)
+    private val archiveSource = com.mochy.android.lossless.InternetArchiveSource()
+    private val subsonicSource = com.mochy.android.lossless.OpenSubsonicSource(
+        configProvider = { losslessSettingsStore.settings.value.subsonic },
+    )
+    private val losslessResolver = com.mochy.android.lossless.LosslessSourceResolver(
+        subsonicSource = subsonicSource,
+        preferLocalLossless = { settingsStore.settings.value.preferLocalLosslessMatch },
+        wifiOnlyLossless = { losslessSettingsStore.settings.value.wifiOnlyLossless },
+        isMeteredConnection = {
+            val cm = getApplication<Application>().getSystemService(android.net.ConnectivityManager::class.java)
+            cm?.isActiveNetworkMetered ?: false
+        },
+    )
+    private var losslessSearchJob: Job? = null
+    private var activeScrobbledSongId: String = ""
 
     private val _state = MutableStateFlow(
         MochyUiState(
             ytSignedIn = auth.isSignedIn(),
             settings = settingsStore.settings.value,
+            losslessSettings = losslessSettingsStore.settings.value,
         ),
     )
     val state: StateFlow<MochyUiState> = _state.asStateFlow()
@@ -466,15 +494,34 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         trackFormatPeakBps = fmt.bitrate,
                     )
                     val realHz = fmt.sampleRate.takeIf { it > 0 } ?: cur.sampleRateHz
+                    val pcmBits = when (fmt.pcmEncoding) {
+                        androidx.media3.common.C.ENCODING_PCM_8BIT -> 8
+                        androidx.media3.common.C.ENCODING_PCM_16BIT -> 16
+                        androidx.media3.common.C.ENCODING_PCM_24BIT,
+                        androidx.media3.common.C.ENCODING_PCM_24BIT_BIG_ENDIAN -> 24
+                        androidx.media3.common.C.ENCODING_PCM_32BIT,
+                        androidx.media3.common.C.ENCODING_PCM_32BIT_BIG_ENDIAN,
+                        androidx.media3.common.C.ENCODING_PCM_FLOAT -> 32
+                        else -> 0
+                    }
+                    val realBits = if (pcmBits > 0 && cur.bitsPerSample <= 0) pcmBits else cur.bitsPerSample
                     val realMime = fmt.sampleMimeType?.takeIf { it.isNotEmpty() } ?: cur.mimeType
-                    if (chosenBps != cur.bitrateBps || realHz != cur.sampleRateHz || realMime != cur.mimeType) {
+                    if (chosenBps != cur.bitrateBps || realHz != cur.sampleRateHz || realBits != cur.bitsPerSample || realMime != cur.mimeType) {
                         val updated = cur.copy(
                             bitrateBps = chosenBps,
                             sampleRateHz = realHz,
+                            bitsPerSample = realBits,
                             mimeType = realMime,
                         )
                         _state.update { stateNow ->
                             if (trackKey(stateNow.currentTrack) == trackKey(cur)) stateNow.copy(currentTrack = updated) else stateNow
+                        }
+                        if (FormatBadge.isLossless(realMime, updated.filePath) && realHz > 0) {
+                            com.mochy.android.playback.UsbDacMixerHelper.applyIfSupported(
+                                getApplication(),
+                                realHz,
+                                realBits,
+                            )
                         }
                     }
                     return
@@ -496,6 +543,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 AudioDspBridge.update(s.eqEnabled, s.eqPreset, s.loudnessBoostMb)
             }
         }
+        viewModelScope.launch {
+            losslessSettingsStore.settings.collect { ls ->
+                _state.update { it.copy(losslessSettings = ls) }
+            }
+        }
         if (settingsStore.settings.value.onlineDiscoveryEnabled) {
             refreshYouTube(verifyAccount = auth.isSignedIn())
         }
@@ -503,6 +555,16 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleTrackEnded() {
         val cur = _state.value
+        val endedTrack = cur.currentTrack
+        if (endedTrack != null &&
+            endedTrack.losslessSource == com.mochy.android.lossless.LosslessSourceKind.OPENSUBSONIC.name &&
+            endedTrack.losslessItemId.isNotBlank() &&
+            activeScrobbledSongId != endedTrack.losslessItemId
+        ) {
+            val sid = endedTrack.losslessItemId
+            activeScrobbledSongId = sid
+            viewModelScope.launch { subsonicSource.scrobble(sid, submission = true) }
+        }
         if (cur.repeatMode == RepeatModeState.ONE && cur.currentTrack != null) {
             controller?.seekTo(0L)
             controller?.play()
@@ -1678,9 +1740,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         pendingRestoreTrackKey = ""
         if (shouldRouteThroughOnlinePlayer(target)) {
             if (!target.preferVideo && settingsStore.settings.value.preferLocalLosslessMatch) {
-                val localMatch = LocalTrackMatcher.findBestLocalMatch(target, curState.tracks)
+                val localMatch = com.mochy.android.lossless.LosslessSourceResolver.findBestLocalMatch(target, curState.tracks)
                 if (localMatch != null) {
-                    Log.i(TAG, "LocalTrackMatcher HIT online=\"${target.title}\" -> local=\"${localMatch.title}\"")
+                    Log.i(TAG, "LosslessMatch HIT source=local online=\"${target.title}\" -> local=\"${localMatch.title}\"")
                     playTracks(
                         tracks.toMutableList().apply { set(safeIndex, localMatch) },
                         safeIndex,
@@ -1694,6 +1756,20 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             }
             playOnlineTrack(target, tracks, safeIndex, safeStartPos, explicitHistory = nextHistory)
             return
+        }
+        if (target.losslessSource == com.mochy.android.lossless.LosslessSourceKind.OPENSUBSONIC.name &&
+            target.losslessItemId.isNotBlank()
+        ) {
+            activeScrobbledSongId = ""
+            val sid = target.losslessItemId
+            viewModelScope.launch { subsonicSource.scrobble(sid, submission = false) }
+        }
+        if (FormatBadge.isLossless(target.mimeType, target.filePath) && target.sampleRateHz > 0) {
+            com.mochy.android.playback.UsbDacMixerHelper.applyIfSupported(
+                getApplication(),
+                target.sampleRateHz,
+                target.bitsPerSample,
+            )
         }
         userSelectedAudioOnlyTrackId = 0L
         officialAudioToken++
@@ -1724,7 +1800,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val hasOnlineInQueue = tracks.any { it.isOnline && it.uriString.isEmpty() }
+        val hasOnlineInQueue = tracks.any { it.isOnline && it.uriString.isEmpty() && it.losslessSource.isEmpty() }
         val items = if (hasOnlineInQueue) {
             listOf(buildMediaItem(target))
         } else {
@@ -1871,6 +1947,51 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        // Non-video audio tracks: check configured OpenSubsonic server before falling back to online stream.
+        val subsonicCfg = losslessSettingsStore.settings.value.subsonic
+        if (!track.preferVideo && track.losslessSource.isEmpty() && subsonicCfg.isConfigured) {
+            val token = officialAudioToken
+            officialAudioJob = viewModelScope.launch {
+                val res = losslessResolver.resolve(track, curState.tracks)
+                if (token != officialAudioToken || isCleared) return@launch
+                if (res is com.mochy.android.lossless.LosslessResolution.RemoteMatch) {
+                    val losslessTrack = res.losslessTrack.toTrack().copy(
+                        uriString = res.stream.url,
+                        artUrl = res.losslessTrack.artUrl.ifBlank { track.artUrl },
+                    )
+                    Log.i(
+                        "MochyLossless",
+                        "swap source=opensubsonic vid=${track.ytVideoId} bits=${losslessTrack.bitsPerSample} sr=${losslessTrack.sampleRateHz}",
+                    )
+                    val updatedQueue = if (safeIndex in contextList.indices) {
+                        contextList.toMutableList().apply { set(safeIndex, losslessTrack) }
+                    } else {
+                        listOf(losslessTrack)
+                    }
+                    playTracks(
+                        updatedQueue,
+                        safeIndex.coerceIn(0, updatedQueue.lastIndex),
+                        preserveAutomix = true,
+                        startPositionMs = safeStartPos,
+                        pushCurrentToHistory = false,
+                        explicitHistory = nextHistory,
+                    )
+                    return@launch
+                }
+                proceedWithOnlineAudio(track, immediateTrack, safeStartPos, cachedOfficial)
+            }
+            return
+        }
+        proceedWithOnlineAudio(track, immediateTrack, safeStartPos, cachedOfficial)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun proceedWithOnlineAudio(
+        track: Track,
+        immediateTrack: Track,
+        safeStartPos: Long,
+        cachedOfficial: Track?,
+    ) {
         if (cachedOfficial != null) {
             Log.i(
                 "MochyStream",
@@ -2422,8 +2543,120 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         refreshPreloadAfterReady("repeat-toggle")
     }
 
+    fun updateLosslessSettings(transform: (com.mochy.android.lossless.LosslessSettings) -> com.mochy.android.lossless.LosslessSettings) {
+        losslessSettingsStore.updateToggles(transform)
+    }
+
+    fun saveSubsonicConfig(config: com.mochy.android.lossless.OpenSubsonicConfig) {
+        if (config.serverUrl.isBlank()) {
+            _state.update { it.copy(subsonicStatusOk = false, subsonicStatusMessage = "Enter a server URL.") }
+            return
+        }
+        if (!com.mochy.android.lossless.LosslessSettingsStore.isServerUrlAllowed(config.serverUrl, config.allowInsecureHttp)) {
+            _state.update {
+                it.copy(
+                    subsonicStatusOk = false,
+                    subsonicStatusMessage = "HTTPS required (or enable 'Allow insecure HTTP' for LAN/VPN only).",
+                )
+            }
+            return
+        }
+        losslessSettingsStore.saveSubsonicConfig(config)
+        _state.update { it.copy(subsonicStatusOk = true, subsonicStatusMessage = "Server settings saved securely.") }
+    }
+
+    fun testSubsonicConfig(config: com.mochy.android.lossless.OpenSubsonicConfig) {
+        viewModelScope.launch {
+            _state.update { it.copy(subsonicTesting = true, subsonicStatusMessage = "") }
+            val status = subsonicSource.testConnection(config)
+            _state.update {
+                it.copy(
+                    subsonicTesting = false,
+                    subsonicStatusOk = status.ok,
+                    subsonicStatusMessage = status.message,
+                )
+            }
+        }
+    }
+
+    fun clearSubsonicConfig() {
+        losslessSettingsStore.clearSubsonicConfig()
+        _state.update {
+            it.copy(
+                subsonicStatusOk = false,
+                subsonicStatusMessage = "",
+                subsonicSearchResults = emptyList(),
+                losslessSearchMode = if (it.losslessSearchMode == "subsonic") "youtube" else it.losslessSearchMode,
+            )
+        }
+    }
+
+    fun setLosslessSearchMode(mode: String) {
+        _state.update { it.copy(losslessSearchMode = mode) }
+        val q = _state.value.searchQuery.trim()
+        if (mode != "youtube" && q.length >= 2) {
+            searchLosslessMode(q, mode)
+        }
+    }
+
+    fun searchLosslessMode(query: String, mode: String = _state.value.losslessSearchMode) {
+        val q = query.trim()
+        losslessSearchJob?.cancel()
+        if (q.length < 2) {
+            _state.update {
+                it.copy(
+                    archiveSearchResults = if (mode == "archive") emptyList() else it.archiveSearchResults,
+                    archiveSearchLoading = false,
+                    subsonicSearchResults = if (mode == "subsonic") emptyList() else it.subsonicSearchResults,
+                    subsonicSearchLoading = false,
+                )
+            }
+            return
+        }
+        losslessSearchJob = viewModelScope.launch {
+            delay(320L)
+            if (mode == "archive") {
+                _state.update { it.copy(archiveSearchLoading = true) }
+                val items = archiveSource.search(q, limit = 30).map { it.toTrack() }
+                if (_state.value.searchQuery.trim() == q && _state.value.losslessSearchMode == "archive") {
+                    _state.update { it.copy(archiveSearchResults = items, archiveSearchLoading = false) }
+                }
+            } else if (mode == "subsonic") {
+                _state.update { it.copy(subsonicSearchLoading = true) }
+                val items = subsonicSource.search(q, limit = 30).map { it.toTrack() }
+                if (_state.value.searchQuery.trim() == q && _state.value.losslessSearchMode == "subsonic") {
+                    _state.update { it.copy(subsonicSearchResults = items, subsonicSearchLoading = false) }
+                }
+            }
+        }
+    }
+
+    fun playArchiveOrLosslessTrack(tracks: List<Track>, index: Int) {
+        val chosen = tracks.getOrNull(index) ?: return
+        if (chosen.losslessSource == com.mochy.android.lossless.LosslessSourceKind.INTERNET_ARCHIVE.name &&
+            chosen.uriString.isBlank()
+        ) {
+            viewModelScope.launch {
+                _state.update { it.copy(isResolvingStream = true) }
+                val files = archiveSource.fetchItemFlacTracks(chosen.losslessItemId).map { it.toTrack() }
+                _state.update { it.copy(isResolvingStream = false) }
+                if (files.isNotEmpty()) {
+                    playTracks(files, 0)
+                } else {
+                    showTransientError("No downloadable FLAC files found in this Archive item.")
+                }
+            }
+            return
+        }
+        playTracks(tracks, index)
+    }
+
     fun setSearchQuery(query: String) {
         _state.update { it.copy(searchQuery = query) }
+        val mode = _state.value.losslessSearchMode
+        if (mode != "youtube") {
+            searchLosslessMode(query, mode)
+        }
     }
 
     fun refetchLyrics() {
@@ -2535,11 +2768,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
          * on Previous, Next, History, or Queue revisits even when `uriString` was already resolved.
          */
         internal fun shouldRouteThroughOnlinePlayer(track: Track): Boolean =
-            track.isOnline && track.ytVideoId.isNotEmpty() && (track.uriString.isEmpty() || track.preferVideo)
+            track.isOnline && track.losslessSource.isEmpty() && track.ytVideoId.isNotEmpty() && (track.uriString.isEmpty() || track.preferVideo)
 
         /** Audio-only tracks may swap to studio audio; explicit music videos must never swap. */
         internal fun shouldAttemptOfficialAudioSwap(track: Track): Boolean =
-            !track.preferVideo
+            !track.preferVideo && track.losslessSource.isEmpty()
     }
 }
 

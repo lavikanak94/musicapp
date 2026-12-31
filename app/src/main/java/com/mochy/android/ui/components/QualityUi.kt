@@ -54,9 +54,9 @@ fun AudioQualityBadge(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val isLossless = !track.isOnline && FormatBadge.isLossless(track.mimeType, track.filePath)
+    val isLossless = FormatBadge.isLossless(track.mimeType, track.filePath)
     val label = when {
-        isLossless && track.bitsPerSample >= 24 && track.sampleRateHz > 48_000 -> "Hi-Res Lossless"
+        FormatBadge.isHiResFlac(track) -> "Hi-Res Lossless"
         isLossless -> "Lossless"
         else -> FormatBadge.formatAudioBadge(track)
     }
@@ -108,17 +108,18 @@ fun AudioQualityDialog(
         exit = fadeOut(),
     ) {
         val t = track ?: return@AnimatedVisibility
-        val isLossless = !t.isOnline && FormatBadge.isLossless(t.mimeType, t.filePath)
+        val isLossless = FormatBadge.isLossless(t.mimeType, t.filePath)
         val tier = when {
-            isLossless && t.bitsPerSample >= 24 && t.sampleRateHz > 48_000 -> "Hi-Res Lossless"
+            FormatBadge.isHiResFlac(t) -> "Hi-Res Lossless"
             isLossless -> "Lossless"
             t.isOnline -> "Online Stream"
             else -> "Compressed Audio"
         }
         val spec = FormatBadge.formatAudioBadge(t)
         val desc = when {
+            isLossless && t.isOnline -> "Bit-accurate remote lossless audio stream with no lossy transcoding."
             isLossless -> "Bit-accurate local audio preserving every detail of the original studio master with no lossy compression."
-            t.isOnline -> "Adaptive audio stream played directly over the internet. When a matching lossless file is on your device, Mochy automatically plays it instead."
+            t.isOnline -> "Adaptive audio stream played directly over the internet. When a matching lossless file is on your device or configured server, Mochy automatically plays it instead."
             else -> "Standard local compressed audio file played directly from your device storage."
         }
 

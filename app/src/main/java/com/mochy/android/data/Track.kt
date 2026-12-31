@@ -26,6 +26,9 @@ data class Track(
     val albumBrowseId: String = "",
     val musicVideoType: String = "",
     val preferVideo: Boolean = false,
+    val isrc: String = "",
+    val losslessSource: String = "",
+    val losslessItemId: String = "",
 )
 
 object FormatBadge {
@@ -49,9 +52,14 @@ object FormatBadge {
         return codec == "FLAC" || codec == "ALAC" || codec == "WAV"
     }
 
+    fun isHiResFlac(track: Track): Boolean =
+        isLossless(track.mimeType, track.filePath) &&
+            track.bitsPerSample >= 24 &&
+            track.sampleRateHz > 48_000
+
     fun formatAudioBadge(track: Track): String {
         val codec = codecLabel(track.mimeType, track.filePath)
-        val lossless = !track.isOnline && isLossless(track.mimeType, track.filePath)
+        val lossless = isLossless(track.mimeType, track.filePath)
         return if (lossless && (track.bitsPerSample > 0 || track.sampleRateHz > 0)) {
             val parts = mutableListOf(codec)
             val detail = mutableListOf<String>()

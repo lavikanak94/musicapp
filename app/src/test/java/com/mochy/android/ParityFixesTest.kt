@@ -3637,4 +3637,305 @@ class ParityFixesTest {
         assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseDirectVideoStop(preferVideo = true, hasDirectPlayer = false))
         assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseDirectVideoStop(preferVideo = false, hasDirectPlayer = true))
     }
+
+    private fun buildSyntheticFlacBytes(
+        sampleRateHz: Int,
+        channels: Int,
+        bitsPerSample: Int,
+        totalSamples: Long,
+        tags: Map<String, String> = emptyMap(),
+    ): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write("fLaC".toByteArray(Charsets.US_ASCII))
+        // STREAMINFO block (type 0, length 34)
+        val hasComments = tags.isNotEmpty()
+        out.write(if (hasComments) 0x00 else 0x80)
+        out.write(byteArrayOf(0, 0, 34))
+        val si = ByteArray(34)
+        si[10] = ((sampleRateHz ushr 12) and 0xFF).toByte()
+        si[11] = ((sampleRateHz ushr 4) and 0xFF).toByte()
+        val bpsMinus1 = (bitsPerSample - 1) and 0x1F
+        val chMinus1 = (channels - 1) and 0x07
+        si[12] = (((sampleRateHz and 0x0F) shl 4) or (chMinus1 shl 1) or ((bpsMinus1 ushr 4) and 0x01)).toByte()
+        si[13] = (((bpsMinus1 and 0x0F) shl 4) or ((totalSamples ushr 32).toInt() and 0x0F)).toByte()
+        si[14] = ((totalSamples ushr 24) and 0xFF).toByte()
+        si[15] = ((totalSamples ushr 16) and 0xFF).toByte()
+        si[16] = ((totalSamples ushr 8) and 0xFF).toByte()
+        si[17] = (totalSamples and 0xFF).toByte()
+        out.write(si)
+
+        if (hasComments) {
+            val vc = java.io.ByteArrayOutputStream()
+            fun writeU32LE(v: Int) {
+                vc.write(v and 0xFF)
+                vc.write((v ushr 8) and 0xFF)
+                vc.write((v ushr 16) and 0xFF)
+                vc.write((v ushr 24) and 0xFF)
+            }
+            val vendor = "MochyTest".toByteArray(Charsets.UTF_8)
+            writeU32LE(vendor.size)
+            vc.write(vendor)
+            writeU32LE(tags.size)
+            for ((k, v) in tags) {
+                val entry = "$k=$v".toByteArray(Charsets.UTF_8)
+                writeU32LE(entry.size)
+                vc.write(entry)
+            }
+            val vcBytes = vc.toByteArray()
+            out.write(0x84) // last block + type 4 (VORBIS_COMMENT)
+            out.write(byteArrayOf(((vcBytes.size ushr 16) and 0xFF).toByte(), ((vcBytes.size ushr 8) and 0xFF).toByte(), (vcBytes.size and 0xFF).toByte()))
+            out.write(vcBytes)
+        }
+        return out.toByteArray()
+    }
+
+    @Test
+    fun flacMetadataParserHandles16Bit441And24Bit96AndRejectsCorrupt() {
+        val flac16 = buildSyntheticFlacBytes(
+            sampleRateHz = 44_100,
+            channels = 2,
+            bitsPerSample = 16,
+            totalSamples = 44_100L * 5L,
+            tags = mapOf("TITLE" to "Test 16", "ARTIST" to "Synth Lab", "ALBUM" to "CD Master", "DATE" to "2024", "ISRC" to "USRC17607839"),
+        )
+        val parsed16 = com.mochy.android.data.FlacMetadataParser.parse(java.io.ByteArrayInputStream(flac16))
+        assertNotNull(parsed16)
+        assertEquals(44_100, parsed16!!.sampleRateHz)
+        assertEquals(16, parsed16.bitsPerSample)
+        assertEquals(2, parsed16.channels)
+        assertEquals(5_000L, parsed16.durationMs)
+        assertEquals("Test 16", parsed16.title)
+        assertEquals("Synth Lab", parsed16.artist)
+        assertEquals("CD Master", parsed16.album)
+        assertEquals(2024, parsed16.year)
+        assertEquals("USRC17607839", parsed16.isrc)
+
+        val flac24 = buildSyntheticFlacBytes(
+            sampleRateHz = 96_000,
+            channels = 2,
+            bitsPerSample = 24,
+            totalSamples = 96_000L * 10L,
+        )
+        val parsed24 = com.mochy.android.data.FlacMetadataParser.parse(java.io.ByteArrayInputStream(flac24))
+        assertNotNull(parsed24)
+        assertEquals(96_000, parsed24!!.sampleRateHz)
+        assertEquals(24, parsed24.bitsPerSample)
+        assertEquals(10_000L, parsed24.durationMs)
+
+        // Corrupt magic rejected cleanly.
+        assertNull(com.mochy.android.data.FlacMetadataParser.parse(java.io.ByteArrayInputStream("NOTFLAC".toByteArray())))
+        assertNull(com.mochy.android.data.FlacMetadataParser.parseStreamInfoHeader(byteArrayOf(0, 1, 2)))
+    }
+
+    @Test
+    fun formatBadgeFormatsLocalAndRemoteFlacAndKeepsOpusAndAac() {
+        val base = Track(
+            id = 301L,
+            uriString = "https://server.example/rest/stream?id=1&format=raw",
+            title = "Studio Master",
+            artist = "Artist",
+            album = "Album",
+            durationMs = 200_000L,
+            mimeType = "audio/flac",
+            sizeBytes = 0L,
+            sampleRateHz = 96_000,
+            bitsPerSample = 24,
+            filePath = "1.flac",
+            isOnline = true,
+        )
+        assertEquals("FLAC • 24-bit / 96 kHz", FormatBadge.formatAudioBadge(base))
+        assertTrue(FormatBadge.isHiResFlac(base))
+
+        val cdFlac = base.copy(sampleRateHz = 44_100, bitsPerSample = 16, isOnline = false)
+        assertEquals("FLAC • 16-bit / 44.1 kHz", FormatBadge.formatAudioBadge(cdFlac))
+        assertFalse(FormatBadge.isHiResFlac(cdFlac))
+
+        val opus = base.copy(mimeType = "audio/webm", filePath = "", sampleRateHz = 48_000, bitsPerSample = 0, bitrateBps = 133_000)
+        assertEquals("OPUS • 133 kbps", FormatBadge.formatAudioBadge(opus))
+        val aac = base.copy(mimeType = "audio/mp4", filePath = "", sampleRateHz = 44_100, bitsPerSample = 0, bitrateBps = 129_000)
+        assertEquals("AAC • 129 kbps", FormatBadge.formatAudioBadge(aac))
+    }
+
+    @Test
+    fun openSubsonicAuthRulesRawStreamRedactionAndParsing() {
+        val apiKeyCfg = com.mochy.android.lossless.OpenSubsonicConfig(
+            serverUrl = "https://music.example.org/",
+            authMode = com.mochy.android.lossless.OpenSubsonicAuthMode.API_KEY,
+            username = "ignoredUser",
+            apiKey = "nds_secret_key_123",
+        )
+        val apiUrl = com.mochy.android.lossless.OpenSubsonicSource.buildStreamUrl(apiKeyCfg, "song-42")!!
+        assertTrue(apiUrl.contains("apiKey=nds_secret_key_123"))
+        assertTrue(apiUrl.contains("c=MochyAndroid"))
+        assertTrue(apiUrl.contains("format=raw"))
+        assertFalse(apiUrl.contains("maxBitRate"))
+        assertFalse(apiUrl.contains("&u="))
+        assertFalse(apiUrl.contains("&t="))
+        assertFalse(apiUrl.contains("&s="))
+        assertFalse(apiUrl.contains("&p="))
+
+        val tokenCfg = com.mochy.android.lossless.OpenSubsonicConfig(
+            serverUrl = "https://music.example.org",
+            authMode = com.mochy.android.lossless.OpenSubsonicAuthMode.TOKEN_SALT,
+            username = "alice",
+            secret = "topsecret",
+            apiKey = "nds_should_not_appear",
+        )
+        val tokenUrl = com.mochy.android.lossless.OpenSubsonicSource.buildStreamUrl(tokenCfg, "song-42", saltOverride = "abcdef12")!!
+        assertTrue(tokenUrl.contains("u=alice"))
+        assertTrue(tokenUrl.contains("s=abcdef12"))
+        assertTrue(tokenUrl.contains("t=${com.mochy.android.lossless.OpenSubsonicSource.md5Hex("topsecretabcdef12")}"))
+        assertFalse(tokenUrl.contains("apiKey="))
+        assertFalse(tokenUrl.contains("&p="))
+        assertTrue(tokenUrl.contains("format=raw"))
+        assertFalse(tokenUrl.contains("maxBitRate"))
+
+        // Redaction strips all credential params.
+        val redacted = com.mochy.android.lossless.OpenSubsonicSource.redactSecrets("$apiUrl&t=abc&p=xyz&s=123")
+        assertFalse(redacted.contains("nds_secret_key_123"))
+        assertFalse(redacted.contains("=abc"))
+        assertFalse(redacted.contains("=xyz"))
+        assertFalse(redacted.contains("=123"))
+        assertTrue(redacted.contains("REDACTED"))
+
+        // HTTP rejected unless allowInsecureHttp is enabled.
+        assertFalse(com.mochy.android.lossless.LosslessSettingsStore.isServerUrlAllowed("http://192.168.1.5:4533", allowInsecureHttp = false))
+        assertTrue(com.mochy.android.lossless.LosslessSettingsStore.isServerUrlAllowed("http://192.168.1.5:4533", allowInsecureHttp = true))
+        assertTrue(com.mochy.android.lossless.LosslessSettingsStore.isServerUrlAllowed("https://music.example.org", allowInsecureHttp = false))
+
+        // Error 40/43/44/70 never auto-retry.
+        assertFalse(com.mochy.android.lossless.OpenSubsonicSource.shouldRetrySubsonicError(40))
+        assertFalse(com.mochy.android.lossless.OpenSubsonicSource.shouldRetrySubsonicError(43))
+        assertFalse(com.mochy.android.lossless.OpenSubsonicSource.shouldRetrySubsonicError(44))
+        assertFalse(com.mochy.android.lossless.OpenSubsonicSource.shouldRetrySubsonicError(70))
+        assertTrue(com.mochy.android.lossless.OpenSubsonicSource.shouldRetrySubsonicError(500))
+
+        // Child JSON parsing preserves bitDepth, samplingRate, isrc, coverArt.
+        val childJson = org.json.JSONObject(
+            """{"id":"s1","title":"Song One","artist":"Artist","album":"Album","duration":200,"contentType":"audio/flac","bitDepth":24,"samplingRate":96000,"channelCount":2,"isrc":"GBAYE0000123","coverArt":"al-99"}""",
+        )
+        val parsed = com.mochy.android.lossless.OpenSubsonicSource.parseChildTrack(childJson, apiKeyCfg)!!
+        assertEquals(24, parsed.bitDepth)
+        assertEquals(96_000, parsed.sampleRateHz)
+        assertEquals("GBAYE0000123", parsed.isrc)
+        assertEquals("al-99", parsed.coverArtId)
+        assertTrue(parsed.artUrl.contains("getCoverArt"))
+        assertTrue(parsed.artUrl.contains("id=al-99"))
+    }
+
+    @Test
+    fun internetArchiveParsesFlacPrefersOverMp3SkipsRestrictedAndEncodes() {
+        val searchJson = """
+            {"response":{"docs":[
+              {"identifier":"open-concert-2024","title":"Open Concert","creator":"Public Ensemble","year":2024,"collection":["audio"]},
+              {"identifier":"locked-item","title":"Restricted","creator":"Locked","collection":["inlibrary","audio"]}
+            ]}}
+        """.trimIndent()
+        val results = com.mochy.android.lossless.InternetArchiveSource.parseSearchResults(searchJson)
+        assertEquals(1, results.size)
+        assertEquals("open-concert-2024", results[0].sourceId)
+
+        val metaJson = """
+            {"metadata":{"title":"Open Concert","creator":"Public Ensemble","year":"2024"},
+             "files":[
+               {"name":"01 Intro (Live).mp3","format":"VBR MP3","length":"03:20"},
+               {"name":"01 Intro (Live).flac","format":"24bit Flac","title":"Intro Live","length":"200.5","size":"24500000"},
+               {"name":"02 Private.flac","format":"Flac","private":"true","length":"120"}
+             ]}
+        """.trimIndent()
+        val tracks = com.mochy.android.lossless.InternetArchiveSource.parseItemMetadata("open-concert-2024", metaJson)
+        assertEquals(1, tracks.size)
+        assertEquals("Intro Live", tracks[0].title)
+        assertEquals(200_500L, tracks[0].durationMs)
+        assertEquals(
+            "https://archive.org/download/open-concert-2024/01%20Intro%20%28Live%29.flac",
+            tracks[0].streamUrl,
+        )
+
+        val restrictedMeta = """{"metadata":{"access-restricted-item":"true"},"files":[{"name":"a.flac","format":"Flac"}]}"""
+        assertTrue(com.mochy.android.lossless.InternetArchiveSource.parseItemMetadata("locked-item", restrictedMeta).isEmpty())
+    }
+
+    @Test
+    fun losslessSourceResolverEnforcesPriorityIsrcVideoAndWifiGuardrails() = kotlinx.coroutines.runBlocking {
+        val online = Track(
+            id = 400L,
+            uriString = "",
+            title = "Die For You",
+            artist = "The Weeknd",
+            album = "Starboy",
+            durationMs = 260_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            isOnline = true,
+            ytVideoId = "QLCpqdqeoII",
+            isrc = "USUG11600988",
+        )
+        val localFlac = online.copy(
+            id = 1L,
+            uriString = "content://media/external/audio/media/1",
+            mimeType = "audio/flac",
+            filePath = "/storage/emulated/0/Music/die.flac",
+            isOnline = false,
+            bitsPerSample = 24,
+            sampleRateHz = 96_000,
+        )
+        val subCfg = com.mochy.android.lossless.OpenSubsonicConfig(
+            serverUrl = "https://nav.example.org",
+            authMode = com.mochy.android.lossless.OpenSubsonicAuthMode.API_KEY,
+            apiKey = "nds_test",
+        )
+        val subsonic = com.mochy.android.lossless.OpenSubsonicSource(
+            configProvider = { subCfg },
+            httpGet = { _, _ ->
+                200 to """{"subsonic-response":{"status":"ok","searchResult3":{"song":[
+                    {"id":"sub-1","title":"Die For You","artist":"The Weeknd","duration":260,"contentType":"audio/flac","bitDepth":16,"samplingRate":44100,"isrc":"USUG11600988"}
+                ]}}}"""
+            },
+        )
+        // 1) Local .flac beats OpenSubsonic.
+        val rLocal = com.mochy.android.lossless.LosslessSourceResolver(subsonic, { true }, { true }, { false })
+            .resolve(online, listOf(localFlac))
+        assertTrue(rLocal is com.mochy.android.lossless.LosslessResolution.LocalMatch)
+
+        // 2) preferVideo = true strictly skips ALL swaps.
+        val rVideo = com.mochy.android.lossless.LosslessSourceResolver(subsonic, { true }, { false }, { false })
+            .resolve(online.copy(preferVideo = true), listOf(localFlac))
+        assertTrue(rVideo is com.mochy.android.lossless.LosslessResolution.None)
+
+        // 3) Metered + wifiOnly = true skips OpenSubsonic.
+        val rMetered = com.mochy.android.lossless.LosslessSourceResolver(subsonic, { false }, { true }, { true })
+            .resolve(online, emptyList())
+        assertTrue(rMetered is com.mochy.android.lossless.LosslessResolution.None)
+
+        // 4) Unmetered + no local matches OpenSubsonic via ISRC.
+        val rSub = com.mochy.android.lossless.LosslessSourceResolver(subsonic, { false }, { true }, { false })
+            .resolve(online, emptyList())
+        assertTrue(rSub is com.mochy.android.lossless.LosslessResolution.RemoteMatch)
+        assertEquals("sub-1", (rSub as com.mochy.android.lossless.LosslessResolution.RemoteMatch).losslessTrack.sourceId)
+    }
+
+    @Test
+    fun usbDacMixerHelperSelectsBitPerfectMatchingRateAndBitDepth() {
+        val candidates = listOf(
+            com.mochy.android.playback.MixerAttributeCandidate(48_000, android.media.AudioFormat.ENCODING_PCM_16BIT, android.media.AudioFormat.CHANNEL_OUT_STEREO, 0),
+            com.mochy.android.playback.MixerAttributeCandidate(96_000, android.media.AudioFormat.ENCODING_PCM_16BIT, android.media.AudioFormat.CHANNEL_OUT_STEREO, 1),
+            com.mochy.android.playback.MixerAttributeCandidate(96_000, android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED, android.media.AudioFormat.CHANNEL_OUT_STEREO, 1),
+        )
+        val picked = com.mochy.android.playback.UsbDacMixerHelper.selectBitPerfectMixerAttributes(
+            candidates,
+            targetSampleRateHz = 96_000,
+            targetBitDepth = 24,
+        )
+        assertNotNull(picked)
+        assertEquals(96_000, picked!!.sampleRateHz)
+        assertEquals(android.media.AudioFormat.ENCODING_PCM_24BIT_PACKED, picked.encoding)
+        assertNull(
+            com.mochy.android.playback.UsbDacMixerHelper.selectBitPerfectMixerAttributes(
+                candidates,
+                targetSampleRateHz = 192_000,
+                targetBitDepth = 24,
+            ),
+        )
+    }
 }

@@ -24,9 +24,13 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -34,8 +38,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import com.mochy.android.lossless.LosslessSettings
+import com.mochy.android.lossless.OpenSubsonicAuthMode
+import com.mochy.android.lossless.OpenSubsonicConfig
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,6 +81,10 @@ fun SettingsScreen(
     onClearLyricsCache: () -> Unit,
     onRescan: () -> Unit,
     onPickFile: () -> Unit,
+    onUpdateLosslessSettings: ((LosslessSettings) -> LosslessSettings) -> Unit = {},
+    onSaveSubsonicConfig: (OpenSubsonicConfig) -> Unit = {},
+    onTestSubsonicConfig: (OpenSubsonicConfig) -> Unit = {},
+    onClearSubsonicConfig: () -> Unit = {},
 ) {
     val s = state.settings
     val cacheMb = String.format(Locale.US, "%.1f MB", state.onlineCacheBytes / (1024f * 1024f))
@@ -230,6 +244,16 @@ fun SettingsScreen(
         }
 
         item {
+            LosslessSourcesCard(
+                state = state,
+                onUpdateLosslessSettings = onUpdateLosslessSettings,
+                onSaveSubsonicConfig = onSaveSubsonicConfig,
+                onTestSubsonicConfig = onTestSubsonicConfig,
+                onClearSubsonicConfig = onClearSubsonicConfig,
+            )
+        }
+
+        item {
             GlassSettingsCard("Local Music Library", "Automatically excludes short voice notes & call recordings.") {
                 GlassToggleRow("Include Voice Notes & Short WAVs", "Show raw recorder clips inside Library.", s.includeVoiceNotes) { v ->
                     onUpdateSettings { it.copy(includeVoiceNotes = v) }
@@ -329,6 +353,184 @@ private fun GlassSliderThumb() {
             .clip(CircleShape)
             .background(Color.White),
     )
+}
+
+@Composable
+private fun LosslessSourcesCard(
+    state: MochyUiState,
+    onUpdateLosslessSettings: ((LosslessSettings) -> LosslessSettings) -> Unit,
+    onSaveSubsonicConfig: (OpenSubsonicConfig) -> Unit,
+    onTestSubsonicConfig: (OpenSubsonicConfig) -> Unit,
+    onClearSubsonicConfig: () -> Unit,
+) {
+    val ls = state.losslessSettings
+    val cfg = ls.subsonic
+    var draftUrl by remember(cfg.serverUrl) { mutableStateOf(cfg.serverUrl) }
+    var draftAuthMode by remember(cfg.authMode) { mutableStateOf(cfg.authMode) }
+    var draftUsername by remember(cfg.username) { mutableStateOf(cfg.username) }
+    var draftApiKey by remember(cfg.apiKey) { mutableStateOf(cfg.apiKey) }
+    var draftSecret by remember(cfg.secret) { mutableStateOf(cfg.secret) }
+    var draftAllowHttp by remember(cfg.allowInsecureHttp) { mutableStateOf(cfg.allowInsecureHttp) }
+    var showSecret by remember { mutableStateOf(false) }
+
+    fun buildDraftConfig(): OpenSubsonicConfig = OpenSubsonicConfig(
+        serverUrl = draftUrl.trim(),
+        authMode = draftAuthMode,
+        username = draftUsername.trim(),
+        apiKey = if (draftAuthMode == OpenSubsonicAuthMode.API_KEY) draftApiKey.trim() else "",
+        secret = if (draftAuthMode == OpenSubsonicAuthMode.TOKEN_SALT) draftSecret else "",
+        allowInsecureHttp = draftAllowHttp,
+    )
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = Color.White.copy(alpha = 0.45f),
+        unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
+        focusedContainerColor = Color.White.copy(alpha = 0.08f),
+        unfocusedContainerColor = Color.White.copy(alpha = 0.05f),
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+        focusedLabelColor = Color.White.copy(alpha = 0.80f),
+        unfocusedLabelColor = Color.White.copy(alpha = 0.55f),
+    )
+
+    GlassSettingsCard(
+        "Lossless Sources",
+        "Zero-cost FLAC priority: Local disk → OpenSubsonic server → online stream. Video tracks are never swapped.",
+    ) {
+        GlassToggleRow(
+            "Wi-Fi Only Lossless",
+            "Skip remote raw FLAC streaming on metered cellular connections.",
+            ls.wifiOnlyLossless,
+        ) { v -> onUpdateLosslessSettings { it.copy(wifiOnlyLossless = v) } }
+
+        GlassToggleRow(
+            "Internet Archive (Public Audio)",
+            "Enable Archive FLAC browsing and playback in Search.",
+            ls.internetArchiveEnabled,
+        ) { v -> onUpdateLosslessSettings { it.copy(internetArchiveEnabled = v) } }
+
+        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+        Text(
+            "OpenSubsonic / Navidrome / Subsonic Server",
+            color = Color.White,
+            fontFamily = InterFontFamily,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            "Credentials are stored encrypted in Android Keystore and never logged.",
+            color = Color.White.copy(alpha = 0.62f),
+            fontFamily = InterFontFamily,
+            fontSize = 11.sp,
+        )
+        GlassChoiceRow(
+            label = "Auth Mode",
+            options = listOf("API_KEY", "TOKEN_SALT"),
+            selected = draftAuthMode.name,
+            labelFor = { if (it == "API_KEY") "API Key" else "Token + Salt" },
+        ) { chosen -> draftAuthMode = OpenSubsonicAuthMode.valueOf(chosen) }
+
+        OutlinedTextField(
+            value = draftUrl,
+            onValueChange = { draftUrl = it },
+            label = { Text("Server URL (https://...)", fontFamily = InterFontFamily, fontSize = 12.sp) },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        if (draftAuthMode == OpenSubsonicAuthMode.API_KEY) {
+            OutlinedTextField(
+                value = draftApiKey,
+                onValueChange = { draftApiKey = it },
+                label = { Text("API Key (e.g. nds_...)", fontFamily = InterFontFamily, fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                shape = RoundedCornerShape(12.dp),
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            OutlinedTextField(
+                value = draftUsername,
+                onValueChange = { draftUsername = it },
+                label = { Text("Username", fontFamily = InterFontFamily, fontSize = 12.sp) },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = draftSecret,
+                onValueChange = { draftSecret = it },
+                label = { Text("Password / Secret", fontFamily = InterFontFamily, fontSize = 12.sp) },
+                singleLine = true,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                shape = RoundedCornerShape(12.dp),
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { draftAllowHttp = !draftAllowHttp },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(
+                checked = draftAllowHttp,
+                onCheckedChange = { draftAllowHttp = it },
+                colors = CheckboxDefaults.colors(
+                    checkedColor = Color.White,
+                    checkmarkColor = Color(0xFF0C0D12),
+                    uncheckedColor = Color.White.copy(alpha = 0.55f),
+                ),
+            )
+            Text(
+                "Allow insecure HTTP (LAN / VPN only)",
+                color = Color.White.copy(alpha = 0.80f),
+                fontFamily = InterFontFamily,
+                fontSize = 12.sp,
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ActionPill(if (state.subsonicTesting) "Testing..." else "Test Connection") {
+                if (!state.subsonicTesting) onTestSubsonicConfig(buildDraftConfig())
+            }
+            ActionPill("Save", primary = true) {
+                onSaveSubsonicConfig(buildDraftConfig())
+            }
+            ActionPill(if (showSecret) "Hide Key" else "Show Key") {
+                showSecret = !showSecret
+            }
+            if (cfg.isConfigured || draftUrl.isNotBlank()) {
+                ActionPill("Clear") {
+                    draftUrl = ""
+                    draftUsername = ""
+                    draftApiKey = ""
+                    draftSecret = ""
+                    draftAllowHttp = false
+                    onClearSubsonicConfig()
+                }
+            }
+        }
+
+        if (state.subsonicStatusMessage.isNotBlank()) {
+            Text(
+                state.subsonicStatusMessage,
+                color = if (state.subsonicStatusOk) Color(0xFF76F7B4) else Color(0xFFFF8A8A),
+                fontFamily = InterFontFamily,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
 }
 
 @Composable
