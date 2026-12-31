@@ -3,10 +3,18 @@ package com.mochy.android.ui.screens
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,28 +52,42 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import com.mochy.android.R
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
@@ -101,11 +123,91 @@ internal fun ArtistPageScreen(
     onOpenRelatedArtist: (ArtistSummary) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val baseHeroHeight = 400.dp
+    val baseHeroHeightPx = with(density) { baseHeroHeight.toPx() }
+    val maxPullPx = with(density) { 220.dp.toPx() }
+    val collapseRangePx = with(density) { 290.dp.toPx() }
+
+    val pullOffsetAnim = remember { Animatable(0f) }
+    var rawPullPx by remember { mutableFloatStateOf(0f) }
+
+    val elasticNestedScroll = remember(listState, maxPullPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < 0f && rawPullPx > 0f) {
+                    val consumedY = available.y.coerceAtLeast(-rawPullPx)
+                    rawPullPx = (rawPullPx + consumedY).coerceAtLeast(0f)
+                    val damped = computeHeroRubberBandPx(rawPullPx, maxPullPx)
+                    scope.launch { pullOffsetAnim.snapTo(damped) }
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (
+                    source == NestedScrollSource.UserInput &&
+                    available.y > 0f &&
+                    listState.firstVisibleItemIndex == 0 &&
+                    listState.firstVisibleItemScrollOffset == 0
+                ) {
+                    rawPullPx = (rawPullPx + available.y).coerceAtMost(maxPullPx * 5f)
+                    val damped = computeHeroRubberBandPx(rawPullPx, maxPullPx)
+                    scope.launch { pullOffsetAnim.snapTo(damped) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (rawPullPx > 0f || pullOffsetAnim.value > 0f) {
+                    rawPullPx = 0f
+                    pullOffsetAnim.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = 0.86f,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    )
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (rawPullPx > 0f || pullOffsetAnim.value > 0f) {
+                    rawPullPx = 0f
+                    pullOffsetAnim.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = 0.86f,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    )
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
     val collapseFraction by remember {
         derivedStateOf {
-            if (listState.firstVisibleItemIndex > 0) 1f
-            else (listState.firstVisibleItemScrollOffset / 340f).coerceIn(0f, 1f)
+            computeHeroCollapseProgress(
+                firstItemIndex = listState.firstVisibleItemIndex,
+                firstItemScrollOffsetPx = listState.firstVisibleItemScrollOffset,
+                heroCollapseRangePx = collapseRangePx,
+            )
+        }
+    }
+    val topTitleAlpha by remember {
+        derivedStateOf {
+            ((collapseFraction - 0.55f) / 0.40f).coerceIn(0f, 1f)
         }
     }
     var showAllSongs by remember(artistPage?.browseId) { mutableStateOf(false) }
@@ -114,9 +216,15 @@ internal fun ArtistPageScreen(
 
     val displayName = artistPage?.name?.takeIf { it.isNotBlank() } ?: fallbackName.ifBlank { "Artist" }
     val heroUrl = artistPage?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: fallbackArtUrl
-    val heroBmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(heroUrl, 900), heroUrl) {
-        if (value == null && heroUrl.isNotBlank()) value = ArtworkLoader.load(heroUrl, maxDimPx = 900)
+    val fallbackBmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(fallbackArtUrl, 320), fallbackArtUrl) {
+        if (value == null && fallbackArtUrl.isNotBlank() && fallbackArtUrl != heroUrl) {
+            value = ArtworkLoader.load(fallbackArtUrl, maxDimPx = 320)
+        }
     }
+    val heroBmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(heroUrl, 1440), heroUrl) {
+        if (value == null && heroUrl.isNotBlank()) value = ArtworkLoader.load(heroUrl, maxDimPx = 1440)
+    }
+    val displayedHeroBmp = heroBmp ?: fallbackBmp
 
     val shareArtist: () -> Unit = {
         val bid = artistPage?.browseId.orEmpty()
@@ -194,59 +302,124 @@ internal fun ArtistPageScreen(
                     page.appearsOn.isNotEmpty() || page.playlists.isNotEmpty() ||
                     page.relatedArtists.isNotEmpty()
 
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = bottomPad + 24.dp),
-                ) {
-                    // Full-bleed Apple Music-style Hero: portrait crop, seamless scrim, centered name & [i] [▶] [★] row.
-                    item(key = "hero") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(430.dp),
-                        ) {
-                            if (heroBmp != null) {
-                                Image(
-                                    bitmap = heroBmp!!.asImageBitmap(),
-                                    contentDescription = displayName,
-                                    contentScale = ContentScale.Crop,
-                                    alignment = Alignment.TopCenter,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color(0xFF171A26)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_mochy_mark),
-                                        contentDescription = null,
-                                        tint = Color.White.copy(alpha = 0.20f),
-                                        modifier = Modifier.size(96.dp),
-                                    )
-                                }
+                // Elastic hero backdrop layer: expands downward on pull-down, glides up with parallax on scroll.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .layout { measurable, constraints ->
+                            val targetHeight = (baseHeroHeightPx + pullOffsetAnim.value).roundToInt()
+                                .coerceAtLeast(1)
+                            val placeable = measurable.measure(
+                                constraints.copy(minHeight = targetHeight, maxHeight = targetHeight),
+                            )
+                            layout(placeable.width, placeable.height) {
+                                placeable.placeRelative(0, 0)
                             }
+                        }
+                        .graphicsLayer {
+                            val scrollParallax = computeHeroParallaxTranslationPx(
+                                firstItemIndex = listState.firstVisibleItemIndex,
+                                firstItemScrollOffsetPx = listState.firstVisibleItemScrollOffset,
+                                parallaxFactor = 0.48f,
+                            )
+                            val offscreen = listState.firstVisibleItemIndex > 0
+                            val pullFraction = if (maxPullPx > 0f) (pullOffsetAnim.value / maxPullPx).coerceIn(0f, 1f) else 0f
+                            val scale = 1f + pullFraction * 0.06f
+                            translationY = if (offscreen) -baseHeroHeightPx else -scrollParallax
+                            scaleX = scale
+                            scaleY = scale
+                            transformOrigin = TransformOrigin(0.5f, 0f)
+                            alpha = if (offscreen) 0f else (1f - collapseFraction * 0.72f).coerceIn(0f, 1f)
+                        },
+                ) {
+                    Crossfade(
+                        targetState = displayedHeroBmp,
+                        animationSpec = tween(durationMillis = 250),
+                        label = "hero_banner_fade",
+                        modifier = Modifier.fillMaxSize(),
+                    ) { bmp ->
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = displayName,
+                                contentScale = ContentScale.Crop,
+                                alignment = BiasAlignment(0f, -0.35f),
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            0.0f to Color(0x550B0D14),
-                                            0.36f to Color(0x140B0D14),
-                                            0.62f to Color(0x880B0D14),
-                                            0.84f to Color(0xDD0B0D14),
-                                            1.0f to Color(0xFF0B0D14),
-                                        ),
-                                    ),
-                            )
+                                    .background(Color(0xFF171A26)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_mochy_mark),
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.20f),
+                                    modifier = Modifier.size(96.dp),
+                                )
+                            }
+                        }
+                    }
+                    // Adaptive scrim stays seamless into the page background throughout stretch and scroll.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0.0f to Color(0x520B0D14),
+                                    0.32f to Color(0x100B0D14),
+                                    0.58f to Color(0x700B0D14),
+                                    0.82f to Color(0xDA0B0D14),
+                                    1.0f to Color(0xFF0B0D14),
+                                ),
+                            ),
+                    )
+                }
+
+                // Opaque lower surface starting cleanly below the hero so scrolled content never bleeds over artwork.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val scrollOffset = if (listState.firstVisibleItemIndex > 0) baseHeroHeightPx
+                            else listState.firstVisibleItemScrollOffset.toFloat()
+                            translationY = (baseHeroHeightPx + pullOffsetAnim.value - scrollOffset).coerceAtLeast(0f)
+                        }
+                        .background(Color(0xFF0B0D14)),
+                )
+
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(elasticNestedScroll)
+                        .graphicsLayer {
+                            translationY = pullOffsetAnim.value
+                        },
+                    contentPadding = PaddingValues(bottom = bottomPad + 24.dp),
+                ) {
+                    // Full-bleed hero header: natural banner framing, seamless scrim, centered name & [i] [▶] [★] row.
+                    item(key = "hero") {
+                        val infoInteraction = remember { MutableInteractionSource() }
+                        val playInteraction = remember { MutableInteractionSource() }
+                        val followInteraction = remember { MutableInteractionSource() }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(baseHeroHeight),
+                        ) {
                             Column(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .fillMaxWidth()
-                                    .padding(horizontal = 24.dp, vertical = 18.dp),
+                                    .padding(horizontal = 24.dp, vertical = 18.dp)
+                                    .graphicsLayer {
+                                        alpha = (1f - collapseFraction * 1.15f).coerceIn(0f, 1f)
+                                        translationY = -collapseFraction * 18f
+                                    },
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
@@ -269,10 +442,14 @@ internal fun ArtistPageScreen(
                                     Box(
                                         modifier = Modifier
                                             .size(46.dp)
+                                            .pressScale(infoInteraction)
                                             .clip(CircleShape)
                                             .background(Color.White.copy(alpha = 0.16f))
                                             .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
-                                            .clickable { showInfoSheet = true },
+                                            .clickable(
+                                                interactionSource = infoInteraction,
+                                                indication = null,
+                                            ) { showInfoSheet = true },
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
@@ -286,10 +463,15 @@ internal fun ArtistPageScreen(
                                     Box(
                                         modifier = Modifier
                                             .size(62.dp)
+                                            .pressScale(playInteraction, pressedScale = 0.94f)
                                             .graphicsLayer { alpha = if (songs.isNotEmpty()) 1f else 0.45f }
                                             .clip(CircleShape)
                                             .background(Color.White)
-                                            .clickable(enabled = songs.isNotEmpty()) { onPlayTopSongs(0) },
+                                            .clickable(
+                                                interactionSource = playInteraction,
+                                                indication = null,
+                                                enabled = songs.isNotEmpty(),
+                                            ) { onPlayTopSongs(0) },
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
@@ -302,10 +484,15 @@ internal fun ArtistPageScreen(
                                     Box(
                                         modifier = Modifier
                                             .size(46.dp)
+                                            .pressScale(followInteraction)
                                             .clip(CircleShape)
                                             .background(if (isFollowed) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.16f))
                                             .border(1.dp, Color.White.copy(alpha = if (isFollowed) 0.72f else 0.26f), CircleShape)
-                                            .clickable(onClick = onToggleFollow),
+                                            .clickable(
+                                                interactionSource = followInteraction,
+                                                indication = null,
+                                                onClick = onToggleFollow,
+                                            ),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
@@ -494,45 +681,60 @@ internal fun ArtistPageScreen(
         }
 
         // Floating frosted top controls: [←] left, [Share] [...] right; transitions smoothly into pinned bar on scroll.
-        Row(
+        val titleOffsetPx = with(density) { 8.dp.toPx() }
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF0B0D14).copy(alpha = collapseFraction * 0.92f))
-                .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .background(Color(0xFF0B0D14).copy(alpha = collapseFraction * 0.92f)),
         ) {
-            FrostedCircleIconButton(
-                iconRes = R.drawable.ic_back,
-                contentDescription = "Back",
-                onClick = onBack,
-            )
-            Spacer(Modifier.width(12.dp))
-            Text(
-                text = displayName,
-                color = Color.White,
-                fontFamily = InterFontFamily,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .graphicsLayer { alpha = collapseFraction },
-            )
-            if (artistPage != null) {
-                FrostedCircleTextButton(
-                    label = "↗",
-                    contentDescription = "Share Artist",
-                    onClick = shareArtist,
-                )
-                Spacer(Modifier.width(8.dp))
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 FrostedCircleIconButton(
-                    iconRes = R.drawable.ic_more,
-                    contentDescription = "More",
-                    onClick = { showMoreSheet = true },
+                    iconRes = R.drawable.ic_back,
+                    contentDescription = "Back",
+                    onClick = onBack,
                 )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = displayName,
+                    color = Color.White,
+                    fontFamily = InterFontFamily,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .graphicsLayer {
+                            alpha = topTitleAlpha
+                            translationY = (1f - topTitleAlpha) * titleOffsetPx
+                        },
+                )
+                if (artistPage != null) {
+                    FrostedCircleIconButton(
+                        iconRes = R.drawable.ic_share,
+                        contentDescription = "Share Artist",
+                        onClick = shareArtist,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    FrostedCircleIconButton(
+                        iconRes = R.drawable.ic_more,
+                        contentDescription = "More",
+                        onClick = { showMoreSheet = true },
+                    )
+                }
             }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = collapseFraction * 0.12f)),
+            )
         }
     }
 
@@ -600,16 +802,8 @@ internal fun ArtistPageScreen(
                         showMoreSheet = false; onToggleFollow()
                     }
                     HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showMoreSheet = false; shareArtist() }
-                            .padding(horizontal = 14.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("↗", color = Color.White.copy(alpha = 0.90f), fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(18.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Text("Share Artist", color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    ArtistSheetRow(R.drawable.ic_share, "Share Artist") {
+                        showMoreSheet = false; shareArtist()
                     }
                 }
             }
@@ -732,30 +926,6 @@ private fun FrostedCircleIconButton(
 }
 
 @Composable
-private fun FrostedCircleTextButton(
-    label: String,
-    contentDescription: String,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.46f))
-            .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = Color.White,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.Bold,
-        )
-    }
-}
-
-@Composable
 private fun ArtistSheetRow(@DrawableRes iconRes: Int, label: String, onClick: () -> Unit) {
     Row(
         modifier = Modifier
@@ -803,11 +973,53 @@ private fun ChevronSectionHeader(
     }
 }
 
+internal fun computeHeroRubberBandPx(rawPullPx: Float, maxPullPx: Float): Float {
+    if (rawPullPx <= 0f || maxPullPx <= 0f) return 0f
+    val resistance = 0.55f
+    return (maxPullPx * (1f - (1f / (1f + (rawPullPx * resistance / maxPullPx))))).coerceIn(0f, maxPullPx)
+}
+
+internal fun computeHeroCollapseProgress(
+    firstItemIndex: Int,
+    firstItemScrollOffsetPx: Int,
+    heroCollapseRangePx: Float,
+): Float {
+    if (firstItemIndex > 0) return 1f
+    if (heroCollapseRangePx <= 0f) return 1f
+    return (firstItemScrollOffsetPx.coerceAtLeast(0) / heroCollapseRangePx).coerceIn(0f, 1f)
+}
+
+internal fun computeHeroParallaxTranslationPx(
+    firstItemIndex: Int,
+    firstItemScrollOffsetPx: Int,
+    parallaxFactor: Float = 0.48f,
+): Float {
+    if (firstItemIndex > 0) return 0f
+    return firstItemScrollOffsetPx.coerceAtLeast(0) * parallaxFactor
+}
+
+private fun Modifier.pressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.95f,
+): Modifier = composed {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "press_scale",
+    )
+    graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}
+
 @Composable
 private fun LatestReleaseCard(
     release: ArtistRelease,
     onClick: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(release.thumbnailUrl, 320), release.thumbnailUrl) {
         if (value == null && release.thumbnailUrl.isNotEmpty()) value = ArtworkLoader.load(release.thumbnailUrl, maxDimPx = 320)
     }
@@ -815,10 +1027,11 @@ private fun LatestReleaseCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 6.dp)
+            .pressScale(interactionSource, pressedScale = 0.97f)
             .clip(RoundedCornerShape(16.dp))
             .background(Color.White.copy(alpha = 0.08f))
             .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

@@ -48,6 +48,14 @@ import com.mochy.android.playback.RepeatModeState
 import com.mochy.android.playback.selectHttpTransportLabel
 import com.mochy.android.playback.shouldActivateHttpEngine
 import com.mochy.android.playback.shouldUseHttpEngine
+import com.mochy.android.online.SearchCategory
+import com.mochy.android.online.ResolvedVideoFormat
+import com.mochy.android.online.VideoStreamSelector
+import com.mochy.android.ui.SearchCacheKey
+import com.mochy.android.ui.isSearchResponseCurrent
+import com.mochy.android.ui.screens.computeHeroCollapseProgress
+import com.mochy.android.ui.screens.computeHeroParallaxTranslationPx
+import com.mochy.android.ui.screens.computeHeroRubberBandPx
 import com.mochy.android.playback.StepNextResult
 import com.mochy.android.playback.StepPreviousResult
 import com.mochy.android.ui.shouldBlockFadedControlsInput
@@ -2935,5 +2943,698 @@ class ParityFixesTest {
             "HttpEngine(h2,quic)",
             selectHttpTransportLabel(sdkInt = 36, sExtensionVersion = 24, classAvailable = true),
         )
+    }
+
+    @Test
+    fun artistHeroBannerPreservesNaturalAspectRatioOverSquareCrop() {
+        val wideUrl = "https://lh3.googleusercontent.com/banner=w2880-h1200-p-l90-rj"
+        val scaled = YouTubeMusicClient.upscaleArtistBannerUrl(wideUrl, naturalWidth = 2880, naturalHeight = 1200, maxWidth = 1600)
+        assertEquals("https://lh3.googleusercontent.com/banner=w1600-h666-p-l90-rj", scaled)
+
+        val midRes = "https://lh3.googleusercontent.com/weeknd=w1500-h625-p-l90-rj"
+        assertEquals(midRes, YouTubeMusicClient.upscaleArtistBannerUrl(midRes, naturalWidth = 1500, naturalHeight = 625, maxWidth = 1600))
+
+        // parseArtistPage must prefer header banner aspect ratio instead of forcing 1080x1080.
+        val json = """
+            {
+              "header": {
+                "musicImmersiveHeaderRenderer": {
+                  "title": { "runs": [ { "text": "Sabrina Carpenter" } ] },
+                  "thumbnail": {
+                    "musicThumbnailRenderer": {
+                      "thumbnail": {
+                        "thumbnails": [
+                          { "url": "https://lh3.googleusercontent.com/sc=w540-h225-p-l90-rj", "width": 540, "height": 225 },
+                          { "url": "https://lh3.googleusercontent.com/sc=w2880-h1200-p-l90-rj", "width": 2880, "height": 1200 }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "contents": {}
+            }
+        """.trimIndent()
+        val page = YouTubeMusicClient.parseArtistPage("UCz51ZodJbYUNfkdPHOjJKKw", json)
+        assertNotNull(page)
+        assertEquals("https://lh3.googleusercontent.com/sc=w1600-h666-p-l90-rj", page!!.thumbnailUrl)
+        assertFalse(page.thumbnailUrl.contains("w1080-h1080"))
+    }
+
+    @Test
+    fun heroRubberBandAndCollapseMathAreMonotonicAndBounded() {
+        assertEquals(0f, computeHeroRubberBandPx(-40f, 220f), 0.0001f)
+        assertEquals(0f, computeHeroRubberBandPx(0f, 220f), 0.0001f)
+        val p1 = computeHeroRubberBandPx(60f, 220f)
+        val p2 = computeHeroRubberBandPx(220f, 220f)
+        val p3 = computeHeroRubberBandPx(2000f, 220f)
+        assertTrue(p1 > 0f && p2 > p1 && p3 > p2)
+        assertTrue(p3 < 220f)
+
+        assertEquals(0f, computeHeroCollapseProgress(0, -10, 290f), 0.0001f)
+        assertEquals(0f, computeHeroCollapseProgress(0, 0, 290f), 0.0001f)
+        assertEquals(0.5f, computeHeroCollapseProgress(0, 145, 290f), 0.001f)
+        assertEquals(1f, computeHeroCollapseProgress(0, 900, 290f), 0.0001f)
+        assertEquals(1f, computeHeroCollapseProgress(1, 0, 290f), 0.0001f)
+
+        assertEquals(48f, computeHeroParallaxTranslationPx(0, 100, 0.48f), 0.001f)
+        assertEquals(0f, computeHeroParallaxTranslationPx(1, 100, 0.48f), 0.001f)
+    }
+
+    @Test
+    fun searchParsersHandleAlbumsPlaylistsAnd16x9VideosWithoutSourceLabels() {
+        val albumsJson = """
+            {
+              "contents": {
+                "musicShelfRenderer": {
+                  "contents": [
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_ZtL0VBWjW1F" } },
+                        "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [ { "url": "https://lh3.googleusercontent.com/thu=w544-h544-l90-rj", "width": 544 } ] } } },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Thursday" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Album • The Weeknd • 2011" } ] } } }
+                        ]
+                      }
+                    },
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_single1" } },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Hong Kong" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Single • The Weeknd • 2026" } ] } } }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val albums = YouTubeMusicClient.parseSearchAlbums(albumsJson)
+        assertEquals(2, albums.size)
+        assertEquals("MPREb_ZtL0VBWjW1F", albums[0].browseId)
+        assertEquals("2011", albums[0].year)
+        assertFalse(albums[0].isSingle)
+        assertTrue(albums[1].isSingle)
+
+        val playlistsJson = """
+            {
+              "contents": {
+                "musicShelfRenderer": {
+                  "contents": [
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDCLAK5uy_abc" } },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Presenting The Weeknd" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "YouTube Music • 54 songs" } ] } } }
+                        ]
+                      }
+                    },
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "PLxyz123" } },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Late Night Mix" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Fan Curator • 2.5K views" } ] } } }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val playlists = YouTubeMusicClient.parseSearchPlaylists(playlistsJson)
+        assertEquals(2, playlists.size)
+        assertEquals("VLRDCLAK5uy_abc", playlists[0].playlistId)
+        assertEquals("54 songs", playlists[0].subtitle)
+        assertFalse(playlists[0].subtitle.contains("YouTube Music", ignoreCase = true))
+        assertEquals("PLxyz123", playlists[1].playlistId)
+
+        val videoThumbUrl = "https://i.ytimg.com/vi/ZGDGdRIxvd0/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=abc"
+        val videosJson = """
+            {
+              "contents": {
+                "musicShelfRenderer": {
+                  "contents": [
+                    {
+                      "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "ZGDGdRIxvd0" },
+                        "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [ { "url": "$videoThumbUrl", "width": 400, "height": 225 } ] } } },
+                        "overlay": {
+                          "musicItemThumbnailOverlayRenderer": {
+                            "content": {
+                              "musicPlayButtonRenderer": {
+                                "playNavigationEndpoint": {
+                                  "watchEndpoint": {
+                                    "videoId": "ZGDGdRIxvd0",
+                                    "watchEndpointMusicSupportedConfigs": { "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" } }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "flexColumns": [
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Lost in the Fire (Official Video)" } ] } } },
+                          { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Gesaffelstein & The Weeknd • YouTube Music • 273M views • 3:20" } ] } } }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val videos = YouTubeMusicClient.parseSearchVideos(videosJson)
+        assertEquals(1, videos.size)
+        assertTrue(videos[0].preferVideo)
+        assertEquals("MUSIC_VIDEO_TYPE_OMV", videos[0].musicVideoType)
+        assertEquals(videoThumbUrl, videos[0].artUrl)
+        assertEquals(200_000L, videos[0].durationMs)
+        assertFalse(videos[0].artist.contains("YouTube Music", ignoreCase = true))
+    }
+
+    @Test
+    fun searchCategoryCacheKeyAndStaleRejectionWorkCorrectly() {
+        val k1 = SearchCacheKey.of("  The Weeknd ", SearchCategory.ALBUMS)
+        val k2 = SearchCacheKey.of("the weeknd", SearchCategory.ALBUMS)
+        val k3 = SearchCacheKey.of("the weeknd", SearchCategory.PLAYLISTS)
+        assertEquals(k1, k2)
+        assertTrue(k1 != k3)
+
+        assertTrue(isSearchResponseCurrent(5L, 5L, "the weeknd", "The Weeknd", SearchCategory.ALBUMS, SearchCategory.ALBUMS))
+        assertFalse(isSearchResponseCurrent(6L, 5L, "the weeknd", "the weeknd", SearchCategory.ALBUMS, SearchCategory.ALBUMS))
+        assertFalse(isSearchResponseCurrent(5L, 5L, "ed sheeran", "the weeknd", SearchCategory.ALBUMS, SearchCategory.ALBUMS))
+        assertFalse(isSearchResponseCurrent(5L, 5L, "the weeknd", "the weeknd", SearchCategory.PLAYLISTS, SearchCategory.ALBUMS))
+    }
+
+    @Test
+    fun searchCategoryLabelsMatchExpectedOrder() {
+        assertEquals(
+            listOf("Top Results", "Songs", "Artists", "Albums", "Playlists", "Music Videos"),
+            SearchCategory.entries.map { it.label },
+        )
+    }
+
+    @Test
+    fun selectMaxVideoHeightCapsByNetworkAndNeverExceeds1080() {
+        assertEquals(1080, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 50_000))
+        assertEquals(1080, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 10_000))
+        assertEquals(720, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = false, isDataSaverEnabled = false, downstreamKbps = 50_000))
+        assertEquals(720, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 6_000))
+        assertEquals(480, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = true, downstreamKbps = 50_000))
+        assertEquals(480, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = false, isDataSaverEnabled = false, downstreamKbps = 1_500))
+    }
+
+    @Test
+    fun selectBestVideoFormatPrefersSafeCodecWithinCapAndFallsBack() {
+        val formats = listOf(
+            ResolvedVideoFormat("u1080av1", 399, 1920, 1080, 24, 2_100_000, "video/mp4", "av01.0.08M.08", "IOS", "ua"),
+            ResolvedVideoFormat("u1080h264", 137, 1920, 1080, 24, 4_300_000, "video/mp4", "avc1.640028", "IOS", "ua"),
+            ResolvedVideoFormat("u720h264", 136, 1280, 720, 24, 1_500_000, "video/mp4", "avc1.4D401F", "IOS", "ua"),
+            ResolvedVideoFormat("u360h264", 134, 640, 360, 24, 600_000, "video/mp4", "avc1.4D401E", "IOS", "ua"),
+        )
+        // Prefer H.264 over AV1 at 1080p cap.
+        val pick1080 = VideoStreamSelector.selectBestVideoFormat(formats, maxHeight = 1080) { true }
+        assertEquals(137, pick1080?.itag)
+        // Respect 720p cap cleanly.
+        val pick720 = VideoStreamSelector.selectBestVideoFormat(formats, maxHeight = 720) { true }
+        assertEquals(136, pick720?.itag)
+        // Skip unsupported AV1 cleanly.
+        val onlyAv1And360 = listOf(formats[0], formats[3])
+        val safePick = VideoStreamSelector.selectBestVideoFormat(onlyAv1And360, maxHeight = 1080) { !it.startsWith("av01") }
+        assertEquals(134, safePick?.itag)
+    }
+
+    @Test
+    fun preloadTargetSelectorSkipsPreferVideoTracks() {
+        val videoTrack = Track(
+            id = 10L,
+            uriString = "",
+            title = "Starboy (Official Video)",
+            artist = "The Weeknd",
+            album = "",
+            durationMs = 273_000L,
+            mimeType = "audio/webm",
+            sizeBytes = 0L,
+            ytVideoId = "34Na4j8AVgA",
+            isOnline = true,
+            preferVideo = true,
+        )
+        val picked = com.mochy.android.playback.PreloadTargetSelector.selectNextTarget(
+            repeatMode = com.mochy.android.playback.RepeatModeState.OFF,
+            currentTrack = null,
+            queue = listOf(videoTrack),
+            queueIndex = -1,
+            automixEnabled = false,
+            automixTracks = emptyList(),
+        )
+        assertNull(picked)
+    }
+
+    @Test
+    fun buildQualityOptionsFiltersDedupesSortsAndIncludesAutoAndAudioOnly() {
+        val opts = com.mochy.android.online.VideoStreamSelector.buildQualityOptions(
+            listOf(360, 2160, 720, 1080, 720, 1440, 480, 99),
+        )
+        assertEquals(
+            listOf("Auto", "1080p", "720p", "480p", "360p", "Audio only"),
+            opts.map { it.label },
+        )
+        assertTrue(opts.first().isAuto)
+        assertTrue(opts.last().isAudioOnly)
+        assertEquals(listOf(1080, 720, 480, 360), opts.mapNotNull { it.height })
+    }
+
+    @Test
+    fun surfaceOwnershipGuardPreventsOldTextureFromClearingNewTexture() {
+        // Newer surface (token 2) attached before older surface (token 1) detached -> MUST NOT clear.
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldClearSurface(currentOwnerToken = 2, detachingToken = 1))
+        // Matching active owner -> safe to clear.
+        assertTrue(com.mochy.android.playback.VideoSurfaceOwnership.shouldClearSurface(currentOwnerToken = 2, detachingToken = 2))
+        // Zero / unowned tokens never clear.
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldClearSurface(currentOwnerToken = 0, detachingToken = 0))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldClearSurface(currentOwnerToken = 0, detachingToken = 1))
+    }
+
+    @Test
+    fun videoScrubberMathClampsFractionSeekAndRemainingSafely() {
+        assertEquals(0f, com.mochy.android.ui.components.VideoScrubberMath.computeFraction(5_000L, 0L), 0.0001f)
+        assertEquals(0f, com.mochy.android.ui.components.VideoScrubberMath.computeFraction(-100L, 10_000L), 0.0001f)
+        assertEquals(1f, com.mochy.android.ui.components.VideoScrubberMath.computeFraction(15_000L, 10_000L), 0.0001f)
+        assertEquals(0.5f, com.mochy.android.ui.components.VideoScrubberMath.computeFraction(5_000L, 10_000L), 0.0001f)
+
+        assertEquals(0L, com.mochy.android.ui.components.VideoScrubberMath.clampSeekTargetMs(Float.NaN, 10_000L))
+        assertEquals(0L, com.mochy.android.ui.components.VideoScrubberMath.clampSeekTargetMs(-0.2f, 10_000L))
+        assertEquals(10_000L, com.mochy.android.ui.components.VideoScrubberMath.clampSeekTargetMs(1.4f, 10_000L))
+        assertEquals(0L, com.mochy.android.ui.components.VideoScrubberMath.clampSeekTargetMs(0.5f, 0L))
+
+        assertEquals("0:00", com.mochy.android.ui.components.VideoScrubberMath.formatTimestamp(-500L))
+        assertEquals("0:54", com.mochy.android.ui.components.VideoScrubberMath.formatTimestamp(54_000L))
+        assertEquals("1:02:05", com.mochy.android.ui.components.VideoScrubberMath.formatTimestamp(3_725_000L))
+        assertEquals("-0:00", com.mochy.android.ui.components.VideoScrubberMath.formatRemaining(50_000L, 0L))
+        assertEquals("-0:00", com.mochy.android.ui.components.VideoScrubberMath.formatRemaining(60_000L, 50_000L))
+        assertEquals("-2:48", com.mochy.android.ui.components.VideoScrubberMath.formatRemaining(54_000L, 222_000L))
+    }
+
+    @Test
+    fun videoQualityBadgeAndSurfaceReadinessPreserveContinuity() {
+        assertEquals("Auto • 720p", com.mochy.android.playback.VideoSurfaceOwnership.formatResolutionBadge(isAuto = true, resolutionLabel = "720p"))
+        assertEquals("1080p", com.mochy.android.playback.VideoSurfaceOwnership.formatResolutionBadge(isAuto = false, resolutionLabel = "1080p"))
+        assertEquals("Auto", com.mochy.android.playback.VideoSurfaceOwnership.formatResolutionBadge(isAuto = true, resolutionLabel = ""))
+
+        val vState = com.mochy.android.playback.VideoPlaybackState(
+            isVideoActive = true,
+            activeTrackId = 42L,
+            activeSurfaceToken = 5,
+            renderedSurfaceToken = 4,
+            resolutionLabel = "720p",
+            aspectRatio = 16f / 9f,
+            isFullscreen = true,
+        )
+        // New surface token 5 has NOT yet rendered a frame (only token 4 did) -> keeps cover visible!
+        assertFalse(vState.isSurfaceReady(5))
+        assertFalse(vState.isSurfaceReady(4))
+        assertTrue(vState.copy(renderedSurfaceToken = 5).isSurfaceReady(5))
+        // Toggling fullscreen keeps aspectRatio & resolutionLabel intact.
+        val returned = vState.copy(isFullscreen = false)
+        assertEquals("720p", returned.resolutionLabel)
+        assertEquals(16f / 9f, returned.aspectRatio, 0.0001f)
+    }
+
+    @Test
+    fun videoFormatBundleExpiryRespectsExpireParamAndSafetyMargin() {
+        val sampleVideo = com.mochy.android.online.ResolvedVideoFormat(
+            url = "https://example.invalid/videoplayback?itag=136&expire=2000",
+            itag = 136,
+            width = 1280,
+            height = 720,
+            fps = 24,
+            bitrateBps = 1_500_000,
+            mimeType = "video/mp4",
+            codecs = "avc1.4D401F",
+            client = "IOS",
+            userAgent = "ua",
+        )
+        val sampleAudio = com.mochy.android.online.ResolvedStream(
+            url = "https://example.invalid/videoplayback?itag=251&expire=2100",
+            mimeType = "audio/webm",
+            bitrateBps = 133_000,
+            userAgent = "ua",
+            durationMs = 200_000L,
+            itag = 251,
+            client = "VISIONOS",
+        )
+        val bundle = com.mochy.android.online.CachedVideoFormatBundle(
+            videoId = "abc123",
+            client = "IOS",
+            videos = listOf(sampleVideo),
+            activeAudio = sampleAudio,
+            availableHeights = listOf(1080, 720, 480),
+            resolvedAtMs = 1_000L,
+        )
+        assertEquals(2000L, com.mochy.android.online.VideoStreamSelector.extractUrlExpiryEpochSec(sampleVideo.url))
+        assertNull(com.mochy.android.online.VideoStreamSelector.extractUrlExpiryEpochSec("https://example.invalid/noexpiry"))
+        // 1880 -> 120s left (exact safety margin) => valid.
+        assertTrue(com.mochy.android.online.VideoStreamSelector.isBundleUnexpired(bundle, nowEpochSec = 1880L, nowMs = 60_000L))
+        // 1881 -> 119s left (< 120s safety margin) => expired.
+        assertFalse(com.mochy.android.online.VideoStreamSelector.isBundleUnexpired(bundle, nowEpochSec = 1881L, nowMs = 60_000L))
+        // Beyond maxAgeMs => expired even if expire= is far out.
+        assertFalse(
+            com.mochy.android.online.VideoStreamSelector.isBundleUnexpired(
+                bundle,
+                nowEpochSec = 1000L,
+                nowMs = 1_000L + com.mochy.android.online.VideoStreamSelector.MAX_BUNDLE_AGE_MS + 1L,
+            ),
+        )
+    }
+
+    @Test
+    fun videoControlsAutoHideRespectsAllBlockingStates() {
+        // Idle playing + visible => eligible to auto-hide.
+        assertTrue(
+            com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(
+                visible = true,
+                isPlaying = true,
+                isBuffering = false,
+                isScrubbing = false,
+                isQualitySheetOpen = false,
+                isSwitchingQuality = false,
+            ),
+        )
+        // Any blocking state keeps controls visible.
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(false, true, false, false, false, false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(true, false, false, false, false, false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(true, true, true, false, false, false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(true, true, false, true, false, false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(true, true, false, false, true, false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAutoHideVideoControls(true, true, false, false, false, true))
+    }
+
+    @Test
+    fun videoTapToggleAndHiddenOverlayGuardsWorkCleanly() {
+        assertTrue(com.mochy.android.playback.VideoSurfaceOwnership.nextTapToggleState(false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.nextTapToggleState(true))
+        assertTrue(com.mochy.android.playback.VideoSurfaceOwnership.shouldAcceptHiddenOverlayClick(true))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldAcceptHiddenOverlayClick(false))
+    }
+
+    @Test
+    fun videoRecoveryStateMachinePreservesVideoAndRejectsStaleGeneration() {
+        // Stale error from previous track (gen 1 while active is gen 2) -> IGNORE_STALE.
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.IGNORE_STALE,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 2L,
+                eventGeneration = 1L,
+                retryCount = 0,
+                maxRetries = 2,
+            ),
+        )
+        // Matching generation with retries remaining -> RETRY_VIDEO.
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.RETRY_VIDEO,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 2L,
+                eventGeneration = 2L,
+                retryCount = 0,
+                maxRetries = 2,
+            ),
+        )
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.RETRY_VIDEO,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 2L,
+                eventGeneration = 2L,
+                retryCount = 1,
+                maxRetries = 2,
+            ),
+        )
+        // Retries exhausted -> FALLBACK_AUDIO.
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.FALLBACK_AUDIO,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 2L,
+                eventGeneration = 2L,
+                retryCount = 2,
+                maxRetries = 2,
+            ),
+        )
+    }
+
+    @Test
+    fun shouldUseVideoSlotStaysTrueOnFrameZeroBeforeResolve() {
+        assertTrue(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseVideoSlot(preferVideo = true, userSelectedAudioOnly = false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseVideoSlot(preferVideo = true, userSelectedAudioOnly = true))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseVideoSlot(preferVideo = false, userSelectedAudioOnly = false))
+    }
+
+    @Test
+    fun isHlsManifestOrSegmentUrlAndParserWorkCleanly() {
+        assertTrue(
+            com.mochy.android.playback.VideoSurfaceOwnership.isHlsManifestOrSegmentUrl(
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/playlist/index.m3u8",
+            ),
+        )
+        assertTrue(
+            com.mochy.android.playback.VideoSurfaceOwnership.isHlsManifestOrSegmentUrl(
+                "https://rr2.googlevideo.com/videoplayback/seg.ts?id=1",
+            ),
+        )
+        assertFalse(
+            com.mochy.android.playback.VideoSurfaceOwnership.isHlsManifestOrSegmentUrl(
+                "https://rr2.googlevideo.com/videoplayback?itag=251&clen=4000000",
+            ),
+        )
+        val manifest = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+            https://example.invalid/360.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720
+            https://example.invalid/720.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080
+            https://example.invalid/1080.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160
+            https://example.invalid/2160.m3u8
+        """.trimIndent()
+        val (heights, aspect) = com.mochy.android.online.VideoStreamSelector.parseHlsMasterInfo(manifest)
+        assertEquals(listOf(1080, 720, 360), heights)
+        assertEquals(16f / 9f, aspect, 0.001f)
+    }
+
+    @Test
+    fun hlsFormatPillShowsRealAudioBitrateAndFallsBackWhenUnknown() {
+        val hlsWithBitrate = Track(
+            id = 20L,
+            uriString = "https://manifest.googlevideo.com/api/manifest/hls_variant/playlist.m3u8",
+            title = "Save Your Tears",
+            artist = "The Weeknd",
+            album = "",
+            durationMs = 249_000L,
+            mimeType = "audio/mp4",
+            bitrateBps = 129_492,
+            sizeBytes = 0L,
+            isOnline = true,
+            preferVideo = true,
+        )
+        assertEquals("AAC • 129 kbps", FormatBadge.formatAudioBadge(hlsWithBitrate))
+
+        val hlsUnknown = hlsWithBitrate.copy(bitrateBps = 0)
+        assertEquals("Online • AAC", FormatBadge.formatAudioBadge(hlsUnknown))
+
+        val normalOpus = hlsWithBitrate.copy(mimeType = "audio/webm", bitrateBps = 133_000, preferVideo = false)
+        assertEquals("OPUS • 133 kbps", FormatBadge.formatAudioBadge(normalOpus))
+    }
+
+    @Test
+    fun manualQualityPillNeverFlashesOldHeightDuringSegmentSwitch() {
+        // Explicit 1080p chosen while ExoPlayer is still rendering 720p -> stays "1080p"!
+        assertEquals(
+            "1080p",
+            com.mochy.android.playback.VideoSurfaceOwnership.formatPillLabel(
+                isAuto = false,
+                selectedHeight = 1080,
+                activeHeight = 720,
+                fallbackLabel = "720p",
+                isSwitching = false,
+                switchingTargetLabel = "",
+            ),
+        )
+        // Switching label takes priority while switching.
+        assertEquals(
+            "1080p",
+            com.mochy.android.playback.VideoSurfaceOwnership.formatPillLabel(
+                isAuto = false,
+                selectedHeight = 1080,
+                activeHeight = 720,
+                fallbackLabel = "720p",
+                isSwitching = true,
+                switchingTargetLabel = "1080p",
+            ),
+        )
+        // Auto mode displays live active segment height.
+        assertEquals(
+            "Auto • 720p",
+            com.mochy.android.playback.VideoSurfaceOwnership.formatPillLabel(
+                isAuto = true,
+                selectedHeight = null,
+                activeHeight = 720,
+                fallbackLabel = "144p",
+                isSwitching = false,
+                switchingTargetLabel = "",
+            ),
+        )
+    }
+
+    @Test
+    fun hlsAudioBitrateParserExtractsHighestSgoapRendition() {
+        val manifest = """
+            #EXTM3U
+            #EXT-X-MEDIA:URI="https://example.invalid/sgoap/clen%3D1519368%3Bdur%3D249.057%3Bitag%3D139/index.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="Default"
+            #EXT-X-MEDIA:URI="https://example.invalid/sgoap/clen%3D4029881%3Bdur%3D248.964%3Bitag%3D140/index.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default"
+        """.trimIndent()
+        val bps = com.mochy.android.online.VideoStreamSelector.parseHlsBestAudioBitrateBps(manifest)
+        // 4029881 * 8 / 248.964 ≈ 129492 bps (~129 kbps)
+        assertTrue(bps in 128_000..131_000)
+    }
+
+    @Test
+    fun revisitVideoTrackWithPopulatedUriAlwaysRoutesThroughVideoLauncher() {
+        val resolvedVideoA = Track(
+            id = 101L,
+            uriString = "https://manifest.googlevideo.com/api/manifest/hls_variant/playlist.m3u8",
+            title = "Hong Kong",
+            artist = "The Weeknd",
+            album = "",
+            durationMs = 240_000L,
+            mimeType = "audio/mp4",
+            bitrateBps = 129_000,
+            sizeBytes = 0L,
+            isOnline = true,
+            ytVideoId = "hX9S94XsySk",
+            preferVideo = true,
+            musicVideoType = "MUSIC_VIDEO_TYPE_OMV",
+        )
+        val resolvedAudioB = resolvedVideoA.copy(
+            id = 102L,
+            ytVideoId = "uPD0QOGTmMI",
+            title = "Die For You",
+            preferVideo = false,
+            mimeType = "audio/webm",
+            bitrateBps = 133_000,
+        )
+        // Even with non-empty uriString, Video A MUST re-enter the online video launcher on Previous/History/Queue.
+        assertTrue(com.mochy.android.ui.MochyViewModel.shouldRouteThroughOnlinePlayer(resolvedVideoA))
+        assertFalse(com.mochy.android.ui.MochyViewModel.shouldAttemptOfficialAudioSwap(resolvedVideoA))
+        assertTrue(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseVideoSlot(preferVideo = resolvedVideoA.preferVideo, userSelectedAudioOnly = false))
+        // Non-video audio track B with populated uriString keeps direct path & permits studio-audio swap when resolving.
+        assertFalse(com.mochy.android.ui.MochyViewModel.shouldRouteThroughOnlinePlayer(resolvedAudioB))
+        assertTrue(com.mochy.android.ui.MochyViewModel.shouldAttemptOfficialAudioSwap(resolvedAudioB))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseVideoSlot(preferVideo = resolvedAudioB.preferVideo, userSelectedAudioOnly = false))
+        // Unresolved audio track still routes through online launcher.
+        assertTrue(com.mochy.android.ui.MochyViewModel.shouldRouteThroughOnlinePlayer(resolvedAudioB.copy(uriString = "")))
+    }
+
+    @Test
+    fun revisitVideoGenerationTokenRejectsStaleCallbacks() {
+        // Sequence: Video A (gen 1) -> Track B (gen 2) -> Previous back to Video A (gen 3).
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.IGNORE_STALE,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 3L,
+                eventGeneration = 1L,
+                retryCount = 0,
+            ),
+        )
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.IGNORE_STALE,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 3L,
+                eventGeneration = 2L,
+                retryCount = 0,
+            ),
+        )
+        assertEquals(
+            com.mochy.android.playback.VideoRecoveryAction.RETRY_VIDEO,
+            com.mochy.android.playback.VideoSurfaceOwnership.decideVideoRecovery(
+                activeGeneration = 3L,
+                eventGeneration = 3L,
+                retryCount = 0,
+            ),
+        )
+    }
+
+    @Test
+    fun videoQualitySheetAutoLabelPrefersLiveHeightOverStale144p() {
+        assertEquals(
+            "720p",
+            com.mochy.android.playback.VideoSurfaceOwnership.resolveAutoSheetLabel(
+                activeHeight = 720,
+                fallbackLabel = "144p",
+            ),
+        )
+        assertEquals(
+            "1080p",
+            com.mochy.android.playback.VideoSurfaceOwnership.resolveAutoSheetLabel(
+                activeHeight = 1080,
+                fallbackLabel = "720p",
+            ),
+        )
+        assertEquals(
+            "720p",
+            com.mochy.android.playback.VideoSurfaceOwnership.resolveAutoSheetLabel(
+                activeHeight = 0,
+                fallbackLabel = "720p",
+            ),
+        )
+        assertEquals(
+            "",
+            com.mochy.android.playback.VideoSurfaceOwnership.resolveAutoSheetLabel(
+                activeHeight = 0,
+                fallbackLabel = "",
+            ),
+        )
+    }
+
+    @Test
+    fun videoQualityOptionsCapAt1080pAndPreloadSkipsVideoTracks() {
+        val opts = VideoStreamSelector.buildQualityOptions(listOf(2160, 1440, 1080, 720, 480, 360))
+        assertEquals(listOf("Auto", "1080p", "720p", "480p", "360p", "Audio only"), opts.map { it.label })
+
+        val videoNext = Track(
+            id = 201L,
+            uriString = "",
+            title = "Save Your Tears",
+            artist = "The Weeknd",
+            album = "",
+            durationMs = 249_000L,
+            mimeType = "",
+            bitrateBps = 0,
+            sizeBytes = 0L,
+            isOnline = true,
+            ytVideoId = "XXYlFuWEuKI",
+            preferVideo = true,
+        )
+        assertNull(
+            com.mochy.android.playback.PreloadTargetSelector.selectNextTarget(
+                repeatMode = RepeatModeState.OFF,
+                currentTrack = null,
+                queue = listOf(videoNext.copy(id = 200L, ytVideoId = "hX9S94XsySk"), videoNext),
+                queueIndex = 0,
+                automixEnabled = false,
+                automixTracks = emptyList(),
+            ),
+        )
+    }
+
+    @Test
+    fun directVideoStopPreventsAsyncMediaControllerClearRace() {
+        assertTrue(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseDirectVideoStop(preferVideo = true, hasDirectPlayer = true))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseDirectVideoStop(preferVideo = true, hasDirectPlayer = false))
+        assertFalse(com.mochy.android.playback.VideoSurfaceOwnership.shouldUseDirectVideoStop(preferVideo = false, hasDirectPlayer = true))
     }
 }

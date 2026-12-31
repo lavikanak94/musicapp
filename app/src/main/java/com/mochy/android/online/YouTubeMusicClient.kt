@@ -3,6 +3,8 @@ package com.mochy.android.online
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.Track
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -52,6 +54,23 @@ data class AccountProfile(
 data class AutomixPage(
     val tracks: List<Track> = emptyList(),
     val continuation: String = "",
+)
+
+enum class SearchCategory(val label: String) {
+    TOP_RESULTS("Top Results"),
+    SONGS("Songs"),
+    ARTISTS("Artists"),
+    ALBUMS("Albums"),
+    PLAYLISTS("Playlists"),
+    MUSIC_VIDEOS("Music Videos"),
+}
+
+data class SearchTabResults(
+    val songs: List<Track> = emptyList(),
+    val artists: List<ArtistSummary> = emptyList(),
+    val albums: List<ArtistRelease> = emptyList(),
+    val playlists: List<OnlinePlaylist> = emptyList(),
+    val videos: List<Track> = emptyList(),
 )
 
 data class ArtistSummary(
@@ -126,6 +145,11 @@ object YouTubeMusicClient {
     private const val NEGATIVE_CLIENT_TTL_MS = 10L * 60L * 1000L
     const val MUSIC_VIDEO_TYPE_ATV = "MUSIC_VIDEO_TYPE_ATV"
     private const val DEFAULT_SONGS_FILTER_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+    private const val DEFAULT_ARTISTS_FILTER_PARAMS = "EgWKAQIgAWoSEAUQAxAOEAQQCRAKEBUQEBAR"
+    private const val DEFAULT_ALBUMS_FILTER_PARAMS = "EgWKAQIYAWoSEAUQAxAOEAQQCRAKEBUQEBAR"
+    private const val DEFAULT_VIDEOS_FILTER_PARAMS = "EgWKAQIQAWoSEAUQAxAOEAQQCRAKEBUQEBAR"
+    private const val DEFAULT_FEATURED_PLAYLISTS_FILTER_PARAMS = "EgeKAQQoADgBahIQBRADEA4QBBAJEAoQFRAQEBE="
+    private const val DEFAULT_COMMUNITY_PLAYLISTS_FILTER_PARAMS = "EgeKAQQoAEABahIQBRADEA4QBBAJEAoQFRAQEBE="
     private const val OFFICIAL_AUDIO_CACHE_MAX = 64
     private val clientNegativeCacheUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val resolvedOfficialAudioCache = object : LinkedHashMap<String, Track>(OFFICIAL_AUDIO_CACHE_MAX, 0.75f, true) {
@@ -381,7 +405,7 @@ object YouTubeMusicClient {
                             out += ArtistSummary(
                                 browseId = bid,
                                 name = name,
-                                subtitle = joinRuns(card.optJSONObject("subtitle")),
+                                subtitle = FormatBadge.cleanDisplayLabel(joinRuns(card.optJSONObject("subtitle"))),
                                 thumbnailUrl = extractThumb(card.optJSONObject("thumbnail")),
                             )
                         }
@@ -396,7 +420,7 @@ object YouTubeMusicClient {
                             out += ArtistSummary(
                                 browseId = bid,
                                 name = name,
-                                subtitle = flexText(r, 1),
+                                subtitle = FormatBadge.cleanDisplayLabel(flexText(r, 1)),
                                 thumbnailUrl = extractThumb(r.optJSONObject("thumbnail")),
                             )
                         }
@@ -409,6 +433,284 @@ object YouTubeMusicClient {
         }
         walk(root)
         return out
+    }
+
+    fun parseSearchAlbums(json: String): List<ArtistRelease> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<ArtistRelease>()
+        val seen = mutableSetOf<String>()
+        val yearRegex = Regex("""\b(19|20)\d{2}\b""")
+        fun addAlbum(bid: String, title: String, rawSub: String, thumbObj: JSONObject?) {
+            if (!(bid.startsWith("MPRE") || bid.startsWith("OLAK"))) return
+            if (title.isBlank() || !seen.add(bid)) return
+            val cleanSub = FormatBadge.cleanDisplayLabel(rawSub)
+            val year = yearRegex.find(cleanSub)?.value.orEmpty()
+            val isSingle = cleanSub.startsWith("Single", ignoreCase = true) ||
+                cleanSub.startsWith("EP", ignoreCase = true)
+            out += ArtistRelease(
+                browseId = bid,
+                title = title.trim(),
+                year = year,
+                subtitle = cleanSub,
+                thumbnailUrl = extractThumb(thumbObj),
+                isSingle = isSingle,
+            )
+        }
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("musicCardShelfRenderer")?.let { card ->
+                        val nav = card.optJSONObject("title")
+                            ?.optJSONArray("runs")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("navigationEndpoint")
+                            ?: card.optJSONObject("onTap")
+                        val bid = nav?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                        addAlbum(
+                            bid = bid,
+                            title = joinRuns(card.optJSONObject("title")),
+                            rawSub = joinRuns(card.optJSONObject("subtitle")),
+                            thumbObj = card.optJSONObject("thumbnail"),
+                        )
+                    }
+                    value.optJSONObject("musicResponsiveListItemRenderer")?.let { r ->
+                        val bid = r.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId")
+                            .orEmpty()
+                        addAlbum(
+                            bid = bid,
+                            title = flexText(r, 0),
+                            rawSub = flexText(r, 1),
+                            thumbObj = r.optJSONObject("thumbnail"),
+                        )
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+            }
+        }
+        walk(root)
+        return out
+    }
+
+    fun parseSearchPlaylists(json: String): List<OnlinePlaylist> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<OnlinePlaylist>()
+        val seen = mutableSetOf<String>()
+        fun addPlaylist(bid: String, title: String, rawSub: String, thumbObj: JSONObject?) {
+            val isPlaylist = bid.startsWith("VL") || bid.startsWith("PL") || bid.startsWith("RDCLAK")
+            if (!isPlaylist || title.isBlank() || !seen.add(bid)) return
+            out += OnlinePlaylist(
+                playlistId = bid,
+                title = title.trim(),
+                subtitle = FormatBadge.cleanDisplayLabel(rawSub),
+                artUrl = extractThumb(thumbObj),
+            )
+        }
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("musicCardShelfRenderer")?.let { card ->
+                        val nav = card.optJSONObject("title")
+                            ?.optJSONArray("runs")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("navigationEndpoint")
+                            ?: card.optJSONObject("onTap")
+                        val bid = nav?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                        addPlaylist(
+                            bid = bid,
+                            title = joinRuns(card.optJSONObject("title")),
+                            rawSub = joinRuns(card.optJSONObject("subtitle")),
+                            thumbObj = card.optJSONObject("thumbnail"),
+                        )
+                    }
+                    value.optJSONObject("musicResponsiveListItemRenderer")?.let { r ->
+                        val bid = r.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId")
+                            .orEmpty()
+                        addPlaylist(
+                            bid = bid,
+                            title = flexText(r, 0),
+                            rawSub = flexText(r, 1),
+                            thumbObj = r.optJSONObject("thumbnail"),
+                        )
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+            }
+        }
+        walk(root)
+        return out
+    }
+
+    fun parseSearchVideos(json: String): List<Track> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<Track>()
+        val seen = mutableSetOf<String>()
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("musicResponsiveListItemRenderer")?.let { r ->
+                        val overlayWatch = r.optJSONObject("overlay")
+                            ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+                            ?.optJSONObject("content")
+                            ?.optJSONObject("musicPlayButtonRenderer")
+                            ?.optJSONObject("playNavigationEndpoint")
+                            ?.optJSONObject("watchEndpoint")
+                        val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty()
+                            .ifEmpty { overlayWatch?.optString("videoId").orEmpty() }
+                        val title = flexText(r, 0)
+                        if (vid.isNotEmpty() && title.isNotEmpty() && seen.add(vid)) {
+                            val meta = FormatBadge.cleanDisplayLabel(flexText(r, 1))
+                            val parts = meta.split(" • ").map { it.trim() }.filter { it.isNotEmpty() }
+                            val durationMs = parts.lastOrNull()?.let(::parseDurationMs) ?: 0L
+                            val nonDur = parts.filterNot {
+                                parseDurationMs(it) > 0L || it.equals("Video", ignoreCase = true) || it.equals("Song", ignoreCase = true)
+                            }
+                            val artist = nonDur.firstOrNull { !isPlayCountToken(it) }.orEmpty()
+                            val views = nonDur.firstOrNull { isPlayCountToken(it) }.orEmpty()
+                            val cols = r.optJSONArray("flexColumns")
+                            var artistBrowseId = ""
+                            if (cols != null) {
+                                for (ci in 1 until cols.length()) {
+                                    val runs = cols.optJSONObject(ci)
+                                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                                        ?.optJSONObject("text")
+                                        ?.optJSONArray("runs") ?: continue
+                                    for (ri in 0 until runs.length()) {
+                                        val bid = runs.optJSONObject(ri)
+                                            ?.optJSONObject("navigationEndpoint")
+                                            ?.optJSONObject("browseEndpoint")
+                                            ?.optString("browseId")
+                                            .orEmpty()
+                                        if (artistBrowseId.isEmpty() && bid.startsWith("UC")) artistBrowseId = bid
+                                    }
+                                }
+                            }
+                            val mvt = extractMusicVideoType(overlayWatch)
+                                .ifEmpty {
+                                    val firstRunWatch = cols?.optJSONObject(0)
+                                        ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                                        ?.optJSONObject("text")
+                                        ?.optJSONArray("runs")
+                                        ?.optJSONObject(0)
+                                        ?.optJSONObject("navigationEndpoint")
+                                        ?.optJSONObject("watchEndpoint")
+                                    extractMusicVideoType(firstRunWatch)
+                                }
+                            out += Track(
+                                id = stableOnlineTrackId(vid),
+                                uriString = "",
+                                title = title,
+                                artist = artist,
+                                album = views,
+                                durationMs = durationMs,
+                                mimeType = "audio/webm",
+                                sizeBytes = 0L,
+                                ytVideoId = vid,
+                                artUrl = extractRawVideoThumb(r.optJSONObject("thumbnail")),
+                                isOnline = true,
+                                artistBrowseId = artistBrowseId,
+                                musicVideoType = mvt,
+                                preferVideo = true,
+                            )
+                        }
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+            }
+        }
+        walk(root)
+        return out
+    }
+
+    @Volatile private var cachedAlbumsFilterParams: String = ""
+    @Volatile private var cachedVideosFilterParams: String = ""
+    @Volatile private var cachedFeaturedPlaylistsFilterParams: String = ""
+    @Volatile private var cachedCommunityPlaylistsFilterParams: String = ""
+
+    suspend fun searchByCategory(
+        query: String,
+        category: SearchCategory,
+        authHeaders: Map<String, String>,
+    ): SearchTabResults = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext SearchTabResults()
+        val onBehalfOf = authHeaders["X-Goog-PageId"].orEmpty()
+        fun fetchWithParams(params: String): String? = postJson(
+            "$ORIGIN/youtubei/v1/search?prettyPrint=false",
+            webRemixPayload(mapOf("query" to trimmed, "params" to params.replace("%3D", "=")), onBehalfOf),
+            authHeaders,
+        )
+        fun discoverChips(body: String?) {
+            if (body.isNullOrEmpty()) return
+            extractFilterParam(body, "songs").takeIf { it.isNotEmpty() }?.let { cachedSongsFilterParams = it }
+            extractFilterParam(body, "artists").takeIf { it.isNotEmpty() }?.let { cachedArtistsFilterParams = it }
+            extractFilterParam(body, "albums").takeIf { it.isNotEmpty() }?.let { cachedAlbumsFilterParams = it }
+            extractFilterParam(body, "videos").takeIf { it.isNotEmpty() }?.let { cachedVideosFilterParams = it }
+            extractFilterParam(body, "featured playlists").takeIf { it.isNotEmpty() }?.let { cachedFeaturedPlaylistsFilterParams = it }
+            extractFilterParam(body, "community playlists").takeIf { it.isNotEmpty() }?.let { cachedCommunityPlaylistsFilterParams = it }
+        }
+        when (category) {
+            SearchCategory.TOP_RESULTS -> {
+                val generalBody = postJson(
+                    "$ORIGIN/youtubei/v1/search?prettyPrint=false",
+                    webRemixPayload(mapOf("query" to trimmed), onBehalfOf),
+                    authHeaders,
+                )
+                discoverChips(generalBody)
+                val songsDef = coroutineScope {
+                    val s = async { searchSongs(trimmed, authHeaders) }
+                    val a = async { searchArtists(trimmed, authHeaders) }
+                    s.await() to a.await()
+                }
+                val albumsPreview = generalBody?.let(::parseSearchAlbums).orEmpty().take(10)
+                val playlistsPreview = generalBody?.let(::parseSearchPlaylists).orEmpty().take(10)
+                val videosPreview = generalBody?.let(::parseSearchVideos).orEmpty()
+                    .filter { it.musicVideoType.contains("OMV") || it.musicVideoType.contains("UGC") }
+                    .take(10)
+                SearchTabResults(
+                    songs = songsDef.first,
+                    artists = songsDef.second,
+                    albums = albumsPreview,
+                    playlists = playlistsPreview,
+                    videos = videosPreview,
+                )
+            }
+            SearchCategory.SONGS -> SearchTabResults(songs = searchSongs(trimmed, authHeaders))
+            SearchCategory.ARTISTS -> SearchTabResults(artists = searchArtists(trimmed, authHeaders))
+            SearchCategory.ALBUMS -> {
+                val prm = cachedAlbumsFilterParams.ifEmpty { DEFAULT_ALBUMS_FILTER_PARAMS }
+                val body = fetchWithParams(prm)
+                SearchTabResults(albums = body?.let(::parseSearchAlbums).orEmpty())
+            }
+            SearchCategory.PLAYLISTS -> {
+                val featPrm = cachedFeaturedPlaylistsFilterParams.ifEmpty { DEFAULT_FEATURED_PLAYLISTS_FILTER_PARAMS }
+                val commPrm = cachedCommunityPlaylistsFilterParams.ifEmpty { DEFAULT_COMMUNITY_PLAYLISTS_FILTER_PARAMS }
+                val (featBody, commBody) = coroutineScope {
+                    val f = async { fetchWithParams(featPrm) }
+                    val c = async { fetchWithParams(commPrm) }
+                    f.await() to c.await()
+                }
+                val merged = mutableListOf<OnlinePlaylist>()
+                val seen = mutableSetOf<String>()
+                for (p in featBody?.let(::parseSearchPlaylists).orEmpty()) if (seen.add(p.playlistId)) merged += p
+                for (p in commBody?.let(::parseSearchPlaylists).orEmpty()) if (seen.add(p.playlistId)) merged += p
+                SearchTabResults(playlists = merged)
+            }
+            SearchCategory.MUSIC_VIDEOS -> {
+                val prm = cachedVideosFilterParams.ifEmpty { DEFAULT_VIDEOS_FILTER_PARAMS }
+                val body = fetchWithParams(prm)
+                SearchTabResults(videos = body?.let(::parseSearchVideos).orEmpty())
+            }
+        }
     }
 
     fun parseArtistPage(browseId: String, json: String): OnlineArtistPage? {
@@ -453,10 +755,10 @@ object YouTubeMusicClient {
                 if (Regex("""^\d+(\.\d+)?[KMB]?$""", RegexOption.IGNORE_CASE).matches(s)) "$s subscribers" else s
             }
 
-        val rawThumb = extractThumb(header?.optJSONObject("thumbnail"))
-            .ifEmpty { extractThumb(header?.optJSONObject("foregroundThumbnail")) }
-            .ifEmpty { extractThumb(root.optJSONObject("microformat")?.optJSONObject("microformatDataRenderer")?.optJSONObject("thumbnail")) }
-        val heroThumb = upgradeArtistHeroUrl(rawThumb)
+        val heroThumb = extractHeroBanner(header?.optJSONObject("thumbnail"))
+            .ifEmpty { extractHeroBanner(header?.optJSONObject("foregroundThumbnail")) }
+            .ifEmpty { extractHeroBanner(root.optJSONObject("background")?.optJSONObject("musicThumbnailRenderer")) }
+            .ifEmpty { extractHeroBanner(root.optJSONObject("microformat")?.optJSONObject("microformatDataRenderer")?.optJSONObject("thumbnail")) }
 
         val playEp = header?.optJSONObject("playButton")
             ?.optJSONObject("buttonRenderer")
@@ -1771,6 +2073,29 @@ object YouTubeMusicClient {
         )
     }
 
+    private fun extractRawVideoThumb(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val thumbs = obj.optJSONObject("musicThumbnailRenderer")
+            ?.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails")
+            ?: obj.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            ?: obj.optJSONArray("thumbnails")
+            ?: return ""
+        var best = ""
+        var bestW = -1
+        for (i in 0 until thumbs.length()) {
+            val t = thumbs.optJSONObject(i) ?: continue
+            val w = t.optInt("width", 0)
+            val u = t.optString("url")
+            if (u.isNotEmpty() && w >= bestW) {
+                bestW = w
+                best = u
+            }
+        }
+        // Preserve 16:9 video thumbnail aspect ratio; never force a square crop.
+        return best
+    }
+
     private fun extractThumb(obj: JSONObject?): String {
         if (obj == null) return ""
         val thumbs = obj.optJSONObject("musicThumbnailRenderer")
@@ -1800,11 +2125,70 @@ object YouTubeMusicClient {
         } else best
     }
 
-    private fun upgradeArtistHeroUrl(url: String): String {
-        if (url.isEmpty()) return ""
-        return if (url.contains("googleusercontent.com") || url.contains("ggpht.com")) {
-            url.replace(Regex("""=w\d+-h\d+[^&]*$"""), "=w1080-h1080-p-l90-rj")
-                .replace(Regex("""=s\d+[^&]*$"""), "=s1080")
-        } else url
+    private fun extractHeroBanner(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val thumbs = obj.optJSONObject("musicThumbnailRenderer")
+            ?.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails")
+            ?: obj.optJSONObject("croppedSquareThumbnailRenderer")
+                ?.optJSONObject("thumbnail")
+                ?.optJSONArray("thumbnails")
+            ?: obj.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+            ?: obj.optJSONArray("thumbnails")
+            ?: return ""
+        var bestUrl = ""
+        var bestW = -1
+        var bestH = 0
+        for (i in 0 until thumbs.length()) {
+            val t = thumbs.optJSONObject(i) ?: continue
+            val w = t.optInt("width", 0)
+            val h = t.optInt("height", 0)
+            val u = t.optString("url")
+            if (u.isNotEmpty() && w >= bestW) {
+                bestW = w
+                bestH = h
+                bestUrl = u
+            }
+        }
+        return upscaleArtistBannerUrl(bestUrl, bestW, bestH)
+    }
+
+    /**
+     * Requests a crisp artist hero banner URL while preserving its natural aspect ratio
+     * instead of forcing a square crop on wide landscape banners.
+     */
+    internal fun upscaleArtistBannerUrl(
+        rawUrl: String,
+        naturalWidth: Int = 0,
+        naturalHeight: Int = 0,
+        minWidth: Int = 1080,
+        maxWidth: Int = 1600,
+    ): String {
+        if (rawUrl.isEmpty()) return ""
+        if (!rawUrl.contains("googleusercontent.com") && !rawUrl.contains("ggpht.com")) {
+            return rawUrl
+        }
+        val whRegex = Regex("""=w(\d+)-h(\d+)([^&]*)$""")
+        val whMatch = whRegex.find(rawUrl)
+        if (whMatch != null) {
+            val w = if (naturalWidth > 0) naturalWidth else whMatch.groupValues[1].toIntOrNull() ?: 0
+            val h = if (naturalHeight > 0) naturalHeight else whMatch.groupValues[2].toIntOrNull() ?: 0
+            val tail = whMatch.groupValues[3]
+            if (w > 0 && h > 0) {
+                val targetW = when {
+                    w > maxWidth -> maxWidth
+                    w < minWidth -> minWidth
+                    else -> w
+                }
+                val targetH = if (targetW != w) {
+                    (h.toDouble() * targetW.toDouble() / w.toDouble()).toInt().coerceAtLeast(1)
+                } else {
+                    h
+                }
+                val suffix = if (tail.isNotEmpty()) tail else "-p-l90-rj"
+                return whRegex.replace(rawUrl, "=w$targetW-h$targetH$suffix")
+            }
+        }
+        return rawUrl.replace(Regex("""=s\d+[^&]*$"""), "=s$maxWidth")
     }
 }

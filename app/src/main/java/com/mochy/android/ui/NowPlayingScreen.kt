@@ -1,6 +1,14 @@
 package com.mochy.android.ui
 
+import android.view.TextureView
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.viewinterop.AndroidView
+import com.mochy.android.playback.VideoPlaybackBridge
+import com.mochy.android.playback.VideoPlaybackState
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.Spring
@@ -14,9 +22,15 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.OpenInFull
+import com.mochy.android.playback.VideoSurfaceOwnership
+import com.mochy.android.ui.components.VideoQualityPill
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -101,6 +115,7 @@ internal fun shouldBlockFadedControlsInput(
     controlsAlpha: Float,
 ): Boolean = !controlsVisible || controlsAlpha < FADED_CONTROLS_MIN_INTERACTIVE_ALPHA
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun NowPlayingScreen(
     track: Track,
@@ -141,6 +156,10 @@ internal fun NowPlayingScreen(
     onMoreTrack: (Track) -> Unit,
     onPlayPlayedHistoryIndex: (Int) -> Unit = {},
     onArtistClick: (() -> Unit)? = null,
+    videoState: VideoPlaybackState = VideoPlaybackState(),
+    isVideoQualitySheetOpen: Boolean = false,
+    onOpenFullscreenVideo: () -> Unit = {},
+    onOpenVideoQualitySheet: () -> Unit = {},
     errorText: String = "",
     onDismissError: () -> Unit = {},
 ) {
@@ -247,7 +266,12 @@ internal fun NowPlayingScreen(
         Rect(x, y, x + s, y + s)
     }
     val effectiveCompactLocal = localCompactArtRect?.takeIf { !it.isEmpty } ?: compactFallbackLocal
-    val coverMorphActive = heroProgress >= 0.99f && !heroFlyActive &&
+    val isTrackVideoSlot = VideoSurfaceOwnership.shouldUseVideoSlot(
+        preferVideo = track.preferVideo,
+        userSelectedAudioOnly = false,
+    ) && videoState.isVideoActive && videoState.activeTrackId == track.id
+    val coverMorphActive = !isTrackVideoSlot &&
+        heroProgress >= 0.99f && !heroFlyActive &&
         morphProgress in 0.005f..0.995f &&
         state.artwork != null &&
         localNpArtRect != null && !localNpArtRect!!.isEmpty
@@ -316,48 +340,252 @@ internal fun NowPlayingScreen(
                         .padding(horizontal = NowPlayingPagePadX),
                     contentAlignment = Alignment.Center,
                 ) {
+                    // Keep the inline slot in video mode even while fullscreen is open or loading
+                    // so neither the 2nd video open nor closing fullscreen ever flashes a square cover.
+                    val isVideoTrack = isTrackVideoSlot
+                    val attachInlineSurface = isVideoTrack && !videoState.isFullscreen && !isMorphed
+                    val inlineAspect = videoState.aspectRatio.coerceIn(16f / 9f, 2.1f)
                     val cardSize = minOf(maxWidth, (maxHeight - 20.dp).coerceAtLeast(160.dp))
                     // Outer unscaled wrapper captures the true resting target rect only when un-dragged and settled.
                     Box(
-                        modifier = Modifier
-                            .size(cardSize)
-                            .onGloballyPositioned {
-                                if (canCaptureRestingRects && !isMorphed) {
-                                    val rootRect = it.boundsInRoot()
-                                    if (!rootRect.isEmpty) {
-                                        onArtPositioned(rootRect)
-                                        localNpArtRect = rootRect.translate(-stageOriginInRoot.x, -stageOriginInRoot.y)
-                                    }
+                        modifier = if (isVideoTrack) {
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(inlineAspect)
+                        } else {
+                            Modifier.size(cardSize)
+                        }.onGloballyPositioned {
+                            if (canCaptureRestingRects && !isMorphed) {
+                                val rootRect = it.boundsInRoot()
+                                if (!rootRect.isEmpty) {
+                                    onArtPositioned(rootRect)
+                                    localNpArtRect = rootRect.translate(-stageOriginInRoot.x, -stageOriginInRoot.y)
                                 }
-                            },
+                            }
+                        },
                     ) {
+                        var inlineAttachedView by remember { mutableStateOf<TextureView?>(null) }
+                        var inlineOwnerToken by remember { mutableIntStateOf(0) }
+                        var inlineControlsVisible by remember(track.id) { mutableStateOf(true) }
+                        var inlineInteractionVersion by remember(track.id) { mutableIntStateOf(0) }
+                        val inlineSurfaceReady = attachInlineSurface && videoState.isSurfaceReady(inlineOwnerToken)
+                        val inlineCoverAlpha by animateFloatAsState(
+                            targetValue = if (inlineSurfaceReady) 0f else 1f,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "inlineVideoCoverFade",
+                        )
+                        val inlinePlaying = state.isPlayIntended || state.isPlaying
+                        val inlineBuffering = state.isResolvingStream || videoState.isBuffering
+
+                        // Show inline corner controls briefly on start, first frame, or fullscreen return, then auto-hide.
+                        LaunchedEffect(isVideoTrack, videoState.isFullscreen, inlineSurfaceReady) {
+                            if (isVideoTrack && !videoState.isFullscreen) {
+                                inlineControlsVisible = true
+                                inlineInteractionVersion++
+                            }
+                        }
+                        LaunchedEffect(videoState.isSwitchingQuality) {
+                            if (videoState.isSwitchingQuality) {
+                                inlineControlsVisible = true
+                                inlineInteractionVersion++
+                            }
+                        }
+                        val inlineCanAutoHide = VideoSurfaceOwnership.shouldAutoHideVideoControls(
+                            visible = inlineControlsVisible,
+                            isPlaying = inlinePlaying,
+                            isBuffering = inlineBuffering,
+                            isScrubbing = false,
+                            isQualitySheetOpen = isVideoQualitySheetOpen,
+                            isSwitchingQuality = videoState.isSwitchingQuality,
+                        )
+                        LaunchedEffect(
+                            isVideoTrack,
+                            videoState.isFullscreen,
+                            inlineControlsVisible,
+                            inlineInteractionVersion,
+                            inlinePlaying,
+                            inlineBuffering,
+                            isVideoQualitySheetOpen,
+                            videoState.isSwitchingQuality,
+                        ) {
+                            if (isVideoTrack && !videoState.isFullscreen && inlineCanAutoHide) {
+                                delay(3_000L)
+                                inlineControlsVisible = false
+                            }
+                        }
+                        val glowColor = if (isVideoTrack) state.palette.primary.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.55f)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    scaleX = artScale
-                                    scaleY = artScale
-                                    alpha = if ((heroFlyActive && activePage == "artwork") || coverMorphActive) 0f else 1f
+                                    scaleX = if (isVideoTrack) 1f else artScale
+                                    scaleY = if (isVideoTrack) 1f else artScale
+                                    // Hide inline video box immediately in fullscreen (no ghost double-image)
+                                    // and crossfade cleanly in place when switching Video <-> Lyrics/Queue.
+                                    alpha = when {
+                                        isVideoTrack && videoState.isFullscreen -> 0f
+                                        isVideoTrack && morphProgress > 0.005f -> (1f - morphProgress * 1.4f).coerceIn(0f, 1f)
+                                        (heroFlyActive && activePage == "artwork") || coverMorphActive -> 0f
+                                        else -> 1f
+                                    }
                                 }
-                                .shadow(22.dp, RoundedCornerShape(14.dp), clip = false)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0x44181C2C)),
+                                .shadow(
+                                    elevation = 24.dp,
+                                    shape = RoundedCornerShape(if (isVideoTrack) 18.dp else 14.dp),
+                                    clip = false,
+                                    ambientColor = glowColor,
+                                    spotColor = glowColor,
+                                )
+                                .clip(RoundedCornerShape(if (isVideoTrack) 18.dp else 14.dp))
+                                .background(if (isVideoTrack) Color.Black else Color(0x44181C2C))
+                                .then(
+                                    if (isVideoTrack) {
+                                        Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (state.artwork != null) {
-                                Image(
-                                    bitmap = state.artwork.asImageBitmap(),
-                                    contentDescription = track.title,
-                                    contentScale = ContentScale.Crop,
+                            if (attachInlineSurface) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        TextureView(ctx).apply {
+                                            isClickable = false
+                                            isFocusable = false
+                                            isFocusableInTouchMode = false
+                                            inlineAttachedView = this
+                                            inlineOwnerToken = VideoPlaybackBridge.attachTextureView(this)
+                                        }
+                                    },
+                                    update = { tv ->
+                                        tv.isClickable = false
+                                        tv.isFocusable = false
+                                        tv.isFocusableInTouchMode = false
+                                        if (inlineAttachedView !== tv) {
+                                            inlineAttachedView = tv
+                                            inlineOwnerToken = VideoPlaybackBridge.attachTextureView(tv)
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxSize(),
                                 )
-                            } else {
-                                Icon(
-                                    painterResource(R.drawable.ic_mochy_mark),
-                                    contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.25f),
-                                    modifier = Modifier.size(86.dp),
+                                DisposableEffect(track.id) {
+                                    onDispose {
+                                        val tv = inlineAttachedView
+                                        val tok = inlineOwnerToken
+                                        if (tv != null && tok != 0) {
+                                            VideoPlaybackBridge.detachTextureView(tv, tok)
+                                        }
+                                        inlineAttachedView = null
+                                        inlineOwnerToken = 0
+                                    }
+                                }
+                            }
+                            // Keep high-res artwork directly underneath until the currently attached
+                            // TextureView paints a live frame (fades cleanly over 180ms — zero black flash).
+                            if (!isVideoTrack || inlineCoverAlpha > 0.01f) {
+                                if (state.artwork != null) {
+                                    Image(
+                                        bitmap = state.artwork.asImageBitmap(),
+                                        contentDescription = track.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer { alpha = if (isVideoTrack) inlineCoverAlpha else 1f },
+                                    )
+                                } else {
+                                    Icon(
+                                        painterResource(R.drawable.ic_mochy_mark),
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.25f),
+                                        modifier = Modifier.size(86.dp),
+                                    )
+                                }
+                            }
+                            if (isVideoTrack && (inlineBuffering || (attachInlineSurface && !inlineSurfaceReady))) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(28.dp),
                                 )
+                            }
+                            // Always-composed tap-to-toggle overlay over the inline video frame (below corner buttons).
+                            if (isVideoTrack && !videoState.isFullscreen && !isMorphed) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(track.id) {
+                                            detectTapGestures(
+                                                onTap = {
+                                                    inlineControlsVisible = VideoSurfaceOwnership.nextTapToggleState(inlineControlsVisible)
+                                                    inlineInteractionVersion++
+                                                },
+                                            )
+                                        },
+                                )
+                            }
+                            // Auto-hiding inline corner controls (hidden buttons removed from hit-testing so blind
+                            // corner taps wake controls instead of opening fullscreen or the quality sheet).
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = isVideoTrack && !videoState.isFullscreen && !isMorphed && inlineControlsVisible,
+                                enter = fadeIn(tween(180)),
+                                exit = fadeOut(tween(220)),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    // Top-left frosted circular Expand Fullscreen button (38dp visual / 48dp touch).
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(4.dp)
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .clickable(
+                                                enabled = VideoSurfaceOwnership.shouldAcceptHiddenOverlayClick(inlineControlsVisible),
+                                                onClick = {
+                                                    inlineInteractionVersion++
+                                                    onOpenFullscreenVideo()
+                                                },
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.Black.copy(alpha = 0.56f))
+                                                .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInFull,
+                                                contentDescription = "Open fullscreen video",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                    // Top-right interactive frosted Quality pill (shows spinner during switch).
+                                    VideoQualityPill(
+                                        label = VideoSurfaceOwnership.formatPillLabel(
+                                            isAuto = videoState.isAutoQuality,
+                                            selectedHeight = videoState.selectedQualityHeight,
+                                            activeHeight = videoState.videoHeight,
+                                            fallbackLabel = videoState.resolutionLabel,
+                                            isSwitching = videoState.isSwitchingQuality,
+                                            switchingTargetLabel = videoState.switchingTargetLabel,
+                                        ),
+                                        isSwitching = videoState.isSwitchingQuality,
+                                        enabled = VideoSurfaceOwnership.shouldAcceptHiddenOverlayClick(inlineControlsVisible),
+                                        onClick = {
+                                            inlineInteractionVersion++
+                                            onOpenVideoQualitySheet()
+                                        },
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(10.dp),
+                                    )
+                                }
                             }
                         }
                     }

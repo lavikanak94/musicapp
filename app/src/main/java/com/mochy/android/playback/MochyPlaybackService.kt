@@ -30,6 +30,8 @@ import androidx.media3.datasource.HttpEngineDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -116,7 +118,7 @@ object AudioDspBridge {
 }
 
 @UnstableApi
-private class MochyLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(2) {
+internal class MochyLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(2) {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val ex = loadErrorInfo.exception
         val httpCode = (ex as? HttpDataSource.InvalidResponseCodeException)?.responseCode
@@ -250,7 +252,7 @@ internal class PlatformHttpEngineBackend private constructor(
 }
 
 @UnstableApi
-private class AudioHttpTransport(context: Context) {
+internal class AudioHttpTransport(context: Context) {
     private val defaultBackend: HttpTransportBackend = DefaultHttpTransportBackend()
     private val backend: HttpTransportBackend
 
@@ -321,7 +323,7 @@ private class AudioHttpTransport(context: Context) {
 }
 
 @UnstableApi
-private class PerUrlHeadersDataSourceFactory(
+internal class PerUrlHeadersDataSourceFactory(
     private val transport: AudioHttpTransport,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource = PerUrlHeadersDataSource(transport)
@@ -444,7 +446,12 @@ private class PerUrlHeadersDataSource(
     override fun open(dataSpec: DataSpec): Long {
         val url = dataSpec.uri.toString()
         val reg = StreamHeadersRegistry.get(url)
-        val ua = reg?.userAgent ?: NewPipeStreamResolver.STREAM_UA
+        val isHls = VideoSurfaceOwnership.isHlsManifestOrSegmentUrl(url)
+        val ua = reg?.userAgent ?: if (isHls) {
+            com.mochy.android.online.YouTubeMusicClient.VISIONOS_PLAYER_UA
+        } else {
+            NewPipeStreamResolver.STREAM_UA
+        }
         val headers = buildMap<String, String> {
             if (!reg?.origin.isNullOrEmpty()) put("Origin", reg!!.origin)
             if (!reg?.referer.isNullOrEmpty()) put("Referer", reg!!.referer)
@@ -463,7 +470,8 @@ private class PerUrlHeadersDataSource(
         val isGoogleVideo = url.contains("googlevideo.com", ignoreCase = true)
         val isMobileClient = NewPipeStreamResolver.isMobileSliceClient(url)
         activeChunkBytes = if (isMobileClient) CHUNK_BYTES_MOBILE else CHUNK_BYTES_PROGRESSIVE
-        chunkedMode = isGoogleVideo
+        // HLS manifests and segments are discrete GET resources — never Range-slice them.
+        chunkedMode = isGoogleVideo && !isHls
 
         if (!chunkedMode) {
             val ds = factory.createDataSource()
@@ -796,9 +804,20 @@ class MochyPlaybackService : MediaSessionService() {
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
             .setLoadErrorHandlingPolicy(MochyLoadErrorHandlingPolicy())
 
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
+            .setInitialBitrateEstimate(6_000_000L)
+            .build()
+        val trackSelector = DefaultTrackSelector(this).apply {
+            parameters = buildUponParameters()
+                .setMaxVideoSize(Int.MAX_VALUE, 1080)
+                .setMaxAudioBitrate(Int.MAX_VALUE)
+                .build()
+        }
         val exo = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
+            .setBandwidthMeter(bandwidthMeter)
+            .setTrackSelector(trackSelector)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -806,6 +825,7 @@ class MochyPlaybackService : MediaSessionService() {
         exo.volume = 1.0f
         exo.addListener(audioSessionListener)
         AudioDspBridge.attachSession(exo.audioSessionId)
+        VideoPlaybackBridge.attachService(exo, this.applicationContext, transport)
         Log.i("Mochy", "ExoPlayer ready audioSessionId=${exo.audioSessionId} volume=1.0")
         player = exo
 
@@ -840,6 +860,7 @@ class MochyPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         PlaybackTransportBridge.setCommandsChangedListener(null)
+        VideoPlaybackBridge.detachService()
         player?.removeListener(audioSessionListener)
         AudioDspBridge.release()
         mediaSession?.run {

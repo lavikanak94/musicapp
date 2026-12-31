@@ -25,6 +25,7 @@ data class Track(
     val artistBrowseId: String = "",
     val albumBrowseId: String = "",
     val musicVideoType: String = "",
+    val preferVideo: Boolean = false,
 )
 
 object FormatBadge {

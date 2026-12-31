@@ -36,13 +36,23 @@ import com.mochy.android.online.OnlineArtistPage
 import com.mochy.android.online.OnlinePlaylist
 import com.mochy.android.online.OnlineShelf
 import com.mochy.android.online.ResolvedStream
+import com.mochy.android.online.SearchCategory
+import com.mochy.android.online.SearchTabResults
 import com.mochy.android.online.StreamRecovery
+import com.mochy.android.online.ResolvedVideoSource
+import com.mochy.android.online.VideoQualityOption
+import com.mochy.android.online.VideoStreamSelector
 import com.mochy.android.online.YouTubeAuthManager
 import com.mochy.android.online.YouTubeMusicClient
 import com.mochy.android.playback.AudioDspBridge
 import com.mochy.android.playback.MochyPlaybackService
 import com.mochy.android.playback.NextTrackPreloader
 import com.mochy.android.playback.PlaybackHistoryState
+import com.mochy.android.playback.VideoHlsStreamSpec
+import com.mochy.android.playback.VideoPlaybackBridge
+import com.mochy.android.playback.VideoRecoveryAction
+import com.mochy.android.playback.VideoStreamSpec
+import com.mochy.android.playback.VideoSurfaceOwnership
 import com.mochy.android.playback.PlaybackTransportBridge
 import com.mochy.android.playback.PreloadTargetSelector
 import com.mochy.android.playback.PreloadedHeadCache
@@ -114,9 +124,14 @@ data class MochyUiState(
     val ytPlaylists: List<OnlinePlaylist> = emptyList(),
     val ytHomeShelves: List<OnlineShelf> = emptyList(),
     val ytHomeLoading: Boolean = false,
+    val selectedSearchCategory: SearchCategory = SearchCategory.TOP_RESULTS,
     val ytSearchResults: List<Track> = emptyList(),
     val ytArtistResults: List<ArtistSummary> = emptyList(),
+    val ytAlbumResults: List<ArtistRelease> = emptyList(),
+    val ytPlaylistResults: List<OnlinePlaylist> = emptyList(),
+    val ytVideoResults: List<Track> = emptyList(),
     val ytSearchLoading: Boolean = false,
+    val ytSearchError: String = "",
     val selectedMoodFilter: String = "",
     val openPlaylist: OnlinePlaylist? = null,
     val openAlbumPage: OnlineAlbumPage? = null,
@@ -151,12 +166,27 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
     private var progressJob: Job? = null
     private var enrichJob: Job? = null
     private var searchJob: Job? = null
+    private val searchTabJobs = mutableMapOf<SearchCategory, Job>()
+    private val searchTokens = mutableMapOf<SearchCategory, Long>()
+    private val searchTabCache = object : LinkedHashMap<SearchCacheKey, SearchTabResults>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchCacheKey, SearchTabResults>?): Boolean =
+            size > 48
+    }
     private var artistJob: Job? = null
     private val artistGuard = ArtistRequestGuard()
     private val artistCache = ArtistPageCache(maxEntries = 16)
     private var automixJob: Job? = null
     private var officialAudioJob: Job? = null
     private var officialAudioToken: Long = 0L
+    private var videoQualityTimeoutJob: Job? = null
+    private var videoGeneration: Long = 0L
+    private var videoRetryCount: Int = 0
+    private var userSelectedAudioOnlyTrackId: Long = 0L
+    private var lastVideoAudioStream: ResolvedStream? = null
+    private var lastCachedSwitchOption: VideoQualityOption? = null
+    private var cachedSwitchRetriedFresh: Boolean = false
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private var lastWorkingVideoSpec: VideoStreamSpec? = null
     private var errorClearJob: Job? = null
     private data class PendingPlayRequest(
         val tracks: List<Track>,
@@ -297,6 +327,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     "MochyStream",
                     "ready vid=${curTrack?.ytVideoId.orEmpty()} kbps=${(curTrack?.bitrateBps ?: 0) / 1000} pos=${c?.currentPosition ?: 0} buf=${c?.bufferedPosition ?: 0} dur=${c?.duration ?: 0} prepareToReadyMs=$prepareMs tapToReadyMs=$tapToReadyMs$transitionSuffix",
                 )
+                if (curTrack?.preferVideo == true && curTrack.id != userSelectedAudioOnlyTrackId) {
+                    Log.i("MochyStream", "tapToFirstVideoFrameMs=$tapToReadyMs vid=${curTrack.ytVideoId}")
+                }
             }
             if (isReady) {
                 refreshPreloadAfterReady("state-ready")
@@ -331,6 +364,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         override fun onPlayerError(error: PlaybackException) {
             val c = controller
             val curTrack = _state.value.currentTrack
@@ -341,6 +375,47 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 "player-error err=${error.errorCodeName} vid=${curTrack?.ytVideoId.orEmpty()} pos=${c?.currentPosition ?: 0} buf=${c?.bufferedPosition ?: 0} dur=${c?.duration ?: 0} kbps=${(curTrack?.bitrateBps ?: 0) / 1000} msg=${error.message}",
             )
             if (curTrack != null && curTrack.isOnline) {
+                if (curTrack.preferVideo && userSelectedAudioOnlyTrackId != curTrack.id) {
+                    val vState = VideoPlaybackBridge.state.value
+                    val eventGen = vState.activeGeneration
+                    val action = VideoSurfaceOwnership.decideVideoRecovery(
+                        activeGeneration = videoGeneration,
+                        eventGeneration = eventGen,
+                        retryCount = videoRetryCount,
+                        maxRetries = 2,
+                    )
+                    val bridgePos = VideoPlaybackBridge.livePositionMs()
+                    val savedPosMs = maxOf(
+                        c?.currentPosition ?: 0L,
+                        if (bridgePos >= 0L) bridgePos else 0L,
+                        _positionMs.value,
+                    ).coerceAtLeast(0L)
+                    when (action) {
+                        VideoRecoveryAction.IGNORE_STALE -> {
+                            Log.i("MochyStream", "video-recovery skip=stale activeGen=$videoGeneration eventGen=$eventGen vid=${curTrack.ytVideoId}")
+                            return
+                        }
+                        VideoRecoveryAction.RETRY_VIDEO -> {
+                            videoRetryCount++
+                            val opt = lastCachedSwitchOption
+                            Log.w("MochyStream", "video-recovery action=retry attempt=$videoRetryCount/2 vid=${curTrack.ytVideoId} pos=$savedPosMs")
+                            retryVideoStreamFresh(
+                                curTrack = curTrack,
+                                option = opt,
+                                savedPosMs = savedPosMs,
+                                wasPlaying = _state.value.isPlayIntended || _state.value.isPlaying,
+                                gen = videoGeneration,
+                            )
+                            return
+                        }
+                        VideoRecoveryAction.FALLBACK_AUDIO -> {
+                            lastCachedSwitchOption = null
+                            VideoPlaybackBridge.setSwitchingQuality(false)
+                            videoQualityTimeoutJob?.cancel()
+                            showTransientError("Video stream unavailable — playing audio.")
+                        }
+                    }
+                }
                 if (curTrack.uriString.isNotEmpty()) {
                     preloader.evictUrl(curTrack.uriString)
                     PreloadedHeadCache.evict(curTrack.uriString)
@@ -612,6 +687,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun startProgressTicker() {
         progressJob?.cancel()
         progressJob = viewModelScope.launch {
@@ -627,6 +703,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                         c.playbackState != Player.STATE_ENDED &&
                         c.playbackState != Player.STATE_IDLE
                     _positionMs.value = pos
+                    VideoPlaybackBridge.updateBufferedPosition(c.bufferedPosition)
                     val cur = _state.value
                     if (cur.durationMs != dur || cur.isPlaying != c.isPlaying || cur.isPlayIntended != intended) {
                         _state.update { it.copy(durationMs = dur, isPlaying = c.isPlaying, isPlayIntended = intended) }
@@ -786,6 +863,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     .setTitle(t.title)
                     .setArtist(t.artist)
                     .setAlbumTitle(t.album)
+                    .setExtras(android.os.Bundle().apply { putBoolean(EXTRA_PREFER_VIDEO, t.preferVideo) })
                     .build(),
             )
             .build()
@@ -1087,29 +1165,150 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun searchYouTube(query: String) {
-        val q = query.trim()
-        _state.update { it.copy(searchQuery = query) }
-        searchJob?.cancel()
-        if (q.length < 2) {
-            _state.update { it.copy(ytSearchResults = emptyList(), ytArtistResults = emptyList(), ytSearchLoading = false) }
+    fun selectSearchCategory(category: SearchCategory) {
+        val cur = _state.value
+        val q = cur.searchQuery.trim()
+        if (cur.selectedSearchCategory == category && cur.ytSearchError.isEmpty()) return
+        _state.update { it.copy(selectedSearchCategory = category, ytSearchError = "") }
+        if (q.length < 2) return
+        val key = SearchCacheKey.of(q, category)
+        val cached = synchronized(searchTabCache) { searchTabCache[key] }
+        if (cached != null) {
+            applySearchResultsToState(category, cached)
             return
         }
-        searchJob = viewModelScope.launch {
-            delay(260L)
-            _state.update { it.copy(ytSearchLoading = true) }
-            val headers = auth.authHeaders()
-            val (results, artists) = coroutineScope {
-                val songsDef = async { YouTubeMusicClient.searchSongs(q, headers) }
-                val artistsDef = async { YouTubeMusicClient.searchArtists(q, headers) }
-                songsDef.await() to artistsDef.await()
-            }
-            Log.i(TAG, "YT search len=${q.length} results=${results.size} artists=${artists.size}")
-            if (_state.value.searchQuery.trim() == q) {
-                _state.update { it.copy(ytSearchResults = results, ytArtistResults = artists, ytSearchLoading = false) }
-                if (results.isNotEmpty()) recordRecentSearch(q, results.first().title, results.first().artUrl)
+        fetchSearchCategory(q, category, debounceMs = 0L)
+    }
+
+    fun retrySearchCategory() {
+        val cur = _state.value
+        val q = cur.searchQuery.trim()
+        if (q.length < 2) return
+        val key = SearchCacheKey.of(q, cur.selectedSearchCategory)
+        synchronized(searchTabCache) { searchTabCache.remove(key) }
+        fetchSearchCategory(q, cur.selectedSearchCategory, debounceMs = 0L)
+    }
+
+    private fun applySearchResultsToState(category: SearchCategory, results: SearchTabResults) {
+        _state.update { cur ->
+            when (category) {
+                SearchCategory.TOP_RESULTS -> cur.copy(
+                    ytSearchResults = results.songs,
+                    ytArtistResults = results.artists,
+                    ytAlbumResults = results.albums,
+                    ytPlaylistResults = results.playlists,
+                    ytVideoResults = results.videos,
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
+                SearchCategory.SONGS -> cur.copy(
+                    ytSearchResults = results.songs,
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
+                SearchCategory.ARTISTS -> cur.copy(
+                    ytArtistResults = results.artists,
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
+                SearchCategory.ALBUMS -> cur.copy(
+                    ytAlbumResults = results.albums,
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
+                SearchCategory.PLAYLISTS -> cur.copy(
+                    ytPlaylistResults = results.playlists,
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
+                SearchCategory.MUSIC_VIDEOS -> cur.copy(
+                    ytVideoResults = results.videos,
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
             }
         }
+    }
+
+    private fun fetchSearchCategory(q: String, category: SearchCategory, debounceMs: Long) {
+        searchTabJobs[category]?.cancel()
+        val token = (searchTokens[category] ?: 0L) + 1L
+        searchTokens[category] = token
+        val job = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            _state.update { cur ->
+                if (cur.searchQuery.trim() == q && cur.selectedSearchCategory == category) {
+                    cur.copy(ytSearchLoading = true, ytSearchError = "")
+                } else cur
+            }
+            val res = try {
+                YouTubeMusicClient.searchByCategory(q, category, auth.authHeaders())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (isSearchResponseCurrent(searchTokens[category] ?: 0L, token, _state.value.searchQuery.trim(), q, _state.value.selectedSearchCategory, category)) {
+                    _state.update { it.copy(ytSearchLoading = false, ytSearchError = "Could not load ${category.label.lowercase()}.") }
+                }
+                return@launch
+            }
+            synchronized(searchTabCache) {
+                searchTabCache[SearchCacheKey.of(q, category)] = res
+            }
+            if (isSearchResponseCurrent(searchTokens[category] ?: 0L, token, _state.value.searchQuery.trim(), q, _state.value.selectedSearchCategory, category)) {
+                applySearchResultsToState(category, res)
+                if (category == SearchCategory.TOP_RESULTS || category == SearchCategory.SONGS) {
+                    res.songs.firstOrNull()?.let { recordRecentSearch(q, it.title, it.artUrl) }
+                }
+            }
+        }
+        searchTabJobs[category] = job
+        searchJob = job
+    }
+
+    fun searchYouTube(query: String) {
+        val q = query.trim()
+        val prevQ = _state.value.searchQuery.trim()
+        val category = _state.value.selectedSearchCategory
+        _state.update {
+            if (prevQ != q) {
+                it.copy(
+                    searchQuery = query,
+                    ytSearchResults = emptyList(),
+                    ytArtistResults = emptyList(),
+                    ytAlbumResults = emptyList(),
+                    ytPlaylistResults = emptyList(),
+                    ytVideoResults = emptyList(),
+                    ytSearchError = "",
+                )
+            } else {
+                it.copy(searchQuery = query)
+            }
+        }
+        if (prevQ != q) {
+            searchTabJobs.values.forEach { it.cancel() }
+            searchTabJobs.clear()
+        }
+        searchJob?.cancel()
+        if (q.length < 2) {
+            _state.update {
+                it.copy(
+                    ytSearchResults = emptyList(),
+                    ytArtistResults = emptyList(),
+                    ytAlbumResults = emptyList(),
+                    ytPlaylistResults = emptyList(),
+                    ytVideoResults = emptyList(),
+                    ytSearchLoading = false,
+                    ytSearchError = "",
+                )
+            }
+            return
+        }
+        val cached = synchronized(searchTabCache) { searchTabCache[SearchCacheKey.of(q, category)] }
+        if (cached != null) {
+            applySearchResultsToState(category, cached)
+            return
+        }
+        fetchSearchCategory(q, category, debounceMs = 260L)
     }
 
     fun openArtist(browseId: String, name: String = "", artUrl: String = "") {
@@ -1335,6 +1534,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             isOnline = true,
             artistBrowseId = artistId,
             year = video.year.toIntOrNull() ?: 0,
+            preferVideo = true,
         )
         playTracks(listOf(t), 0)
     }
@@ -1455,6 +1655,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(openPlaylist = null, openAlbumPage = null, openPlaylistTracks = emptyList(), openPlaylistLoading = false) }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun playTracks(
         tracks: List<Track>,
         startIndex: Int,
@@ -1475,8 +1676,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
         pendingRestorePositionMs = 0L
         pendingRestoreTrackKey = ""
-        if (target.isOnline && target.ytVideoId.isNotEmpty() && target.uriString.isEmpty()) {
-            if (settingsStore.settings.value.preferLocalLosslessMatch) {
+        if (shouldRouteThroughOnlinePlayer(target)) {
+            if (!target.preferVideo && settingsStore.settings.value.preferLocalLosslessMatch) {
                 val localMatch = LocalTrackMatcher.findBestLocalMatch(target, curState.tracks)
                 if (localMatch != null) {
                     Log.i(TAG, "LocalTrackMatcher HIT online=\"${target.title}\" -> local=\"${localMatch.title}\"")
@@ -1494,9 +1695,11 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             playOnlineTrack(target, tracks, safeIndex, safeStartPos, explicitHistory = nextHistory)
             return
         }
+        userSelectedAudioOnlyTrackId = 0L
         officialAudioToken++
         officialAudioJob?.cancel()
         officialAudioJob = null
+        VideoPlaybackBridge.clearVideo()
         tracks.forEach { trackById[it.id.toString()] = it }
 
         val c = controller
@@ -1557,6 +1760,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         Log.i(TAG, "playLocal title=\"${target.title}\" startMs=$safeStartPos durMs=${target.durationMs} history=${nextHistory.size}")
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun playOnlineTrack(
         track: Track,
         contextList: List<Track> = listOf(track),
@@ -1576,7 +1780,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
         val safeStartPos = startPositionMs.coerceAtLeast(0L)
         val safeIndex = indexInList.coerceIn(0, contextList.lastIndex.coerceAtLeast(0))
-        val cachedOfficial = YouTubeMusicClient.getCachedOfficialAudioTrack(track)
+        val cachedOfficial = if (shouldAttemptOfficialAudioSwap(track)) YouTubeMusicClient.getCachedOfficialAudioTrack(track) else null
         val immediateTrack = cachedOfficial ?: track
         val immediateQueue = if (cachedOfficial != null && safeIndex in contextList.indices) {
             contextList.toMutableList().apply { set(safeIndex, cachedOfficial) }
@@ -1591,8 +1795,23 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         )
         // Immediately stop previous song and reset timestamp/lyrics atomically so old song state
         // never flashes under the loading spinner while the new stream resolves.
-        controller?.stop()
-        controller?.clearMediaItems()
+        val newVideoGen = ++videoGeneration
+        videoRetryCount = 0
+        userSelectedAudioOnlyTrackId = 0L
+        lastCachedSwitchOption = null
+        cachedSwitchRetriedFresh = false
+        lastVideoAudioStream = null
+        lastWorkingVideoSpec = null
+        if (track.preferVideo) {
+            // Reserve the rounded 16:9 video slot IMMEDIATELY on frame 0 (no 6s square cover hang!).
+            VideoPlaybackBridge.prepareLoadingVideoSlot(track.id, newVideoGen, 16f / 9f)
+        } else {
+            VideoPlaybackBridge.clearVideo()
+        }
+        if (!(track.preferVideo && VideoPlaybackBridge.stopAndClearDirect())) {
+            controller?.stop()
+            controller?.clearMediaItems()
+        }
         _positionMs.value = safeStartPos
         _state.update {
             it.copy(
@@ -1614,12 +1833,50 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         PlaybackTransportBridge.notifyCommandsChanged()
         lastTrackTapAtMs = android.os.SystemClock.elapsedRealtime()
         lastPreloadHitAtMs = 0L
+        if (track.preferVideo) {
+            preloader.cancelAndInvalidate("video-track-start")
+            activateTrackMetadata(track)
+            val token = officialAudioToken
+            val capHeight = VideoStreamSelector.getNetworkVideoCapHeight(getApplication())
+            officialAudioJob = viewModelScope.launch {
+                val source = VideoStreamSelector.resolveVideoSource(track.ytVideoId, maxHeight = capHeight)
+                if (token != officialAudioToken || newVideoGen != videoGeneration || isCleared) return@launch
+                if (source != null) {
+                    val cacheHit = when (source) {
+                        is ResolvedVideoSource.Hls -> source.cacheHit
+                        is ResolvedVideoSource.Progressive -> source.cacheHit
+                    }
+                    Log.i(
+                        "MochyStream",
+                        "video-launch vid=${track.ytVideoId} preferVideo=${track.preferVideo} cacheHit=$cacheHit gen=$newVideoGen mode=${if (source is ResolvedVideoSource.Hls) "hls" else "progressive"}",
+                    )
+                    val started = startResolvedVideoSource(
+                        track = track,
+                        source = source,
+                        gen = newVideoGen,
+                        isAuto = true,
+                        selectedHeight = null,
+                        maxCapHeight = capHeight,
+                        startPosMs = safeStartPos,
+                        playWhenReady = true,
+                    )
+                    if (started) {
+                        PlaybackTransportBridge.notifyCommandsChanged()
+                        return@launch
+                    }
+                }
+                showTransientError("Video unavailable — playing audio.")
+                VideoPlaybackBridge.clearVideo()
+                recovery.resolveAndPlay(track, safeStartPos)
+            }
+            return
+        }
         if (cachedOfficial != null) {
             Log.i(
                 "MochyStream",
                 "officialAudioSwap source=cache oldVid=${track.ytVideoId} newVid=${cachedOfficial.ytVideoId} mvt=${track.musicVideoType} -> ${cachedOfficial.musicVideoType} durMs=${cachedOfficial.durationMs}",
             )
-        } else if (YouTubeMusicClient.isNonOfficialVideoType(track.musicVideoType)) {
+        } else if (shouldAttemptOfficialAudioSwap(track) && YouTubeMusicClient.isNonOfficialVideoType(track.musicVideoType)) {
             preloader.cancelAndInvalidate("official-audio-resolve")
             val token = officialAudioToken
             val tResolve = android.os.SystemClock.elapsedRealtime()
@@ -1681,6 +1938,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun startResolvedStream(track: Track, stream: ResolvedStream, resumePositionMs: Long = 0L) {
         val safePos = resumePositionMs.coerceAtLeast(0L)
         val resolved = track.copy(
@@ -1703,6 +1961,13 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         lastPrepareAtMs = android.os.SystemClock.elapsedRealtime()
         // Keep loading spinner active until ExoPlayer reaches STATE_READY (eliminates premature flip + silent gap).
         _state.update { it.copy(currentTrack = resolved, durationMs = resolved.durationMs, isResolvingStream = true, isEnded = false) }
+        // Ensure any previously active video surface is cleared when starting/recovering audio-only playback.
+        lastVideoAudioStream = null
+        lastWorkingVideoSpec = null
+        lastCachedSwitchOption = null
+        cachedSwitchRetriedFresh = false
+        VideoPlaybackBridge.setSwitchingQuality(false)
+        VideoPlaybackBridge.clearVideo()
         c.setMediaItem(item, safePos)
         c.prepare()
         c.play()
@@ -1711,9 +1976,297 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         Log.i("MochyStream", "prepare vid=${resolved.ytVideoId} client=${stream.client} itag=${stream.itag} kbps=${resolved.bitrateBps / 1000} startMs=$safePos durMs=${resolved.durationMs}")
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun startResolvedVideoSource(
+        track: Track,
+        source: ResolvedVideoSource,
+        gen: Long,
+        isAuto: Boolean,
+        selectedHeight: Int?,
+        maxCapHeight: Int,
+        startPosMs: Long,
+        playWhenReady: Boolean,
+    ): Boolean {
+        return when (source) {
+            is ResolvedVideoSource.Hls -> {
+                val hls = source.hls
+                val resolvedTrack = track.copy(
+                    uriString = hls.masterUrl,
+                    mimeType = "audio/mp4",
+                    bitrateBps = hls.audioBitrateBps,
+                    durationMs = if (track.durationMs > 0L) track.durationMs else hls.durationMs,
+                    isOnline = true,
+                    preferVideo = true,
+                )
+                trackById[resolvedTrack.id.toString()] = resolvedTrack
+                awaitingReadyAfterResolve = true
+                lastPrepareAtMs = android.os.SystemClock.elapsedRealtime()
+                _positionMs.value = startPosMs
+                _state.update {
+                    it.copy(
+                        currentTrack = resolvedTrack,
+                        durationMs = resolvedTrack.durationMs,
+                        isEnded = false,
+                    )
+                }
+                VideoPlaybackBridge.playHlsVideo(
+                    VideoHlsStreamSpec(
+                        trackId = resolvedTrack.id,
+                        generation = gen,
+                        displayMediaItem = buildMediaItem(resolvedTrack),
+                        masterUrl = hls.masterUrl,
+                        userAgent = hls.userAgent,
+                        resolutionLabel = hls.initialResolutionLabel,
+                        availableHeights = hls.availableHeights,
+                        isAutoQuality = isAuto,
+                        selectedQualityHeight = selectedHeight,
+                        maxCapHeight = maxCapHeight,
+                        aspectRatio = hls.aspectRatio,
+                        audioBitrateBps = hls.audioBitrateBps,
+                        startPositionMs = startPosMs,
+                        playWhenReady = playWhenReady,
+                    ),
+                )
+            }
+            is ResolvedVideoSource.Progressive -> {
+                val pair = source.pair
+                val resolvedTrack = track.copy(
+                    uriString = pair.audio.url,
+                    mimeType = pair.audio.mimeType,
+                    bitrateBps = pair.audio.bitrateBps,
+                    durationMs = if (track.durationMs > 0L) track.durationMs else pair.audio.durationMs,
+                    isOnline = true,
+                    preferVideo = true,
+                )
+                trackById[resolvedTrack.id.toString()] = resolvedTrack
+                awaitingReadyAfterResolve = true
+                lastPrepareAtMs = android.os.SystemClock.elapsedRealtime()
+                _positionMs.value = startPosMs
+                _state.update {
+                    it.copy(
+                        currentTrack = resolvedTrack,
+                        durationMs = resolvedTrack.durationMs,
+                        isEnded = false,
+                    )
+                }
+                lastVideoAudioStream = pair.audio
+                val spec = VideoStreamSpec(
+                    trackId = resolvedTrack.id,
+                    generation = gen,
+                    displayMediaItem = buildMediaItem(resolvedTrack),
+                    videoUrl = pair.video.url,
+                    videoUserAgent = pair.video.userAgent,
+                    videoItag = pair.video.itag,
+                    audioUrl = pair.audio.url,
+                    audioUserAgent = pair.audio.userAgent,
+                    resolutionLabel = pair.resolutionLabel,
+                    availableHeights = pair.availableHeights,
+                    isAutoQuality = isAuto,
+                    selectedQualityHeight = selectedHeight,
+                    width = pair.video.width,
+                    height = pair.video.height,
+                    aspectRatio = pair.aspectRatio,
+                    startPositionMs = startPosMs,
+                    playWhenReady = playWhenReady,
+                )
+                lastWorkingVideoSpec = spec
+                VideoPlaybackBridge.playMergedVideo(spec)
+            }
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun selectVideoQuality(option: VideoQualityOption) {
+        val curTrack = _state.value.currentTrack ?: return
+        if (!curTrack.isOnline || curTrack.ytVideoId.isBlank()) return
+        val tSwitch = android.os.SystemClock.elapsedRealtime()
+        val bridgePos = VideoPlaybackBridge.livePositionMs()
+        val savedPosMs = maxOf(
+            controller?.currentPosition ?: 0L,
+            if (bridgePos >= 0L) bridgePos else 0L,
+            _positionMs.value,
+        ).coerceAtLeast(0L)
+        val wasPlaying = _state.value.isPlayIntended || _state.value.isPlaying
+        val vState = VideoPlaybackBridge.state.value
+        val fromItag = vState.activeVideoItag
+
+        if (option.isAudioOnly) {
+            userSelectedAudioOnlyTrackId = curTrack.id
+            videoQualityTimeoutJob?.cancel()
+            officialAudioToken++
+            officialAudioJob?.cancel()
+            officialAudioJob = null
+            lastVideoAudioStream = null
+            lastWorkingVideoSpec = null
+            val audioTrack = curTrack.copy(preferVideo = false)
+            trackById[audioTrack.id.toString()] = audioTrack
+            VideoPlaybackBridge.setSwitchingQuality(false)
+            VideoPlaybackBridge.clearVideo()
+            _positionMs.value = savedPosMs
+            _state.update {
+                it.copy(
+                    currentTrack = audioTrack,
+                    isResolvingStream = true,
+                    isEnded = false,
+                )
+            }
+            Log.i(
+                "MochyStream",
+                "videoQualitySwitchMs=${android.os.SystemClock.elapsedRealtime() - tSwitch} cacheHit=false fromItag=$fromItag toItag=audio target=AudioOnly pos=$savedPosMs->$savedPosMs",
+            )
+            recovery.resolveAndPlay(audioTrack, savedPosMs)
+            return
+        }
+
+        // Fast instant path for active HLS stream (< 5 ms via TrackSelectionParameters, zero teardown/audio drop!).
+        val capHeight = VideoStreamSelector.getNetworkVideoCapHeight(getApplication())
+        val preferredHeight = if (option.isAuto) null else option.height
+        if (vState.isVideoActive && vState.isHlsStream && curTrack.preferVideo) {
+            lastCachedSwitchOption = option
+            val ok = VideoPlaybackBridge.applyHlsQualitySelection(
+                isAuto = option.isAuto,
+                selectedHeight = preferredHeight,
+                maxCapHeight = capHeight,
+                targetLabel = option.label,
+            )
+            if (ok) {
+                val toItag = preferredHeight ?: capHeight
+                videoQualityTimeoutJob?.cancel()
+                videoQualityTimeoutJob = viewModelScope.launch {
+                    kotlinx.coroutines.delay(5_000L)
+                    if (VideoPlaybackBridge.state.value.isSwitchingQuality) {
+                        VideoPlaybackBridge.setSwitchingQuality(false)
+                    }
+                }
+                Log.i(
+                    "MochyStream",
+                    "videoQualitySwitchMs=${android.os.SystemClock.elapsedRealtime() - tSwitch} cacheHit=true mode=hls fromItag=$fromItag toItag=$toItag target=${option.label} pos=$savedPosMs->$savedPosMs",
+                )
+                return
+            }
+        }
+
+        // Re-selecting a video quality after Audio only restores the rounded 16:9 slot immediately.
+        userSelectedAudioOnlyTrackId = 0L
+        val gen = ++videoGeneration
+        videoRetryCount = 0
+        val token = ++officialAudioToken
+        officialAudioJob?.cancel()
+        videoQualityTimeoutJob?.cancel()
+        lastCachedSwitchOption = option
+        cachedSwitchRetriedFresh = false
+        VideoPlaybackBridge.setSwitchingQuality(true, option.label)
+        videoQualityTimeoutJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(10_000L)
+            if (VideoPlaybackBridge.state.value.isSwitchingQuality) {
+                VideoPlaybackBridge.setSwitchingQuality(false)
+            }
+        }
+        val prevSpec = lastWorkingVideoSpec
+        officialAudioJob = viewModelScope.launch {
+            val source = VideoStreamSelector.resolveVideoSource(
+                videoId = curTrack.ytVideoId,
+                maxHeight = capHeight,
+                preferredHeight = preferredHeight,
+                activeAudioOverride = lastVideoAudioStream,
+            )
+            if (token != officialAudioToken || gen != videoGeneration || isCleared) return@launch
+            if (source == null) {
+                VideoPlaybackBridge.setSwitchingQuality(false)
+                videoQualityTimeoutJob?.cancel()
+                if (prevSpec != null) {
+                    showTransientError("Requested quality unavailable — keeping ${prevSpec.resolutionLabel}.")
+                } else {
+                    showTransientError("Requested quality unavailable.")
+                }
+                return@launch
+            }
+            val latestBridgePos = VideoPlaybackBridge.livePositionMs()
+            val resumePos = if (latestBridgePos >= 0L) latestBridgePos else savedPosMs
+            val cacheHit = when (source) {
+                is ResolvedVideoSource.Hls -> source.cacheHit
+                is ResolvedVideoSource.Progressive -> source.cacheHit
+            }
+            val toItag = when (source) {
+                is ResolvedVideoSource.Hls -> preferredHeight ?: capHeight
+                is ResolvedVideoSource.Progressive -> source.pair.video.itag
+            }
+            startResolvedVideoSource(
+                track = curTrack.copy(preferVideo = true),
+                source = source,
+                gen = gen,
+                isAuto = option.isAuto,
+                selectedHeight = preferredHeight,
+                maxCapHeight = capHeight,
+                startPosMs = resumePos,
+                playWhenReady = wasPlaying,
+            )
+            val elapsedMs = android.os.SystemClock.elapsedRealtime() - tSwitch
+            Log.i(
+                "MochyStream",
+                "videoQualitySwitchMs=$elapsedMs cacheHit=$cacheHit fromItag=$fromItag toItag=$toItag target=${option.label} pos=$savedPosMs->$resumePos",
+            )
+            PlaybackTransportBridge.notifyCommandsChanged()
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun retryVideoStreamFresh(
+        curTrack: Track,
+        option: VideoQualityOption?,
+        savedPosMs: Long,
+        wasPlaying: Boolean,
+        gen: Long,
+    ) {
+        val capHeight = VideoStreamSelector.getNetworkVideoCapHeight(getApplication())
+        val isAuto = option?.isAuto ?: true
+        val preferredHeight = if (option == null || option.isAuto) null else option.height
+        val token = ++officialAudioToken
+        officialAudioJob?.cancel()
+        officialAudioJob = viewModelScope.launch {
+            val fresh = VideoStreamSelector.resolveVideoSource(
+                videoId = curTrack.ytVideoId,
+                maxHeight = capHeight,
+                preferredHeight = preferredHeight,
+                activeAudioOverride = lastVideoAudioStream,
+                forceRefresh = true,
+            )
+            if (token != officialAudioToken || gen != videoGeneration || isCleared) return@launch
+            if (fresh == null) {
+                VideoPlaybackBridge.setSwitchingQuality(false)
+                videoQualityTimeoutJob?.cancel()
+                showTransientError("Video stream unavailable — playing audio.")
+                VideoPlaybackBridge.clearVideo()
+                recovery.resolveAndPlay(curTrack.copy(preferVideo = false), savedPosMs)
+                return@launch
+            }
+            startResolvedVideoSource(
+                track = curTrack.copy(preferVideo = true),
+                source = fresh,
+                gen = gen,
+                isAuto = isAuto,
+                selectedHeight = preferredHeight,
+                maxCapHeight = capHeight,
+                startPosMs = savedPosMs,
+                playWhenReady = wasPlaying,
+            )
+            PlaybackTransportBridge.notifyCommandsChanged()
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun playPause() {
-        val c = controller ?: return
+        val c = controller
+        val videoActive = VideoPlaybackBridge.state.value.isVideoActive
+        if (c == null) {
+            if (videoActive) VideoPlaybackBridge.togglePlayPauseDirect()
+            return
+        }
         if (c.currentMediaItem == null) {
+            // Never reload an active video from 0:00 if MediaController reconnects mid-rotation.
+            if (videoActive && VideoPlaybackBridge.togglePlayPauseDirect()) {
+                return
+            }
             val cur = _state.value
             val restorePos = if (pendingRestorePositionMs > 0L && pendingRestoreTrackKey == trackKey(cur.currentTrack)) {
                 pendingRestorePositionMs
@@ -1739,12 +2292,20 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun seekTo(positionMs: Long) {
-        val c = controller ?: return
         val clamped = positionMs.coerceAtLeast(0L)
         pendingRestorePositionMs = 0L
         pendingRestoreTrackKey = ""
         recovery.lastValidPositionMs = clamped
+        val c = controller
+        if (c == null) {
+            if (VideoPlaybackBridge.seekDirect(clamped)) {
+                _positionMs.value = clamped
+                _state.update { it.copy(isEnded = false) }
+            }
+            return
+        }
         c.seekTo(clamped)
         _positionMs.value = clamped
         _state.update { it.copy(isEnded = false) }
@@ -1947,6 +2508,8 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         recovery.clearUrlCache()
         preloader.cancelAndInvalidate("onCleared")
         searchJob?.cancel()
+        searchTabJobs.values.forEach { it.cancel() }
+        searchTabJobs.clear()
         officialAudioToken++
         officialAudioJob?.cancel()
         automixJob?.cancel()
@@ -1962,5 +2525,41 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val TAG = "Mochy"
+        const val EXTRA_PREFER_VIDEO = "preferVideo"
+
+        internal fun trackPrefersVideo(item: MediaItem): Boolean =
+            item.mediaMetadata.extras?.getBoolean(EXTRA_PREFER_VIDEO, false) == true
+
+        /**
+         * Ensures online tracks with `preferVideo = true` always re-enter the video-aware launcher
+         * on Previous, Next, History, or Queue revisits even when `uriString` was already resolved.
+         */
+        internal fun shouldRouteThroughOnlinePlayer(track: Track): Boolean =
+            track.isOnline && track.ytVideoId.isNotEmpty() && (track.uriString.isEmpty() || track.preferVideo)
+
+        /** Audio-only tracks may swap to studio audio; explicit music videos must never swap. */
+        internal fun shouldAttemptOfficialAudioSwap(track: Track): Boolean =
+            !track.preferVideo
     }
 }
+
+internal data class SearchCacheKey(
+    val normalizedQuery: String,
+    val category: SearchCategory,
+) {
+    companion object {
+        fun of(query: String, category: SearchCategory): SearchCacheKey =
+            SearchCacheKey(query.trim().lowercase(java.util.Locale.US), category)
+    }
+}
+
+internal fun isSearchResponseCurrent(
+    latestToken: Long,
+    responseToken: Long,
+    currentQuery: String,
+    requestQuery: String,
+    currentCategory: SearchCategory,
+    requestCategory: SearchCategory,
+): Boolean = latestToken == responseToken &&
+    currentQuery.trim().equals(requestQuery.trim(), ignoreCase = true) &&
+    currentCategory == requestCategory

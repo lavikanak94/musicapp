@@ -44,7 +44,7 @@ object PreloadTargetSelector {
         } else {
             null
         }
-        return candidate?.takeIf { it.isOnline && it.ytVideoId.isNotBlank() }
+        return candidate?.takeIf { it.isOnline && it.ytVideoId.isNotBlank() && !it.preferVideo }
     }
 
     fun computeHeadSliceLength(contentLengthBytes: Long, maxHeadBytes: Long = PreloadedHeadCache.MAX_HEAD_BYTES.toLong()): Long {
