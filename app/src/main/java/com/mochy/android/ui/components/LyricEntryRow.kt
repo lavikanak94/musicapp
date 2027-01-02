@@ -90,7 +90,8 @@ internal fun LyricEntryRow(
     // including the outgoing previous line lingering behind the top fade during interludes.
     val distFromFocus = if (isManualScroll) abs(manualDist) else abs(anchorDist)
     val steppedBlurDp = when {
-        !isSynced || visualActive || targetAlpha <= 0.08f || distFromFocus == 0 -> 0.dp
+        // Never blur any genuinely active line (including overlapping duet partners when anchorDist != 0).
+        !isSynced || isActive || visualActive || targetAlpha <= 0.08f || distFromFocus == 0 -> 0.dp
         rawTargetBlurDp < 0.4f -> 0.dp
         rawTargetBlurDp < 1.8f -> 1.0.dp
         rawTargetBlurDp < 3.6f -> 2.0.dp

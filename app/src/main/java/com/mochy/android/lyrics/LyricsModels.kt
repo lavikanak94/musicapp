@@ -502,6 +502,10 @@ fun ParsedLyrics.computeOverlapHoldFlags(
     for (i in 0 until n - 1) {
         if (hasInterludeAfter(i, cachedGaps)) continue
         if (!lineHasGenuineOverlapWithNext(i)) continue
+        // Never keep holding a stale earlier line across a 3+ line overlap chain once a newer line starts;
+        // retain only the active duet pair so progression never skips intermediate lines.
+        val newerLineActive = (i + 2 until n).any { activeFlags[it] }
+        if (newerLineActive) continue
         val nextActive = activeFlags[i + 1]
         val nextEnd = lineEffectiveEndMs(i + 1).toDouble() + 120.0
         if (nextActive && effectiveMs >= lines[i].startMs.toDouble() - LYRIC_LINE_LEAD_IN_MS && effectiveMs <= nextEnd) {
@@ -603,10 +607,12 @@ fun ParsedLyrics.computeFrameSnapshot(
         firstMs >= 2_000L && effectiveMs < (firstMs - LYRIC_LINE_LEAD_IN_MS).toDouble() -> -1
         gapAfter >= 0 -> if (!soughtBackward && prevAnchor > gapAfter) prevAnchor else gapAfter
         activeIndices.isNotEmpty() -> {
-            // Keep the first active line anchored at the top slot during dual-active overlaps
-            // so both blocks remain visible beneath the header until both complete.
-            val earliest = activeIndices.minOrNull() ?: activeIndices.first()
-            if (!soughtBackward && prevAnchor > earliest) prevAnchor else earliest
+            // Keep a genuine 2-line overlapping duet pair anchored together at the top slot,
+            // but advance smoothly to the newest active pair on 3+ line overlap chains so the
+            // anchor never pins a stale line across multiple entries and skips intermediate rows.
+            val sorted = activeIndices.sorted()
+            val pairAnchor = if (sorted.size >= 3) sorted[sorted.size - 2] else sorted.first()
+            if (!soughtBackward && prevAnchor > pairAnchor) prevAnchor else pairAnchor
         }
         else -> {
             var fb = -1
@@ -691,7 +697,9 @@ fun shouldActivateWordSweep(
     if (isWordSynced && firstWordStartMs != null && effectiveMs < firstWordStartMs.toDouble()) {
         return false
     }
-    return anchorDist == 0 || (anchorDist > 0 && isWordSynced && firstWordStartMs != null && effectiveMs >= firstWordStartMs.toDouble())
+    // Keep genuinely active overlapping lines (both anchorDist > 0 partners and anchorDist < 0
+    // outgoing lines still finishing their real vocal span) sweeping cleanly instead of dimming mid-word.
+    return anchorDist == 0 || (isWordSynced && firstWordStartMs != null && effectiveMs >= firstWordStartMs.toDouble())
 }
 
 /** Computes clamped [0f, 1f] syllable sweep progress, forced to 0f when sweep is gated off. */
