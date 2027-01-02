@@ -429,8 +429,8 @@ object VideoPlaybackBridge {
                 .setUri(spec.masterUrl)
                 .build()
             val mediaSource = hlsFactory.createMediaSource(hlsItem)
-            val maxH = (spec.selectedQualityHeight ?: spec.maxCapHeight).coerceIn(144, 1080)
-            val minH = spec.selectedQualityHeight?.coerceIn(144, 1080) ?: 0
+            val maxH = (spec.selectedQualityHeight ?: spec.maxCapHeight).coerceIn(144, 2160)
+            val minH = spec.selectedQualityHeight?.coerceIn(144, 2160) ?: 0
             player.trackSelectionParameters = player.trackSelectionParameters
                 .buildUpon()
                 .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
@@ -477,8 +477,8 @@ object VideoPlaybackBridge {
         targetLabel: String,
     ): Boolean {
         val player = playerRef?.get() ?: return false
-        val maxH = (if (isAuto) maxCapHeight else selectedHeight ?: maxCapHeight).coerceIn(144, 1080)
-        val minH = if (isAuto || selectedHeight == null) 0 else selectedHeight.coerceIn(144, 1080)
+        val maxH = (if (isAuto) maxCapHeight else selectedHeight ?: maxCapHeight).coerceIn(144, 2160)
+        val minH = if (isAuto || selectedHeight == null) 0 else selectedHeight.coerceIn(144, 2160)
         runOnMain {
             val builder = player.trackSelectionParameters
                 .buildUpon()

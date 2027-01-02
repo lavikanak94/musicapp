@@ -96,7 +96,7 @@ fun SettingsScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPad, top = 4.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
+        item(key = "settings_glass") {
             GlassSettingsCard("Liquid Glass & Backdrop", "Adaptive OKLab Voronoi mosaic synced with active cover art.") {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -136,7 +136,7 @@ fun SettingsScreen(
             }
         }
 
-        item {
+        item(key = "settings_account") {
             GlassSettingsCard("YouTube Music Account", "Personalized Discover shelves & playlists. Credentials remain local only.") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -151,7 +151,7 @@ fun SettingsScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            painterResource(R.drawable.ic_mochy_mark),
+                            painterResource(R.drawable.ic_account_brand_logo),
                             contentDescription = null,
                             tint = if (state.ytSignedIn) Color(0xFF76F7B4) else Color.White.copy(alpha = 0.80f),
                             modifier = Modifier.size(20.dp),
@@ -209,7 +209,7 @@ fun SettingsScreen(
             }
         }
 
-        item {
+        item(key = "settings_automix") {
             GlassSettingsCard("Automix, Lossless Matching & Lyrics", "User-queued songs always play first; Automix fills in endlessly below.") {
                 GlassToggleRow("Infinite Automix (∞)", "Autoplay similar YouTube Music tracks after your Up Next queue ends.", s.upNextAutoplay) { v ->
                     onUpdateSettings { it.copy(upNextAutoplay = v) }
@@ -243,7 +243,7 @@ fun SettingsScreen(
             }
         }
 
-        item {
+        item(key = "settings_lossless_sources") {
             LosslessSourcesCard(
                 state = state,
                 onUpdateLosslessSettings = onUpdateLosslessSettings,
@@ -253,7 +253,7 @@ fun SettingsScreen(
             )
         }
 
-        item {
+        item(key = "settings_library") {
             GlassSettingsCard("Local Music Library", "Automatically excludes short voice notes & call recordings.") {
                 GlassToggleRow("Include Voice Notes & Short WAVs", "Show raw recorder clips inside Library.", s.includeVoiceNotes) { v ->
                     onUpdateSettings { it.copy(includeVoiceNotes = v) }
@@ -271,7 +271,7 @@ fun SettingsScreen(
             }
         }
 
-        item {
+        item(key = "settings_dsp") {
             GlassSettingsCard("Audio DSP Lab", "Equalizer presets and loudness boost.") {
                 GlassToggleRow("Enable Equalizer & Loudness", "Applies preset EQ curves in real time.", s.eqEnabled) { v ->
                     onUpdateSettings { it.copy(eqEnabled = v) }
@@ -328,12 +328,12 @@ fun SettingsScreen(
             }
         }
 
-        item {
-            GlassSettingsCard("About Mochy", "GPL-3.0 open-source music player.") {
+        item(key = "settings_about") {
+            GlassSettingsCard("About Shruti", "GPL-3.0 open-source music player.") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White, modifier = Modifier.size(30.dp))
+                    Icon(painterResource(R.drawable.ic_about_brand_logo), contentDescription = null, tint = Color.White, modifier = Modifier.size(30.dp))
                     Text(
-                        "Mochy Android\nBundled font: Inter (SIL OFL 1.1)\nCredits: upstream Mochy-Music project",
+                        "Shruti Android\nBundled font: Inter (SIL OFL 1.1)\nCredits: upstream Mochy-Music project",
                         color = Color.White.copy(alpha = 0.78f),
                         fontFamily = InterFontFamily,
                         fontSize = 12.sp,

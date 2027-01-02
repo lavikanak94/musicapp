@@ -48,6 +48,8 @@ import com.mochy.android.ui.components.AudioQualityBadge
 import com.mochy.android.ui.glass.AppleScrubber
 import com.mochy.android.ui.theme.InterFontFamily
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @Composable
 internal fun TimeLabelsRow(
@@ -57,7 +59,12 @@ internal fun TimeLabelsRow(
     durationMs: Long,
     onQualityClick: () -> Unit,
 ) {
-    val positionMs by positionMsFlow.collectAsState()
+    // Only emit at 1 Hz second boundaries instead of every 32 ms tick (31x fewer recompositions).
+    val positionSecFlow = remember(positionMsFlow) {
+        positionMsFlow.map { it / 1_000L }.distinctUntilChanged()
+    }
+    val positionSec by positionSecFlow.collectAsState(initial = 0L)
+    val positionMs = positionSec * 1_000L
     Box(
         modifier = Modifier
             .fillMaxWidth()

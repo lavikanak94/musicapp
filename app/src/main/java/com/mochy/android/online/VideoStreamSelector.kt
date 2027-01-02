@@ -75,7 +75,7 @@ data class ResolvedVideoPair(
 )
 
 object VideoStreamSelector {
-    const val HARD_MAX_VIDEO_HEIGHT = 1080
+    const val HARD_MAX_VIDEO_HEIGHT = 2160
     const val URL_EXPIRY_SAFETY_MARGIN_SEC = 120L
     const val MAX_BUNDLE_AGE_MS = 10 * 60_000L
     private const val MAX_CACHED_BUNDLES = 8
@@ -417,7 +417,7 @@ object VideoStreamSelector {
         val cleanVid = videoId.trim()
         if (cleanVid.isEmpty()) return@withContext null
 
-        if (!forceRefresh) {
+        if (!forceRefresh && (preferredHeight == null || preferredHeight <= 1080)) {
             val cachedHls = getCachedHls(cleanVid)
             if (cachedHls != null) {
                 val cap = preferredHeight?.coerceIn(144, HARD_MAX_VIDEO_HEIGHT) ?: maxHeight
@@ -431,69 +431,81 @@ object VideoStreamSelector {
             }
         }
 
-        // Primary: VISIONOS player response carrying full-length hlsManifestUrl (requires visitorData).
-        val visionSpec = PlayerSpec("VISIONOS", "1.02", "101", YouTubeMusicClient.VISIONOS_PLAYER_UA)
-        val vd = resolveVisitorDataForVideo()
-        val body = fetchPlayerJson(cleanVid, visionSpec, visitorData = vd)
-        if (body != null) {
-            val root = runCatching { JSONObject(body) }.getOrNull()
-            val status = root?.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-            if (status == "OK") {
-                val sd = root?.optJSONObject("streamingData")
-                val hlsUrl = sd?.optString("hlsManifestUrl").orEmpty()
-                val durationMs = root?.optJSONObject("videoDetails")
-                    ?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L
-                if (hlsUrl.isNotBlank()) {
-                    val manifestText = fetchHlsManifestText(hlsUrl, visionSpec.userAgent)
-                    if (!manifestText.isNullOrBlank()) {
-                        val (heights, aspect) = parseHlsMasterInfo(manifestText)
-                        if (heights.isNotEmpty()) {
-                            // Prefer real adaptive audio/mp4 (itag 140) averageBitrate; fall back to sgoap clen/dur.
-                            val adaptive = sd?.optJSONArray("adaptiveFormats")
-                            var audioBps = 0
-                            if (adaptive != null) {
-                                for (i in 0 until adaptive.length()) {
-                                    val f = adaptive.optJSONObject(i) ?: continue
-                                    if (f.optInt("itag", 0) == 140) {
-                                        audioBps = StreamRecovery.resolveStreamBitrateBps(
-                                            f.optInt("averageBitrate", 0),
-                                            f.optInt("bitrate", 0),
-                                        )
-                                        break
+        // Explicit 1440p/2160p selection must use adaptive progressive MergingMediaSource because
+        // VISIONOS HLS manifests cap at 1080p.
+        if (preferredHeight == null || preferredHeight <= 1080) {
+            // Primary: VISIONOS player response carrying full-length hlsManifestUrl (requires visitorData).
+            val visionSpec = PlayerSpec("VISIONOS", "1.02", "101", YouTubeMusicClient.VISIONOS_PLAYER_UA)
+            val vd = resolveVisitorDataForVideo()
+            val body = fetchPlayerJson(cleanVid, visionSpec, visitorData = vd)
+            if (body != null) {
+                val root = runCatching { JSONObject(body) }.getOrNull()
+                val status = root?.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+                if (status == "OK") {
+                    val sd = root?.optJSONObject("streamingData")
+                    val hlsUrl = sd?.optString("hlsManifestUrl").orEmpty()
+                    val durationMs = root?.optJSONObject("videoDetails")
+                        ?.optString("lengthSeconds")?.toLongOrNull()?.times(1000L) ?: 0L
+                    if (hlsUrl.isNotBlank()) {
+                        val manifestText = fetchHlsManifestText(hlsUrl, visionSpec.userAgent)
+                        if (!manifestText.isNullOrBlank()) {
+                            val (hlsHeights, aspect) = parseHlsMasterInfo(manifestText)
+                            if (hlsHeights.isNotEmpty()) {
+                                // Prefer real adaptive audio/mp4 (itag 140) averageBitrate; fall back to sgoap clen/dur.
+                                // Also surface any real >1080p adaptive video heights in VideoQualitySheet.
+                                val adaptive = sd?.optJSONArray("adaptiveFormats")
+                                var audioBps = 0
+                                val extraHeights = mutableSetOf<Int>()
+                                if (adaptive != null) {
+                                    for (i in 0 until adaptive.length()) {
+                                        val f = adaptive.optJSONObject(i) ?: continue
+                                        val itag = f.optInt("itag", 0)
+                                        if (itag == 140 && audioBps <= 0) {
+                                            audioBps = StreamRecovery.resolveStreamBitrateBps(
+                                                f.optInt("averageBitrate", 0),
+                                                f.optInt("bitrate", 0),
+                                            )
+                                        }
+                                        val mime = f.optString("mimeType")
+                                        val h = f.optInt("height", 0)
+                                        if (mime.startsWith("video/") && h in 1081..HARD_MAX_VIDEO_HEIGHT && f.optString("url").isNotEmpty()) {
+                                            extraHeights.add(h)
+                                        }
                                     }
                                 }
+                                val heights = (hlsHeights + extraHeights).distinct().sortedDescending()
+                                if (audioBps <= 0) {
+                                    audioBps = parseHlsBestAudioBitrateBps(manifestText)
+                                }
+                                val cap = preferredHeight?.coerceIn(144, HARD_MAX_VIDEO_HEIGHT) ?: maxHeight
+                                val pickedH = hlsHeights.firstOrNull { it <= cap } ?: hlsHeights.last()
+                                val hls = ResolvedHlsVideo(
+                                    masterUrl = hlsUrl,
+                                    userAgent = visionSpec.userAgent,
+                                    client = visionSpec.name,
+                                    availableHeights = heights,
+                                    aspectRatio = aspect,
+                                    durationMs = durationMs,
+                                    initialResolutionLabel = "${pickedH}p",
+                                    resolvedAtMs = android.os.SystemClock.elapsedRealtime(),
+                                    audioBitrateBps = audioBps,
+                                )
+                                putCachedHls(cleanVid, hls)
+                                Log.i(
+                                    "MochyStream",
+                                    "video-resolve-hls vid=$cleanVid client=VISIONOS heights=${heights.joinToString(",")} picked=${pickedH}p cap=${maxHeight}p aKbps=${audioBps / 1000} aspect=$aspect vdCached=${vd.isNotEmpty()}",
+                                )
+                                return@withContext ResolvedVideoSource.Hls(hls, cacheHit = false)
                             }
-                            if (audioBps <= 0) {
-                                audioBps = parseHlsBestAudioBitrateBps(manifestText)
-                            }
-                            val cap = preferredHeight?.coerceIn(144, HARD_MAX_VIDEO_HEIGHT) ?: maxHeight
-                            val pickedH = heights.firstOrNull { it <= cap } ?: heights.last()
-                            val hls = ResolvedHlsVideo(
-                                masterUrl = hlsUrl,
-                                userAgent = visionSpec.userAgent,
-                                client = visionSpec.name,
-                                availableHeights = heights,
-                                aspectRatio = aspect,
-                                durationMs = durationMs,
-                                initialResolutionLabel = "${pickedH}p",
-                                resolvedAtMs = android.os.SystemClock.elapsedRealtime(),
-                                audioBitrateBps = audioBps,
-                            )
-                            putCachedHls(cleanVid, hls)
-                            Log.i(
-                                "MochyStream",
-                                "video-resolve-hls vid=$cleanVid client=VISIONOS heights=${heights.joinToString(",")} picked=${pickedH}p cap=${maxHeight}p aKbps=${audioBps / 1000} aspect=$aspect vdCached=${vd.isNotEmpty()}",
-                            )
-                            return@withContext ResolvedVideoSource.Hls(hls, cacheHit = false)
+                        } else {
+                            Log.w("MochyStream", "video-hls-skip vid=$cleanVid reason=manifest-fetch-failed")
                         }
                     } else {
-                        Log.w("MochyStream", "video-hls-skip vid=$cleanVid reason=manifest-fetch-failed")
+                        Log.w("MochyStream", "video-hls-skip vid=$cleanVid reason=no-hls-url")
                     }
                 } else {
-                    Log.w("MochyStream", "video-hls-skip vid=$cleanVid reason=no-hls-url")
+                    Log.w("MochyStream", "video-hls-skip vid=$cleanVid status=$status vdLen=${vd.length}")
                 }
-            } else {
-                Log.w("MochyStream", "video-hls-skip vid=$cleanVid status=$status vdLen=${vd.length}")
             }
         }
 

@@ -121,6 +121,7 @@ data class MochyUiState(
     val ytSignedIn: Boolean = false,
     val ytAccountName: String = "",
     val ytAccountHandle: String = "",
+    val ytAccountAvatarUrl: String = "",
     val ytAccounts: List<AccountProfile> = emptyList(),
     val ytPlaylists: List<OnlinePlaylist> = emptyList(),
     val ytHomeShelves: List<OnlineShelf> = emptyList(),
@@ -658,7 +659,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             val followed = db.getFollowedArtists()
             val pls = db.getPlaylists()
             val hist = db.getHistory(40)
-            val recents = db.getRecentSearches(12)
+            val recents = db.getRecentSearchEntities(16)
             val savedQueue = db.loadQueueState()
             val cacheBytes = ArtworkLoader.cacheSizeBytes()
             val restoredTrack = savedQueue?.let { it.first.getOrNull(it.second) }
@@ -850,6 +851,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             cur.copy(
                 ytAccountName = profile?.name ?: cur.ytAccountName,
                 ytAccountHandle = profile?.handle ?: cur.ytAccountHandle,
+                ytAccountAvatarUrl = profile?.avatarUrl?.ifEmpty { cur.ytAccountAvatarUrl } ?: cur.ytAccountAvatarUrl,
                 ytHomeShelves = emptyList(),
                 ytPlaylists = emptyList(),
                 openPlaylist = null,
@@ -925,6 +927,9 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                     .setTitle(t.title)
                     .setArtist(t.artist)
                     .setAlbumTitle(t.album)
+                    .apply {
+                        if (t.artUrl.isNotBlank()) setArtworkUri(Uri.parse(t.artUrl))
+                    }
                     .setExtras(android.os.Bundle().apply { putBoolean(EXTRA_PREFER_VIDEO, t.preferVideo) })
                     .build(),
             )
@@ -1124,10 +1129,10 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(selectedMoodFilter = if (it.selectedMoodFilter == mood) "" else mood) }
     }
 
-    fun removeRecentSearch(query: String) {
+    fun removeRecentSearch(entityKey: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            db.removeRecentSearch(query)
-            _state.update { it.copy(recentSearches = db.getRecentSearches(12)) }
+            db.removeRecentSearchEntity(entityKey)
+            _state.update { it.copy(recentSearches = db.getRecentSearchEntities(16)) }
         }
     }
 
@@ -1138,10 +1143,95 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun recordRecentTrack(track: Track, isVideo: Boolean = track.preferVideo) {
+        val type = if (isVideo) "video" else "song"
+        val key = "$type:${MochyDatabase.trackKey(track)}"
+        val subtitle = buildString {
+            append(if (isVideo) "Video" else "Song")
+            if (track.artist.isNotBlank()) append(" • ${track.artist}")
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addRecentSearchEntity(
+                RecentSearchEntry(
+                    query = track.title,
+                    title = track.title,
+                    artUrl = track.artUrl,
+                    timestampMs = System.currentTimeMillis(),
+                    entityKey = key,
+                    entityType = type,
+                    subtitle = subtitle,
+                    ytVideoId = track.ytVideoId,
+                    artistBrowseId = track.artistBrowseId,
+                    albumBrowseId = track.albumBrowseId,
+                    isLocal = !track.isOnline,
+                    trackJson = MochyDatabase.encodeTrackJson(track),
+                ),
+            )
+            _state.update { it.copy(recentSearches = db.getRecentSearchEntities(16)) }
+        }
+    }
+
+    fun recordRecentArtist(artist: ArtistSummary) {
+        val id = artist.browseId.ifBlank { artist.name.lowercase() }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addRecentSearchEntity(
+                RecentSearchEntry(
+                    query = artist.name,
+                    title = artist.name,
+                    artUrl = artist.thumbnailUrl,
+                    timestampMs = System.currentTimeMillis(),
+                    entityKey = "artist:$id",
+                    entityType = "artist",
+                    subtitle = "Artist",
+                    browseId = artist.browseId,
+                ),
+            )
+            _state.update { it.copy(recentSearches = db.getRecentSearchEntities(16)) }
+        }
+    }
+
+    fun recordRecentAlbum(album: ArtistRelease) {
+        val id = album.browseId.ifBlank { album.title.lowercase() }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addRecentSearchEntity(
+                RecentSearchEntry(
+                    query = album.title,
+                    title = album.title,
+                    artUrl = album.thumbnailUrl,
+                    timestampMs = System.currentTimeMillis(),
+                    entityKey = "album:$id",
+                    entityType = "album",
+                    subtitle = album.subtitle.ifBlank { "Album" },
+                    browseId = album.browseId,
+                ),
+            )
+            _state.update { it.copy(recentSearches = db.getRecentSearchEntities(16)) }
+        }
+    }
+
+    fun recordRecentPlaylist(playlist: OnlinePlaylist) {
+        val id = playlist.playlistId.ifBlank { playlist.title.lowercase() }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.addRecentSearchEntity(
+                RecentSearchEntry(
+                    query = playlist.title,
+                    title = playlist.title,
+                    artUrl = playlist.artUrl,
+                    timestampMs = System.currentTimeMillis(),
+                    entityKey = "playlist:$id",
+                    entityType = "playlist",
+                    subtitle = playlist.subtitle.ifBlank { "Playlist" },
+                    browseId = playlist.playlistId,
+                ),
+            )
+            _state.update { it.copy(recentSearches = db.getRecentSearchEntities(16)) }
+        }
+    }
+
     fun recordRecentSearch(query: String, title: String = "", artUrl: String = "") {
         viewModelScope.launch(Dispatchers.IO) {
             db.addRecentSearch(query, title, artUrl)
-            _state.update { it.copy(recentSearches = db.getRecentSearches(12)) }
+            _state.update { it.copy(recentSearches = db.getRecentSearchEntities(16)) }
         }
     }
 
@@ -1160,6 +1250,7 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 ytSignedIn = false,
                 ytAccountName = "",
                 ytAccountHandle = "",
+                ytAccountAvatarUrl = "",
                 ytAccounts = emptyList(),
                 ytPlaylists = emptyList(),
                 openPlaylist = null,
@@ -1206,11 +1297,13 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     selectedProfile?.handle?.ifEmpty { info.handle } ?: info.handle
                 }
+                val displayAvatarUrl = selectedProfile?.avatarUrl?.ifEmpty { info.avatarUrl } ?: info.avatarUrl
                 _state.update {
                     it.copy(
                         ytSignedIn = info.signedIn,
                         ytAccountName = displayName,
                         ytAccountHandle = displayHandle,
+                        ytAccountAvatarUrl = displayAvatarUrl,
                         ytAccounts = profiles,
                     )
                 }
@@ -1318,9 +1411,6 @@ class MochyViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (isSearchResponseCurrent(searchTokens[category] ?: 0L, token, _state.value.searchQuery.trim(), q, _state.value.selectedSearchCategory, category)) {
                 applySearchResultsToState(category, res)
-                if (category == SearchCategory.TOP_RESULTS || category == SearchCategory.SONGS) {
-                    res.songs.firstOrNull()?.let { recordRecentSearch(q, it.title, it.artUrl) }
-                }
             }
         }
         searchTabJobs[category] = job

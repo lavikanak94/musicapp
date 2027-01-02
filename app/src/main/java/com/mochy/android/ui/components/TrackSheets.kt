@@ -19,6 +19,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -77,113 +82,109 @@ fun TrackContextSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Color(0xF2121520),
-        scrimColor = Color.Black.copy(alpha = 0.62f),
+        containerColor = Color(0xE60B0B0B),
+        scrimColor = Color.Black.copy(alpha = 0.58f),
         contentColor = Color.White,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Compact art + metadata + AudioQuality header (TrackContextMenu.qml:145-185)
+            // Unboxed editorial header (no outer rectangle, no duplicate AudioQuality pill)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.White.copy(alpha = 0.08f))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
-                    .padding(12.dp),
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(50.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color.White.copy(alpha = 0.10f)),
+                        .background(Color.White.copy(alpha = 0.08f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (artwork != null) {
                         Image(artwork.asImageBitmap(), contentDescription = track.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                     } else {
-                        Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(22.dp))
+                        Icon(painterResource(R.drawable.ic_small_brand_logo), contentDescription = null, tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(22.dp))
                     }
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val sub = FormatBadge.formatTrackSubtitle(track.artist, track.album)
                     if (sub.isNotEmpty()) {
-                        Text(sub, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(sub, color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                AudioQualityBadge(track = track, compact = true, onClick = {
-                    onDismiss(); onQualityInfo()
-                })
             }
 
-            // Frosted quick-action tiles row
+            // Borderless translucent 4-action quick tiles
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                QuickTile(
-                    iconRes = if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart,
+                QuickVectorTile(
+                    icon = if (isLiked) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                    tint = if (isLiked) Color(0xFFFFD60A) else Color.White,
                     label = if (isLiked) "Liked" else "Like",
                     modifier = Modifier.weight(1f),
                 ) { onToggleLike(); onDismiss() }
-                QuickTile(R.drawable.ic_play, "Play Next", Modifier.weight(1f)) { onPlayNext(); onDismiss() }
+                QuickVectorTile(
+                    icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                    tint = Color.White,
+                    label = "Play Next",
+                    modifier = Modifier.weight(1f),
+                ) { onPlayNext(); onDismiss() }
                 QuickTile(R.drawable.ic_queue, "Add Queue", Modifier.weight(1f)) { onAddToQueue(); onDismiss() }
                 QuickTile(R.drawable.ic_automix_infinity, "Automix", Modifier.weight(1f)) { onStartAutomix(); onDismiss() }
             }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.White.copy(alpha = 0.06f))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
-            ) {
-                SheetRow(R.drawable.ic_lossless_wave, "Audio Quality (${FormatBadge.formatAudioBadge(track)})") {
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f), thickness = 0.5.dp)
+
+            // Flat, boxless action list directly on the neutral dark transparent sheet
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SheetRowTrailing(
+                    iconRes = R.drawable.ic_lossless_wave,
+                    label = "Audio Quality",
+                    trailing = "${FormatBadge.formatAudioBadge(track)}  ›",
+                ) {
                     onDismiss(); onQualityInfo()
                 }
                 if (onGoToArtist != null && track.artist.isNotBlank() && track.artist != "Unknown Artist") {
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                    SheetRow(R.drawable.ic_library, "Go to Artist") {
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.07f), thickness = 0.5.dp)
+                    SheetVectorRow(Icons.Rounded.PersonOutline, "Go to Artist") {
                         onDismiss(); onGoToArtist()
                     }
                 }
                 if (onGoToAlbum != null && (track.albumBrowseId.isNotBlank() || (track.album.isNotBlank() && track.album != "Unknown Album"))) {
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.07f), thickness = 0.5.dp)
                     SheetRow(R.drawable.ic_home, "Go to Album") {
                         onDismiss(); onGoToAlbum()
                     }
                 }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                HorizontalDivider(color = Color.White.copy(alpha = 0.07f), thickness = 0.5.dp)
                 SheetRow(R.drawable.ic_refresh, "Refetch Synced Lyrics") {
                     onRefetchLyrics(); onDismiss()
                 }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                HorizontalDivider(color = Color.White.copy(alpha = 0.07f), thickness = 0.5.dp)
                 SheetRow(R.drawable.ic_plus, "New Playlist…") {
                     onDismiss(); onCreatePlaylist()
                 }
             }
 
             if (playlists.isNotEmpty()) {
-                Text("Add to Playlist", color = Color.White.copy(alpha = 0.62f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 4.dp))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.White.copy(alpha = 0.06f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
-                ) {
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f), thickness = 0.5.dp)
+                Text("Add to Playlist", color = Color.White.copy(alpha = 0.56f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 4.dp))
+                Column(modifier = Modifier.fillMaxWidth()) {
                     playlists.forEachIndexed { i, pl ->
-                        if (i > 0) HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        if (i > 0) HorizontalDivider(color = Color.White.copy(alpha = 0.07f), thickness = 0.5.dp)
                         SheetRow(R.drawable.ic_library, "${pl.name} (${pl.trackCount})") {
                             onAddToPlaylist(pl.id); onDismiss()
                         }
@@ -191,6 +192,28 @@ fun TrackContextSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun QuickVectorTile(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.08f))
+            .clickable(onClick = onClick)
+            .padding(vertical = 12.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
+        Text(label, color = Color.White.copy(alpha = 0.90f), fontFamily = InterFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
@@ -204,15 +227,54 @@ private fun QuickTile(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.08f))
             .clickable(onClick = onClick)
-            .padding(vertical = 11.dp, horizontal = 4.dp),
+            .padding(vertical = 12.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Icon(painterResource(iconRes), contentDescription = label, tint = Color.White, modifier = Modifier.size(18.dp))
-        Text(label, color = Color.White.copy(alpha = 0.90f), fontFamily = InterFontFamily, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        Icon(painterResource(iconRes), contentDescription = label, tint = Color.White, modifier = Modifier.size(20.dp))
+        Text(label, color = Color.White.copy(alpha = 0.90f), fontFamily = InterFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
+@Composable
+private fun SheetRowTrailing(
+    @DrawableRes iconRes: Int,
+    label: String,
+    trailing: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(iconRes), contentDescription = null, tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(19.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(label, color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(trailing, color = Color.White.copy(alpha = 0.50f), fontFamily = InterFontFamily, fontSize = 13.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun SheetVectorRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(19.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(label, color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -222,12 +284,12 @@ private fun SheetRow(@DrawableRes iconRes: Int, label: String, onClick: () -> Un
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 13.dp),
+            .padding(horizontal = 6.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(painterResource(iconRes), contentDescription = null, tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(12.dp))
-        Text(label, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(painterResource(iconRes), contentDescription = null, tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(19.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(label, color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -239,7 +301,7 @@ fun CreatePlaylistDialog(
     var name by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xF0151824),
+        containerColor = Color(0xF0121214),
         titleContentColor = Color.White,
         title = { Text("New Playlist", fontFamily = InterFontFamily, fontWeight = FontWeight.Bold) },
         text = {

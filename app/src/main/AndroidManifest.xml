@@ -26,6 +26,7 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.Mochy"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

@@ -76,7 +76,7 @@ fun LiquidGlassSurface(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 24.dp,
     tintAlpha: Float = 0.50f,
-    tintColor: Color = Color(0xFF161A28),
+    tintColor: Color = Color(0xFF101012),
     borderAlpha: Float = 0.34f,
     elevation: Dp = 0.dp, // Kept for signature compatibility; avoids dark rectangle artifact behind translucent glass
     useShaderChrome: Boolean = true,
@@ -157,8 +157,8 @@ fun GlassPillBar(
             .fillMaxWidth()
             .height(62.dp),
         cornerRadius = 31.dp,
-        tintAlpha = 0.94f,
-        tintColor = Color(0xFF0E111A),
+        tintAlpha = 0.78f,
+        tintColor = Color(0xFF0C0C0E),
         borderAlpha = 0.30f,
     ) {
         val itemCount = items.size.coerceAtLeast(1)
@@ -253,7 +253,8 @@ fun AppleScrubber(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val positionMs by positionMsFlow.collectAsState()
+    // Read positionMs via State inside Canvas draw lambda to avoid recomposing the Box 31x/sec.
+    val positionMsState = positionMsFlow.collectAsState()
     val seekable = durationMs > 0L
     val safeDur = durationMs.coerceAtLeast(1L)
     val currentOnSeek by rememberUpdatedState(onSeek)
@@ -264,10 +265,12 @@ fun AppleScrubber(
     LaunchedEffect(durationMs) {
         pendingSeekMs = null
     }
-    LaunchedEffect(pendingSeekMs, positionMs) {
+    LaunchedEffect(pendingSeekMs, positionMsFlow) {
         val target = pendingSeekMs ?: return@LaunchedEffect
-        if (abs(positionMs - target) <= 1_500L) {
-            pendingSeekMs = null
+        positionMsFlow.collect { pos ->
+            if (abs(pos - target) <= 1_500L) {
+                pendingSeekMs = null
+            }
         }
     }
     LaunchedEffect(pendingSeekMs) {
@@ -277,12 +280,15 @@ fun AppleScrubber(
         }
     }
 
-    val liveFraction = when {
-        !seekable -> 0f
-        pendingSeekMs != null -> (pendingSeekMs!!.toFloat() / safeDur).coerceIn(0f, 1f)
-        else -> (positionMs.toFloat() / safeDur).coerceIn(0f, 1f)
+    val shownFractionProvider = {
+        val pending = pendingSeekMs
+        when {
+            !seekable -> 0f
+            dragging -> dragFraction
+            pending != null -> (pending.toFloat() / safeDur).coerceIn(0f, 1f)
+            else -> (positionMsState.value.toFloat() / safeDur).coerceIn(0f, 1f)
+        }
     }
-    val shownFraction = if (dragging && seekable) dragFraction else liveFraction
     // Match Desktop NowPlayingView.qml:845-873: 8dp/6dp 150ms OutCubic + active #FFFFFF highlight (no spring overshoot).
     val trackHeight by animateDpAsState(
         targetValue = if (dragging) 8.dp else 6.dp,
@@ -301,7 +307,7 @@ fun AppleScrubber(
             .height(28.dp)
             .semantics {
                 progressBarRangeInfo = ProgressBarRangeInfo(
-                    current = shownFraction.coerceIn(0f, 1f),
+                    current = shownFractionProvider().coerceIn(0f, 1f),
                     range = 0f..1f,
                 )
                 if (seekable) {
@@ -352,8 +358,9 @@ fun AppleScrubber(
                 .height(trackHeight)
                 .clip(RoundedCornerShape(50)),
         ) {
+            val frac = shownFractionProvider().coerceIn(0f, 1f)
             drawRect(color = Color.White.copy(alpha = 0.24f))
-            val fillW = (size.width * shownFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+            val fillW = (size.width * frac).coerceAtLeast(0f)
             if (fillW > 0.5f) {
                 drawRect(
                     color = Color.White.copy(alpha = fillAlpha),

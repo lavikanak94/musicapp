@@ -237,7 +237,7 @@ internal fun ArtistPageScreen(
         runCatching { ctx.startActivity(Intent.createChooser(intent, "Share $displayName")) }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B0D14))) {
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         when {
             artistPage == null && loading -> {
                 Column(
@@ -351,7 +351,7 @@ internal fun ArtistPageScreen(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(Color(0xFF171A26)),
+                                    .background(Color(0xFF0A0A0A)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -369,11 +369,11 @@ internal fun ArtistPageScreen(
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    0.0f to Color(0x520B0D14),
-                                    0.32f to Color(0x100B0D14),
-                                    0.58f to Color(0x700B0D14),
-                                    0.82f to Color(0xDA0B0D14),
-                                    1.0f to Color(0xFF0B0D14),
+                                    0.0f to Color(0x52000000),
+                                    0.32f to Color(0x10000000),
+                                    0.58f to Color(0x70000000),
+                                    0.82f to Color(0xDA000000),
+                                    1.0f to Color(0xFF000000),
                                 ),
                             ),
                     )
@@ -388,7 +388,7 @@ internal fun ArtistPageScreen(
                             else listState.firstVisibleItemScrollOffset.toFloat()
                             translationY = (baseHeroHeightPx + pullOffsetAnim.value - scrollOffset).coerceAtLeast(0f)
                         }
-                        .background(Color(0xFF0B0D14)),
+                        .background(Color.Black),
                 )
 
                 LazyColumn(
@@ -685,7 +685,7 @@ internal fun ArtistPageScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF0B0D14).copy(alpha = collapseFraction * 0.92f)),
+                .background(Color.Black.copy(alpha = collapseFraction * 0.92f)),
         ) {
             Row(
                 modifier = Modifier
@@ -743,7 +743,7 @@ internal fun ArtistPageScreen(
         ModalBottomSheet(
             onDismissRequest = { showMoreSheet = false },
             sheetState = sheetState,
-            containerColor = Color(0xF5111420),
+            containerColor = Color(0xE60B0B0B),
             scrimColor = Color.Black.copy(alpha = 0.62f),
             contentColor = Color.White,
             shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
@@ -818,7 +818,7 @@ internal fun ArtistPageScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFF0B0D14)),
+                    .background(Color.Black),
             ) {
                 Column(
                     modifier = Modifier
@@ -846,9 +846,9 @@ internal fun ArtistPageScreen(
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        0.0f to Color(0x550B0D14),
-                                        0.55f to Color(0x550B0D14),
-                                        1.0f to Color(0xFF0B0D14),
+                                        0.0f to Color(0x55000000),
+                                        0.55f to Color(0x55000000),
+                                        1.0f to Color(0xFF000000),
                                     ),
                                 ),
                         )
@@ -1182,7 +1182,7 @@ private fun WideVideoCard(video: ArtistRelease, onClick: () -> Unit) {
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0x55181C2C))
+                .background(Color(0x14FFFFFF))
                 .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp)),
             contentAlignment = Alignment.Center,
         ) {
@@ -1215,7 +1215,7 @@ private fun RelatedArtistCircleCard(artist: ArtistSummary, onClick: () -> Unit) 
             modifier = Modifier
                 .size(106.dp)
                 .clip(CircleShape)
-                .background(Color(0x55181C2C))
+                .background(Color(0x14FFFFFF))
                 .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {

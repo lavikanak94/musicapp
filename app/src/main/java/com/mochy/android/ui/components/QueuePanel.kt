@@ -198,7 +198,9 @@ fun QueueContentPanel(
     var didInitialAnchor by remember { mutableStateOf(false) }
 
     val baseQueueOffset = (state.queueIndex + 1).coerceAtLeast(0)
-    val upNextItems = state.queue.drop(baseQueueOffset)
+    val upNextItems = remember(state.queue, baseQueueOffset) {
+        state.queue.drop(baseQueueOffset)
+    }
     val upNextCountState by rememberUpdatedState(upNextItems.size)
     val baseQueueOffsetState by rememberUpdatedState(baseQueueOffset)
 

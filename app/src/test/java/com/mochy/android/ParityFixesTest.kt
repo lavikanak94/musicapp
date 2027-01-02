@@ -3142,8 +3142,8 @@ class ParityFixesTest {
 
     @Test
     fun selectMaxVideoHeightCapsByNetworkAndNeverExceeds1080() {
-        assertEquals(1080, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 50_000))
-        assertEquals(1080, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 10_000))
+        assertEquals(2160, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 50_000))
+        assertEquals(2160, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 10_000))
         assertEquals(720, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = false, isDataSaverEnabled = false, downstreamKbps = 50_000))
         assertEquals(720, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = false, downstreamKbps = 6_000))
         assertEquals(480, VideoStreamSelector.selectMaxVideoHeight(isUnmetered = true, isDataSaverEnabled = true, downstreamKbps = 50_000))
@@ -3202,12 +3202,12 @@ class ParityFixesTest {
             listOf(360, 2160, 720, 1080, 720, 1440, 480, 99),
         )
         assertEquals(
-            listOf("Auto", "1080p", "720p", "480p", "360p", "Audio only"),
+            listOf("Auto", "2160p", "1440p", "1080p", "720p", "480p", "360p", "Audio only"),
             opts.map { it.label },
         )
         assertTrue(opts.first().isAuto)
         assertTrue(opts.last().isAudioOnly)
-        assertEquals(listOf(1080, 720, 480, 360), opts.mapNotNull { it.height })
+        assertEquals(listOf(2160, 1440, 1080, 720, 480, 360), opts.mapNotNull { it.height })
     }
 
     @Test
@@ -3422,7 +3422,7 @@ class ParityFixesTest {
             https://example.invalid/2160.m3u8
         """.trimIndent()
         val (heights, aspect) = com.mochy.android.online.VideoStreamSelector.parseHlsMasterInfo(manifest)
-        assertEquals(listOf(1080, 720, 360), heights)
+        assertEquals(listOf(2160, 1080, 720, 360), heights)
         assertEquals(16f / 9f, aspect, 0.001f)
     }
 
@@ -3603,7 +3603,7 @@ class ParityFixesTest {
     @Test
     fun videoQualityOptionsCapAt1080pAndPreloadSkipsVideoTracks() {
         val opts = VideoStreamSelector.buildQualityOptions(listOf(2160, 1440, 1080, 720, 480, 360))
-        assertEquals(listOf("Auto", "1080p", "720p", "480p", "360p", "Audio only"), opts.map { it.label })
+        assertEquals(listOf("Auto", "2160p", "1440p", "1080p", "720p", "480p", "360p", "Audio only"), opts.map { it.label })
 
         val videoNext = Track(
             id = 201L,

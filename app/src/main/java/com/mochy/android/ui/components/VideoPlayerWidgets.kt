@@ -1,8 +1,20 @@
 package com.mochy.android.ui.components
 
+import android.graphics.Bitmap
+import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.Image
+import com.mochy.android.playback.VideoPlaybackBridge
+import com.mochy.android.playback.VideoPlaybackState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -13,6 +25,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -170,39 +188,69 @@ internal fun VideoQualitySheet(
                 enter = slideInVertically(tween(220)) { it / 2 } + fadeIn(tween(180)),
                 exit = slideOutVertically(tween(180)) { it / 2 } + fadeOut(tween(140)),
             ) {
+                var dragOffsetY by remember { mutableFloatStateOf(0f) }
+                val dismissThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                         .navigationBarsPadding()
-                        .padding(bottom = 16.dp)
+                        .graphicsLayer { translationY = dragOffsetY }
                         .clip(RoundedCornerShape(24.dp))
-                        .background(Color(0xEE181A20))
+                        .background(Color(0xEE121214))
                         .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) {}
-                        .padding(vertical = 14.dp),
+                        .padding(top = 8.dp, bottom = 10.dp),
                 ) {
-                    Box(
+                    Column(
                         modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .width(36.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.25f)),
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "Video Quality",
-                        color = Color.White,
-                        fontFamily = InterFontFamily,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                    )
-                    Spacer(Modifier.height(6.dp))
+                            .fillMaxWidth()
+                            .pointerInput(Unit) {
+                                detectVerticalDragGestures(
+                                    onDragEnd = {
+                                        if (dragOffsetY > dismissThresholdPx) {
+                                            dragOffsetY = 0f
+                                            onDismiss()
+                                        } else {
+                                            dragOffsetY = 0f
+                                        }
+                                    },
+                                    onDragCancel = { dragOffsetY = 0f },
+                                    onVerticalDrag = { _, dragAmount ->
+                                        dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
+                                    },
+                                )
+                            }
+                            .padding(top = 6.dp, bottom = 8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .width(36.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.30f)),
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "Video Quality",
+                            color = Color.White,
+                            fontFamily = InterFontFamily,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
                     options.forEach { opt ->
                         val isSelected = when {
                             opt.isAuto -> isAutoSelected
@@ -210,9 +258,11 @@ internal fun VideoQualitySheet(
                             else -> !isAutoSelected && selectedHeight == opt.height
                         }
                         val sub = when {
-                            opt.isAuto && activeResolutionLabel.isNotBlank() -> "Network-aware • Currently $activeResolutionLabel"
+                            opt.isAuto && isAutoSelected && activeResolutionLabel.isNotBlank() -> "Network-aware • Currently $activeResolutionLabel"
                             opt.isAuto -> "Adjusts automatically to your connection"
                             opt.isAudioOnly -> "Switch seamlessly to audio stream"
+                            opt.height == 2160 -> "4K UHD"
+                            opt.height == 1440 -> "2K QHD"
                             opt.height == 1080 -> "Full HD"
                             opt.height == 720 -> "HD"
                             else -> null
@@ -273,6 +323,7 @@ internal fun VideoQualitySheet(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -382,7 +433,7 @@ internal fun VideoCapsuleScrubber(
                         }
                         .width(bubbleW)
                         .clip(RoundedCornerShape(50))
-                        .background(Color(0xEE181A20))
+                        .background(Color(0xEE121214))
                         .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                         .padding(vertical = 3.dp),
                     contentAlignment = Alignment.Center,

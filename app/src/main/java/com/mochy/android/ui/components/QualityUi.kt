@@ -119,7 +119,7 @@ fun AudioQualityDialog(
         val desc = when {
             isLossless && t.isOnline -> "Bit-accurate remote lossless audio stream with no lossy transcoding."
             isLossless -> "Bit-accurate local audio preserving every detail of the original studio master with no lossy compression."
-            t.isOnline -> "Adaptive audio stream played directly over the internet. When a matching lossless file is on your device or configured server, Mochy automatically plays it instead."
+            t.isOnline -> "Adaptive audio stream played directly over the internet. When a matching lossless file is on your device or configured server, Shruti automatically plays it instead."
             else -> "Standard local compressed audio file played directly from your device storage."
         }
 

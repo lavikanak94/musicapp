@@ -29,7 +29,20 @@ data class RecentSearchEntry(
     val title: String = "",
     val artUrl: String = "",
     val timestampMs: Long = 0L,
-)
+    val entityKey: String = "",
+    val entityType: String = "", // "song", "artist", "album", "playlist", "video"
+    val subtitle: String = "",
+    val ytVideoId: String = "",
+    val browseId: String = "",
+    val artistBrowseId: String = "",
+    val albumBrowseId: String = "",
+    val isLocal: Boolean = false,
+    val trackJson: String = "",
+) {
+    val stableKey: String get() = entityKey.ifEmpty { "q:$query" }
+    val displayTitle: String get() = title.ifEmpty { query }
+    fun toTrackOrNull(): Track? = if (trackJson.isNotEmpty()) MochyDatabase.decodeTrackJson(trackJson) else null
+}
 
 data class CachedLyricsEntry(
     val found: Boolean,
@@ -358,12 +371,93 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
         writableDatabase.insertWithOnConflict("recent_searches", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    private fun ensureRecentEntitiesTable() {
+        writableDatabase.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS recent_search_entities (
+                entity_key TEXT PRIMARY KEY,
+                entity_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL DEFAULT '',
+                art_url TEXT NOT NULL DEFAULT '',
+                yt_video_id TEXT NOT NULL DEFAULT '',
+                browse_id TEXT NOT NULL DEFAULT '',
+                artist_browse_id TEXT NOT NULL DEFAULT '',
+                album_browse_id TEXT NOT NULL DEFAULT '',
+                is_local INTEGER NOT NULL DEFAULT 0,
+                track_json TEXT NOT NULL DEFAULT '',
+                searched_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    fun addRecentSearchEntity(entry: RecentSearchEntry) {
+        val key = entry.entityKey.trim()
+        val displayTitle = entry.title.trim()
+        if (key.isEmpty() || displayTitle.isEmpty()) return
+        ensureRecentEntitiesTable()
+        val cv = ContentValues().apply {
+            put("entity_key", key)
+            put("entity_type", entry.entityType)
+            put("title", displayTitle)
+            put("subtitle", entry.subtitle)
+            put("art_url", entry.artUrl)
+            put("yt_video_id", entry.ytVideoId)
+            put("browse_id", entry.browseId)
+            put("artist_browse_id", entry.artistBrowseId)
+            put("album_browse_id", entry.albumBrowseId)
+            put("is_local", if (entry.isLocal) 1 else 0)
+            put("track_json", entry.trackJson)
+            put("searched_at", if (entry.timestampMs > 0L) entry.timestampMs else System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("recent_search_entities", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun removeRecentSearchEntity(entityKey: String) {
+        ensureRecentEntitiesTable()
+        writableDatabase.delete("recent_search_entities", "entity_key = ?", arrayOf(entityKey))
+        writableDatabase.delete("recent_searches", "query = ?", arrayOf(entityKey.removePrefix("q:")))
+    }
+
+    fun getRecentSearchEntities(limit: Int = 16): List<RecentSearchEntry> {
+        ensureRecentEntitiesTable()
+        val out = mutableListOf<RecentSearchEntry>()
+        readableDatabase.rawQuery(
+            "SELECT entity_key, entity_type, title, subtitle, art_url, yt_video_id, browse_id, artist_browse_id, album_browse_id, is_local, track_json, searched_at FROM recent_search_entities ORDER BY searched_at DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(0)
+                val title = c.getString(2)
+                out += RecentSearchEntry(
+                    query = title,
+                    title = title,
+                    artUrl = c.getString(4),
+                    timestampMs = c.getLong(11),
+                    entityKey = key,
+                    entityType = c.getString(1),
+                    subtitle = c.getString(3),
+                    ytVideoId = c.getString(5),
+                    browseId = c.getString(6),
+                    artistBrowseId = c.getString(7),
+                    albumBrowseId = c.getString(8),
+                    isLocal = c.getInt(9) == 1,
+                    trackJson = c.getString(10),
+                )
+            }
+        }
+        return out
+    }
+
     fun removeRecentSearch(query: String) {
         writableDatabase.delete("recent_searches", "query = ?", arrayOf(query))
     }
 
     fun clearRecentSearches() {
         writableDatabase.delete("recent_searches", null, null)
+        ensureRecentEntitiesTable()
+        writableDatabase.delete("recent_search_entities", null, null)
     }
 
     fun getRecentSearches(limit: Int = 12): List<RecentSearchEntry> {
@@ -516,6 +610,10 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             if (t.isOnline && t.ytVideoId.isNotEmpty()) "yt:${t.ytVideoId}"
             else "loc:${t.uriString}"
 
+        fun encodeTrackJson(t: Track): String = encodeTrack(t).toString()
+
+        fun decodeTrackJson(raw: String): Track? = decodeTrack(raw)
+
         private fun encodeTrack(t: Track): JSONObject = JSONObject().apply {
             put("id", t.id)
             put("uriString", if (t.isOnline) "" else t.uriString) // online URLs expire, re-resolve on play
@@ -538,6 +636,7 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
             if (t.matchedLocalPath.isNotEmpty()) put("matchedLocalPath", t.matchedLocalPath)
             if (t.artistBrowseId.isNotEmpty()) put("artistBrowseId", t.artistBrowseId)
             if (t.albumBrowseId.isNotEmpty()) put("albumBrowseId", t.albumBrowseId)
+            if (t.preferVideo) put("preferVideo", true)
         }
 
         private fun decodeTrack(raw: String): Track? = runCatching {
@@ -564,6 +663,7 @@ class MochyDatabase(context: Context) : SQLiteOpenHelper(context, "mochy.db", nu
                 matchedLocalPath = o.optString("matchedLocalPath"),
                 artistBrowseId = o.optString("artistBrowseId"),
                 albumBrowseId = o.optString("albumBrowseId"),
+                preferVideo = o.optBoolean("preferVideo", false),
             )
         }.getOrNull()
     }

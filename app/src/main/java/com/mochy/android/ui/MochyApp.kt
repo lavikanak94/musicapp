@@ -7,6 +7,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -15,6 +16,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,11 +45,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -59,8 +61,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -93,12 +98,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mochy.android.R
 import com.mochy.android.data.FollowedArtist
 import com.mochy.android.data.FormatBadge
 import com.mochy.android.data.MediaScanner
 import com.mochy.android.data.MochyDatabase
+import com.mochy.android.data.RecentSearchEntry
 import com.mochy.android.data.SavedPlaylist
 import com.mochy.android.data.Track
 import com.mochy.android.lyrics.hasUsableLyrics
@@ -124,6 +131,7 @@ import com.mochy.android.ui.screens.ArtistPageScreen
 import com.mochy.android.ui.screens.SettingsScreen
 import com.mochy.android.ui.theme.InterFontFamily
 import com.mochy.android.ui.theme.MochyTypography
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
 private val MOOD_CHIPS = listOf(
@@ -197,10 +205,24 @@ fun MochyApp(
         }
     }
     var activeTab by remember { mutableIntStateOf(0) } // 0=Home, 1=Search, 2=Library, 3=Queue, 4=Settings
+    var visitedTabs by remember { mutableStateOf(setOf(0)) }
+    LaunchedEffect(activeTab) {
+        if (activeTab !in visitedTabs) {
+            visitedTabs = visitedTabs + activeTab
+        }
+    }
+    // Pre-warm Settings off-frame after idle startup so first tap stays warm without cold inflation.
+    LaunchedEffect(Unit) {
+        delay(1_200L)
+        if (4 !in visitedTabs) {
+            visitedTabs = visitedTabs + 4
+        }
+    }
     var showWebLogin by remember { mutableStateOf(false) }
     var qualityDialogOpen by remember { mutableStateOf(false) }
     var contextSheetTrack by remember { mutableStateOf<Track?>(null) }
     var showCreatePlaylist by remember { mutableStateOf(false) }
+    var showAccountPopover by remember { mutableStateOf(false) }
     var libraryFilter by remember { mutableStateOf("All") }
 
     // Shared-element hero transition rects (MiniPlayer thumb <-> NowPlaying cover or compact header thumb)
@@ -208,30 +230,46 @@ fun MochyApp(
     var npArtRect by remember { mutableStateOf<Rect?>(null) }
     var compactArtRect by remember { mutableStateOf<Rect?>(null) }
     var closeStartRect by remember { mutableStateOf<Rect?>(null) }
+    val npDragOffsetYState = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val npSubPageProgressState = animateFloatAsState(
+        targetValue = if (npPage == "artwork") 0f else 1f,
+        animationSpec = tween(durationMillis = 320, easing = HeroEase),
+        label = "rootSubPageProgress",
+    )
     var lastControlsHeightPx by remember { mutableIntStateOf(0) }
     var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
-    val heroProgress by animateFloatAsState(
+    val heroProgressState = animateFloatAsState(
         targetValue = if (nowPlayingOpen && state.currentTrack != null) 1f else 0f,
         animationSpec = tween(durationMillis = 390, easing = HeroEase),
         label = "heroProgress",
     )
-    val isHeroFullyClosed = heroProgress <= 0.005f
+    val isHeroFullyClosed by remember { derivedStateOf { heroProgressState.value <= 0.005f } }
     LaunchedEffect(isHeroFullyClosed, nowPlayingOpen) {
         if (isHeroFullyClosed && !nowPlayingOpen && closeStartRect != null) {
             closeStartRect = null
         }
     }
-    // Smooth overlapping reveal matching widened stageFade so Home <-> Artwork never flashes blank.
-    val homeReveal = ((0.76f - heroProgress) / 0.76f).coerceIn(0f, 1f)
-    val homeScale = 0.97f + 0.03f * homeReveal
+    // Tighter overlapping reveal with stageFade ((p - 0.42) / 0.58) clears Home faster with zero blank frame.
+    val isHomeDrawn by remember {
+        derivedStateOf { ((0.58f - heroProgressState.value) / 0.58f).coerceIn(0f, 1f) > 0.005f }
+    }
+    val isHomePointerBlocked by remember {
+        derivedStateOf { ((0.58f - heroProgressState.value) / 0.58f).coerceIn(0f, 1f) <= 0.01f }
+    }
+    val isNowPlayingMounted by remember { derivedStateOf { heroProgressState.value > 0.005f } }
     // Match Desktop Main.qml:636 + NowPlayingView.qml:35-48: fly cover on artwork, lyrics, and queue.
     val safeSrcRect = miniArtRect?.takeIf { !it.isEmpty }
     val useHeroCoverFlight = state.artwork != null &&
         safeSrcRect != null &&
         rootSizePx.width > 0 && rootSizePx.height > 0
     // Keep flying hero cover active across the full deceleration tail on both open and close (zero early snap).
-    val heroFlyActive = useHeroCoverFlight && heroProgress in 0.005f..0.9999f
+    val heroFlyActive by remember(useHeroCoverFlight) {
+        derivedStateOf { useHeroCoverFlight && heroProgressState.value in 0.005f..0.9999f }
+    }
+    val hideThumbForHero by remember(useHeroCoverFlight) {
+        derivedStateOf { useHeroCoverFlight && heroProgressState.value > 0.01f }
+    }
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -335,10 +373,10 @@ fun MochyApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .drawWithContent {
-                        if (homeReveal > 0.005f) drawContent()
+                        if (isHomeDrawn) drawContent()
                     }
                     .graphicsLayer {
-                        alpha = homeReveal
+                        alpha = ((0.58f - heroProgressState.value) / 0.58f).coerceIn(0f, 1f)
                     },
             ) {
                 // Keep main content shell mounted (preserves Home state & prevents Liked Music heart card reload blink).
@@ -347,8 +385,10 @@ fun MochyApp(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = homeScale
-                            scaleY = homeScale
+                            val r = ((0.58f - heroProgressState.value) / 0.58f).coerceIn(0f, 1f)
+                            val s = 0.97f + 0.03f * r
+                            scaleX = s
+                            scaleY = s
                         }
                         .then(if (isFullBleedArtist) Modifier else Modifier.statusBarsPadding()),
                 ) {
@@ -360,45 +400,71 @@ fun MochyApp(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                painterResource(R.drawable.ic_mochy_mark),
+                                painterResource(R.drawable.ic_header_brand_logo),
                                 contentDescription = null,
                                 tint = Color.White,
                                 modifier = Modifier.size(26.dp),
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = when (activeTab) {
-                                    0 -> "Home"
-                                    1 -> "Search"
-                                    2 -> "Library"
-                                    3 -> "Queue"
-                                    else -> "Settings"
+                            AnimatedContent(
+                                targetState = activeTab,
+                                transitionSpec = {
+                                    fadeIn(tween(115, delayMillis = 70, easing = HeroEase))
+                                        .togetherWith(fadeOut(tween(70, easing = HeroEase)))
+                                        .using(SizeTransform(clip = true))
                                 },
-                                color = Color.White,
-                                fontFamily = InterFontFamily,
-                                fontSize = 27.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = (-0.6).sp,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (activeTab == 0) {
-                                ActionPill("Open File", iconRes = R.drawable.ic_folder, onClick = onPickFile)
+                                contentAlignment = Alignment.CenterStart,
+                                modifier = Modifier.weight(1f).clipToBounds(),
+                                label = "mainHeaderTitle",
+                            ) { tab ->
+                                Text(
+                                    text = when (tab) {
+                                        0 -> "Home"
+                                        1 -> "Search"
+                                        2 -> "Library"
+                                        3 -> "Queue"
+                                        else -> "Settings"
+                                    },
+                                    color = Color.White,
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 27.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = (-0.6).sp,
+                                )
                             }
-                            if (activeTab == 2) {
-                                IconButton(onClick = { showCreatePlaylist = true }) {
-                                    Icon(painterResource(R.drawable.ic_plus), contentDescription = "New Playlist", tint = Color.White, modifier = Modifier.size(22.dp))
-                                }
-                            }
-                            if (activeTab == 3) {
-                                val upNextCount = (state.queue.size - (state.queueIndex + 1).coerceAtLeast(0)).coerceAtLeast(0)
-                                if (upNextCount > 0) {
-                                    Text(
-                                        text = "$upNextCount up next",
-                                        color = Color.White.copy(alpha = 0.68f),
-                                        fontFamily = InterFontFamily,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                            AnimatedContent(
+                                targetState = activeTab,
+                                transitionSpec = {
+                                    fadeIn(tween(115, delayMillis = 70, easing = HeroEase))
+                                        .togetherWith(fadeOut(tween(70, easing = HeroEase)))
+                                        .using(SizeTransform(clip = false))
+                                },
+                                contentAlignment = Alignment.CenterEnd,
+                                label = "mainHeaderAction",
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> com.mochy.android.ui.components.HomeAccountAvatarButton(
+                                        avatarUrl = state.ytAccountAvatarUrl,
+                                        displayName = state.ytAccountName,
+                                        signedIn = state.ytSignedIn,
+                                        onClick = { showAccountPopover = true },
                                     )
+                                    2 -> IconButton(onClick = { showCreatePlaylist = true }) {
+                                        Icon(painterResource(R.drawable.ic_plus), contentDescription = "New Playlist", tint = Color.White, modifier = Modifier.size(22.dp))
+                                    }
+                                    3 -> {
+                                        val upNextCount = (state.queue.size - (state.queueIndex + 1).coerceAtLeast(0)).coerceAtLeast(0)
+                                        if (upNextCount > 0) {
+                                            Text(
+                                                text = "$upNextCount up next",
+                                                color = Color.White.copy(alpha = 0.68f),
+                                                fontFamily = InterFontFamily,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                    else -> Spacer(Modifier.width(1.dp))
                                 }
                             }
                         }
@@ -406,24 +472,238 @@ fun MochyApp(
 
                     val hasMini = state.currentTrack != null
                     val bottomContentPad = if (hasMini) 196.dp else 112.dp
-                    val screenKey = when {
+                    val detailKey = when {
                         state.openPlaylist != null -> "pl_online_${state.openPlaylist.playlistId}"
                         state.openLocalPlaylist != null -> "pl_local_${state.openLocalPlaylist.id}"
                         state.artistStack.isNotEmpty -> "artist_${state.artistStack.current?.browseId.orEmpty()}_${state.artistStack.current?.name.orEmpty()}"
-                        else -> "tab_$activeTab"
+                        else -> null
                     }
-                    // Direct hardware layer scroll viewport with smooth tab/detail AnimatedContent transition.
+                    // Keep visited top-level tabs warm & mounted so warm switches (Home <-> Settings, etc.)
+                    // skip full LazyColumn/Slider/Card teardown and re-inflation completely!
                     Box(modifier = Modifier.weight(1f)) {
+                        for (tabIdx in visitedTabs) {
+                            key(tabIdx) {
+                            val tabVisible = detailKey == null && activeTab == tabIdx
+                            val tabAlphaState = animateFloatAsState(
+                                targetValue = if (tabVisible) 1f else 0f,
+                                animationSpec = tween(
+                                    durationMillis = if (tabVisible) 115 else 70,
+                                    delayMillis = if (tabVisible) 70 else 0,
+                                    easing = HeroEase,
+                                ),
+                                label = "tabAlpha_$tabIdx",
+                            )
+                            val tabDrawn by remember(tabAlphaState) {
+                                derivedStateOf { tabAlphaState.value > 0.005f }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (tabVisible) 1f else 0f)
+                                    .drawWithContent {
+                                        if (tabDrawn) drawContent()
+                                    }
+                                    .graphicsLayer { alpha = tabAlphaState.value }
+                                    .then(
+                                        if (!tabVisible) {
+                                            Modifier.pointerInput(tabIdx) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                        event.changes.forEach { it.consume() }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            ) {
+                                when (tabIdx) {
+                                    0 -> HomeScreen(
+                                        state = state,
+                                        bottomPad = bottomContentPad,
+                                        onRefresh = {
+                                            if (hasAudioPermission) viewModel.scanLibrary()
+                                            viewModel.refreshYouTube()
+                                        },
+                                        onSignIn = { showWebLogin = true },
+                                        onMoodToggle = viewModel::setMoodFilter,
+                                        onOpenPlaylist = viewModel::openOnlinePlaylist,
+                                        onPlayTrack = { list, idx ->
+                                            viewModel.playTracks(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                    )
+                                    1 -> SearchScreen(
+                                        state = state,
+                                        filteredLocal = filteredLocal,
+                                        bottomPad = bottomContentPad,
+                                        onQueryChange = {
+                                            viewModel.setSearchQuery(it)
+                                            viewModel.searchYouTube(it)
+                                        },
+                                        onClearRecents = viewModel::clearRecentSearches,
+                                        onRemoveRecent = viewModel::removeRecentSearch,
+                                        onTapRecent = { entry ->
+                                            when (entry.entityType) {
+                                                "song", "video" -> {
+                                                    val track = entry.toTrackOrNull()
+                                                    if (track != null) {
+                                                        viewModel.recordRecentTrack(track, isVideo = entry.entityType == "video")
+                                                        viewModel.playTracks(listOf(track), 0)
+                                                        nowPlayingOpen = true
+                                                    } else {
+                                                        viewModel.setSearchQuery(entry.displayTitle)
+                                                        viewModel.searchYouTube(entry.displayTitle)
+                                                    }
+                                                }
+                                                "artist" -> {
+                                                    val a = ArtistSummary(browseId = entry.browseId, name = entry.displayTitle, thumbnailUrl = entry.artUrl)
+                                                    viewModel.recordRecentArtist(a)
+                                                    viewModel.openArtist(entry.browseId, entry.displayTitle, entry.artUrl)
+                                                }
+                                                "album" -> {
+                                                    val artistGuess = entry.subtitle.split("•")
+                                                        .map { it.trim() }
+                                                        .firstOrNull {
+                                                            it.isNotEmpty() &&
+                                                                !it.equals("Album", ignoreCase = true) &&
+                                                                !it.equals("Single", ignoreCase = true) &&
+                                                                !it.equals("EP", ignoreCase = true) &&
+                                                                !Regex("""^(19|20)\d{2}$""").matches(it)
+                                                        }.orEmpty()
+                                                    viewModel.recordRecentAlbum(ArtistRelease(browseId = entry.browseId, title = entry.displayTitle, subtitle = entry.subtitle, thumbnailUrl = entry.artUrl))
+                                                    viewModel.openOnlinePlaylist(
+                                                        OnlinePlaylist(playlistId = entry.browseId, title = entry.displayTitle, subtitle = entry.subtitle, artUrl = entry.artUrl),
+                                                        fallbackArtistName = artistGuess,
+                                                    )
+                                                }
+                                                "playlist" -> {
+                                                    val pl = OnlinePlaylist(playlistId = entry.browseId, title = entry.displayTitle, subtitle = entry.subtitle, artUrl = entry.artUrl)
+                                                    viewModel.recordRecentPlaylist(pl)
+                                                    viewModel.openOnlinePlaylist(pl)
+                                                }
+                                                else -> {
+                                                    viewModel.setSearchQuery(entry.query)
+                                                    viewModel.searchYouTube(entry.query)
+                                                }
+                                            }
+                                        },
+                                        onPlayTrack = { list, idx ->
+                                            list.getOrNull(idx)?.let { viewModel.recordRecentTrack(it, isVideo = it.preferVideo) }
+                                            viewModel.playTracks(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                        onOpenArtist = { a ->
+                                            viewModel.recordRecentArtist(a)
+                                            viewModel.openArtist(a.browseId, a.name, a.thumbnailUrl)
+                                        },
+                                        onSelectCategory = viewModel::selectSearchCategory,
+                                        onRetryCategory = viewModel::retrySearchCategory,
+                                        onOpenAlbum = { rel ->
+                                            viewModel.recordRecentAlbum(rel)
+                                            val artistGuess = rel.subtitle.split("•")
+                                                .map { it.trim() }
+                                                .firstOrNull {
+                                                    it.isNotEmpty() &&
+                                                        !it.equals("Album", ignoreCase = true) &&
+                                                        !it.equals("Single", ignoreCase = true) &&
+                                                        !it.equals("EP", ignoreCase = true) &&
+                                                        !Regex("""^(19|20)\d{2}$""").matches(it)
+                                                }.orEmpty()
+                                            viewModel.openOnlinePlaylist(
+                                                OnlinePlaylist(
+                                                    playlistId = rel.browseId,
+                                                    title = rel.title,
+                                                    subtitle = rel.subtitle,
+                                                    artUrl = rel.thumbnailUrl,
+                                                ),
+                                                fallbackArtistName = artistGuess,
+                                            )
+                                        },
+                                        onOpenPlaylist = { pl ->
+                                            viewModel.recordRecentPlaylist(pl)
+                                            viewModel.openOnlinePlaylist(pl)
+                                        },
+                                        onSelectLosslessMode = viewModel::setLosslessSearchMode,
+                                        onPlayLossless = { list, idx ->
+                                            viewModel.playArchiveOrLosslessTrack(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                    )
+                                    2 -> LibraryScreen(
+                                        state = state,
+                                        hasAudioPermission = hasAudioPermission,
+                                        selectedFilter = libraryFilter,
+                                        bottomPad = bottomContentPad,
+                                        onSelectFilter = { libraryFilter = it },
+                                        onRequestPermission = onRequestPermission,
+                                        onPickFile = onPickFile,
+                                        onCreatePlaylist = { showCreatePlaylist = true },
+                                        onOpenLocalPlaylist = viewModel::openLocalPlaylist,
+                                        onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
+                                        onOpenArtist = { a -> viewModel.openArtist(a.browseId, a.name, a.thumbnailUrl) },
+                                        onPlayTracks = { list, idx ->
+                                            viewModel.playTracks(list, idx)
+                                            nowPlayingOpen = true
+                                        },
+                                        onMore = { contextSheetTrack = it },
+                                    )
+                                    3 -> QueueContentPanel(
+                                        state = state,
+                                        bottomPad = bottomContentPad,
+                                        showNowPlayingCard = true,
+                                        onOpenNowPlaying = {
+                                            npPage = "artwork"
+                                            nowPlayingOpen = true
+                                        },
+                                        onToggleShuffle = viewModel::toggleShuffle,
+                                        onCycleRepeat = viewModel::cycleRepeatMode,
+                                        onToggleAutomix = { viewModel.updateSettings { it.copy(upNextAutoplay = !it.upNextAutoplay) } },
+                                        onClearQueue = viewModel::clearQueue,
+                                        onClearHistory = viewModel::clearHistory,
+                                        onPlayQueueIndex = { idx -> viewModel.playTracks(state.queue, idx) },
+                                        onRemoveQueueIndex = viewModel::removeFromQueue,
+                                        onMoveQueueItem = viewModel::moveQueueItem,
+                                        onPlayAutomixIndex = viewModel::playAutomixIndex,
+                                        onPlayHistory = { list, idx -> viewModel.playTracks(list, idx) },
+                                        onPlayPlayedHistoryIndex = viewModel::jumpToPlayedHistoryIndex,
+                                        onMoreTrack = { contextSheetTrack = it },
+                                    )
+                                    else -> SettingsScreen(
+                                        state = state,
+                                        bottomPad = bottomContentPad,
+                                        onUpdateSettings = viewModel::updateSettings,
+                                        onSignIn = { showWebLogin = true },
+                                        onSignOut = viewModel::signOutYouTube,
+                                        onSelectAccountProfile = viewModel::selectAccountProfile,
+                                        onClearArtworkCache = viewModel::clearOnlineArtworkCache,
+                                        onClearLyricsCache = viewModel::clearAllLyricsCache,
+                                        onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
+                                        onPickFile = onPickFile,
+                                        onUpdateLosslessSettings = viewModel::updateLosslessSettings,
+                                        onSaveSubsonicConfig = viewModel::saveSubsonicConfig,
+                                        onTestSubsonicConfig = viewModel::testSubsonicConfig,
+                                        onClearSubsonicConfig = viewModel::clearSubsonicConfig,
+                                    )
+                                }
+                            }
+                            }
+                        }
+
                         AnimatedContent(
-                            targetState = screenKey,
+                            targetState = detailKey,
                             transitionSpec = {
-                                (fadeIn(tween(220, easing = HeroEase)) +
-                                    scaleIn(initialScale = 0.985f, animationSpec = tween(220, easing = HeroEase)))
-                                    .togetherWith(fadeOut(tween(150)))
+                                fadeIn(tween(150, delayMillis = 40, easing = HeroEase))
+                                    .togetherWith(fadeOut(tween(90, easing = HeroEase)))
                             },
-                            label = "mainTabTransition",
+                            modifier = Modifier.fillMaxSize().zIndex(2f),
+                            label = "detailOverlayTransition",
                         ) { targetKey ->
                             when {
+                                targetKey == null -> Unit
                                 targetKey.startsWith("pl_online_") && state.openPlaylist != null -> {
                                     val albumPage = state.openAlbumPage
                                     PlaylistDetailView(
@@ -528,135 +808,6 @@ fun MochyApp(
                                         },
                                     )
                                 }
-                                targetKey == "tab_0" -> {
-                                    HomeScreen(
-                                        state = state,
-                                        bottomPad = bottomContentPad,
-                                        onRefresh = {
-                                            if (hasAudioPermission) viewModel.scanLibrary()
-                                            viewModel.refreshYouTube()
-                                        },
-                                        onSignIn = { showWebLogin = true },
-                                        onMoodToggle = viewModel::setMoodFilter,
-                                        onOpenPlaylist = viewModel::openOnlinePlaylist,
-                                        onPlayTrack = { list, idx ->
-                                            viewModel.playTracks(list, idx)
-                                            nowPlayingOpen = true
-                                        },
-                                    )
-                                }
-                                targetKey == "tab_1" -> {
-                                    SearchScreen(
-                                        state = state,
-                                        filteredLocal = filteredLocal,
-                                        bottomPad = bottomContentPad,
-                                        onQueryChange = {
-                                            viewModel.setSearchQuery(it)
-                                            viewModel.searchYouTube(it)
-                                        },
-                                        onClearRecents = viewModel::clearRecentSearches,
-                                        onRemoveRecent = viewModel::removeRecentSearch,
-                                        onTapRecent = { q ->
-                                            viewModel.setSearchQuery(q)
-                                            viewModel.searchYouTube(q)
-                                        },
-                                        onPlayTrack = { list, idx ->
-                                            viewModel.playTracks(list, idx)
-                                            nowPlayingOpen = true
-                                        },
-                                        onMore = { contextSheetTrack = it },
-                                        onOpenArtist = { a -> viewModel.openArtist(a.browseId, a.name, a.thumbnailUrl) },
-                                        onSelectCategory = viewModel::selectSearchCategory,
-                                        onRetryCategory = viewModel::retrySearchCategory,
-                                        onOpenAlbum = { rel ->
-                                            val artistGuess = rel.subtitle.split("•")
-                                                .map { it.trim() }
-                                                .firstOrNull {
-                                                    it.isNotEmpty() &&
-                                                        !it.equals("Album", ignoreCase = true) &&
-                                                        !it.equals("Single", ignoreCase = true) &&
-                                                        !it.equals("EP", ignoreCase = true) &&
-                                                        !Regex("""^(19|20)\d{2}$""").matches(it)
-                                                }.orEmpty()
-                                            viewModel.openOnlinePlaylist(
-                                                OnlinePlaylist(
-                                                    playlistId = rel.browseId,
-                                                    title = rel.title,
-                                                    subtitle = rel.subtitle,
-                                                    artUrl = rel.thumbnailUrl,
-                                                ),
-                                                fallbackArtistName = artistGuess,
-                                            )
-                                        },
-                                        onOpenPlaylist = { pl -> viewModel.openOnlinePlaylist(pl) },
-                                        onSelectLosslessMode = viewModel::setLosslessSearchMode,
-                                        onPlayLossless = { list, idx ->
-                                            viewModel.playArchiveOrLosslessTrack(list, idx)
-                                            nowPlayingOpen = true
-                                        },
-                                    )
-                                }
-                                targetKey == "tab_2" -> {
-                                    LibraryScreen(
-                                        state = state,
-                                        hasAudioPermission = hasAudioPermission,
-                                        selectedFilter = libraryFilter,
-                                        bottomPad = bottomContentPad,
-                                        onSelectFilter = { libraryFilter = it },
-                                        onRequestPermission = onRequestPermission,
-                                        onPickFile = onPickFile,
-                                        onCreatePlaylist = { showCreatePlaylist = true },
-                                        onOpenLocalPlaylist = viewModel::openLocalPlaylist,
-                                        onOpenOnlinePlaylist = viewModel::openOnlinePlaylist,
-                                        onOpenArtist = { a -> viewModel.openArtist(a.browseId, a.name, a.thumbnailUrl) },
-                                        onPlayTracks = { list, idx ->
-                                            viewModel.playTracks(list, idx)
-                                            nowPlayingOpen = true
-                                        },
-                                        onMore = { contextSheetTrack = it },
-                                    )
-                                }
-                                targetKey == "tab_3" -> {
-                                    QueueContentPanel(
-                                        state = state,
-                                        bottomPad = bottomContentPad,
-                                        showNowPlayingCard = true,
-                                        onOpenNowPlaying = {
-                                            npPage = "artwork"
-                                            nowPlayingOpen = true
-                                        },
-                                        onToggleShuffle = viewModel::toggleShuffle,
-                                        onCycleRepeat = viewModel::cycleRepeatMode,
-                                        onToggleAutomix = { viewModel.updateSettings { it.copy(upNextAutoplay = !it.upNextAutoplay) } },
-                                        onClearQueue = viewModel::clearQueue,
-                                        onClearHistory = viewModel::clearHistory,
-                                        onPlayQueueIndex = { idx -> viewModel.playTracks(state.queue, idx) },
-                                        onRemoveQueueIndex = viewModel::removeFromQueue,
-                                        onMoveQueueItem = viewModel::moveQueueItem,
-                                        onPlayAutomixIndex = viewModel::playAutomixIndex,
-                                        onPlayHistory = { list, idx -> viewModel.playTracks(list, idx) },
-                                        onPlayPlayedHistoryIndex = viewModel::jumpToPlayedHistoryIndex,
-                                        onMoreTrack = { contextSheetTrack = it },
-                                    )
-                                }
-                                else -> {
-                                    SettingsScreen(
-                                        state = state,
-                                        bottomPad = bottomContentPad,
-                                        onUpdateSettings = viewModel::updateSettings,
-                                        onSignIn = { showWebLogin = true },
-                                        onSignOut = viewModel::signOutYouTube,
-                                        onSelectAccountProfile = viewModel::selectAccountProfile,
-                                        onClearArtworkCache = viewModel::clearOnlineArtworkCache,
-                                        onClearLyricsCache = viewModel::clearAllLyricsCache,
-                                        onRescan = { if (hasAudioPermission) viewModel.scanLibrary() },
-                                        onPickFile = onPickFile,
-                                        onUpdateLosslessSettings = viewModel::updateLosslessSettings,
-                                        onSaveSubsonicConfig = viewModel::saveSubsonicConfig,
-                                        onTestSubsonicConfig = viewModel::testSubsonicConfig,
-                                        onClearSubsonicConfig = viewModel::clearSubsonicConfig,
-                                    )
-                                }
                             }
                         }
                     }
@@ -669,7 +820,7 @@ fun MochyApp(
                     navItems = navItems,
                     activeTab = activeTab,
                     homeReveal = 1f,
-                    hideThumbForHero = useHeroCoverFlight && heroProgress > 0.01f,
+                    hideThumbForHero = hideThumbForHero,
                     onArtPositioned = { miniArtRect = it.relativeTo(rootOriginInRoot) },
                     onOpenNowPlaying = {
                         closeStartRect = null
@@ -705,7 +856,7 @@ fun MochyApp(
             }
 
             // Block any unconsumed touches from bleeding through to Home or MochyBottomDock while Now Playing is open.
-            if (homeReveal <= 0.01f) {
+            if (isHomePointerBlocked) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -757,8 +908,9 @@ fun MochyApp(
 
             // Full-screen Now Playing overlay synced to heroProgress
             val currentTrack = state.currentTrack
-            if (heroProgress > 0.005f && currentTrack != null) {
+            if (isNowPlayingMounted && currentTrack != null) {
                 val isLiked = state.likedKeys.contains(MochyDatabase.trackKey(currentTrack))
+                HeroProgressBridge(heroProgressState) { heroProgress ->
                 NowPlayingScreen(
                     track = currentTrack,
                     state = state,
@@ -811,12 +963,17 @@ fun MochyApp(
                     },
                     onClose = {
                         closeStartRect = null
+                        npDragOffsetYState.floatValue = 0f
                         nowPlayingOpen = false
                     },
                     onCloseFromDrag = { visualOffsetY ->
-                        val startBase = if (npPage == "artwork") safeNpVisualDst else safeCompactDst
+                        val startBase = if (npPage == "artwork") safeNpDst else safeCompactDst
                         closeStartRect = startBase?.translate(0f, visualOffsetY)
+                        npDragOffsetYState.floatValue = 0f
                         nowPlayingOpen = false
+                    },
+                    onDragOffsetChanged = { dragY ->
+                        npDragOffsetYState.floatValue = dragY
                     },
                     onPlayPause = viewModel::playPause,
                     onSeek = viewModel::seekTo,
@@ -843,6 +1000,21 @@ fun MochyApp(
                         nowPlayingOpen = false
                         viewModel.openArtist(currentTrack.artistBrowseId, currentTrack.artist, currentTrack.artUrl)
                     },
+                    onArtistNameClick = { artistName ->
+                        VideoPlaybackBridge.setFullscreen(false)
+                        nowPlayingOpen = false
+                        val isPrimary = currentTrack.artist.trim().startsWith(artistName.trim(), ignoreCase = true)
+                        if (isPrimary && currentTrack.artistBrowseId.isNotEmpty()) {
+                            viewModel.openArtist(currentTrack.artistBrowseId, artistName, currentTrack.artUrl)
+                        } else {
+                            viewModel.openArtistByName(artistName, currentTrack.artUrl)
+                        }
+                    },
+                    onAlbumClick = {
+                        VideoPlaybackBridge.setFullscreen(false)
+                        nowPlayingOpen = false
+                        viewModel.openAlbumByTrack(currentTrack)
+                    },
                     videoState = videoState,
                     isVideoQualitySheetOpen = videoQualitySheetOpen,
                     onOpenFullscreenVideo = { VideoPlaybackBridge.setFullscreen(true) },
@@ -850,6 +1022,7 @@ fun MochyApp(
                     errorText = state.statusError,
                     onDismissError = viewModel::dismissError,
                 )
+                }
             }
 
             // Shared-element flying hero cover overlay across Artwork, Lyrics, and Queue (matches Desktop Main.qml:636-654).
@@ -858,7 +1031,9 @@ fun MochyApp(
             val src = safeSrcRect
             val dst = if (!nowPlayingOpen && closeStartRect != null) closeStartRect else baseDst
             val heroArt = state.artwork
-            if (useHeroCoverFlight && baseDst != null && dst != null) {
+            val isLiveVideoPersistent = currentTrack?.preferVideo == true && videoState.isVideoActive && !videoState.isFullscreen
+            val suppressStaticHeroCover = isLiveVideoPersistent && videoState.videoWidth > 0 && videoState.videoHeight > 0
+            if (!suppressStaticHeroCover && useHeroCoverFlight && baseDst != null && dst != null) {
                 val baseSq = baseDst.toCenteredSquare()
                 val srcSq = src.toCenteredSquare()
                 val dstSq = dst.toCenteredSquare()
@@ -874,7 +1049,7 @@ fun MochyApp(
                         .align(Alignment.TopStart)
                         .requiredSize(with(density) { layoutSize.toDp() })
                         .graphicsLayer {
-                            val p = heroProgress
+                            val p = heroProgressState.value
                             val curL = lerpFloat(srcSq.left, dstSq.left, p)
                             val curT = lerpFloat(srcSq.top, dstSq.top, p)
                             val curSize = lerpFloat(srcSq.width, dstSq.width, p).coerceAtLeast(1f)
@@ -886,12 +1061,194 @@ fun MochyApp(
                             scaleY = s
                             shape = RoundedCornerShape(lerpFloat(srcCornerPx, dstCornerPx, p) / s)
                             clip = true
-                            alpha = if (heroFlyActive) 1f else 0f
+                            alpha = if (useHeroCoverFlight && p in 0.005f..0.9999f) 1f else 0f
                         }
                         .drawWithContent {
                             if (heroFlyActive) drawContent()
                         },
                 )
+            }
+
+            // Single persistent morphing TextureView across Artwork, Lyrics, Queue & MiniPlayer.
+            // Keeps one ExoPlayer surface bound continuously (zero rebind churn, zero black flash, zero static cover flash).
+            if (isLiveVideoPersistent && safeSrcRect != null && dst != null) {
+                var persistentVideoView by remember { mutableStateOf<android.view.TextureView?>(null) }
+                var persistentOwnerToken by remember { mutableIntStateOf(0) }
+                val srcCornerPx = with(density) { 12.dp.toPx() }
+                val dstCornerPx = with(density) { (if (npPage == "artwork") 14.dp else 11.dp).toPx() }
+                val t = heroProgressState.value.coerceIn(0f, 1f)
+                val subT = npSubPageProgressState.value.coerceIn(0f, 1f)
+                val liveDragY = if (nowPlayingOpen) npDragOffsetYState.floatValue else 0f
+                val npRect = safeNpDst ?: dst
+                val cmpRect = safeCompactDst ?: dst
+                val npCornerPx = with(density) { 14.dp.toPx() }
+                val cmpCornerPx = with(density) { 8.dp.toPx() }
+                val restingL = lerpFloat(npRect.left, cmpRect.left, subT)
+                val restingT = lerpFloat(npRect.top, cmpRect.top, subT) + liveDragY
+                val restingW = lerpFloat(npRect.width, cmpRect.width, subT)
+                val restingH = lerpFloat(npRect.height, cmpRect.height, subT)
+                val restingCornerPx = lerpFloat(npCornerPx, cmpCornerPx, subT)
+                val targetL = if (!nowPlayingOpen && closeStartRect != null) closeStartRect!!.left else restingL
+                val targetT = if (!nowPlayingOpen && closeStartRect != null) closeStartRect!!.top else restingT
+                val targetW = if (!nowPlayingOpen && closeStartRect != null) closeStartRect!!.width else restingW
+                val targetH = if (!nowPlayingOpen && closeStartRect != null) closeStartRect!!.height else restingH
+                val targetCornerPx = if (!nowPlayingOpen && closeStartRect != null) {
+                    if (npPage == "artwork") npCornerPx else cmpCornerPx
+                } else restingCornerPx
+                val curL = lerpFloat(safeSrcRect.left, targetL, t)
+                val curT = lerpFloat(safeSrcRect.top, targetT, t)
+                val curW = lerpFloat(safeSrcRect.width, targetW, t).coerceAtLeast(1f)
+                val curH = lerpFloat(safeSrcRect.height, targetH, t).coerceAtLeast(1f)
+                val curCornerPx = lerpFloat(with(density) { 8.dp.toPx() }, targetCornerPx, t)
+                val curCornerDp = with(density) { curCornerPx.toDp() }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .graphicsLayer {
+                            translationX = curL
+                            translationY = curT
+                            shape = RoundedCornerShape(curCornerDp)
+                            clip = true
+                        }
+                        .size(
+                            width = with(density) { curW.toDp() },
+                            height = with(density) { curH.toDp() },
+                        ),
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            android.view.TextureView(ctx).apply {
+                                isClickable = false
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                                clipToOutline = true
+                                outlineProvider = object : android.view.ViewOutlineProvider() {
+                                    override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                                        val r = (tag as? Float) ?: curCornerPx
+                                        outline.setRoundRect(0, 0, view.width, view.height, r.coerceAtLeast(0f))
+                                    }
+                                }
+                                tag = curCornerPx
+                                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                                    val tv = v as android.view.TextureView
+                                    val vw = videoState.videoWidth.toFloat()
+                                    val vh = videoState.videoHeight.toFloat()
+                                    val viewW = tv.width.toFloat()
+                                    val viewH = tv.height.toFloat()
+                                    if (vw > 0f && vh > 0f && viewW > 0f && viewH > 0f) {
+                                        val videoRatio = vw / vh
+                                        val viewRatio = viewW / viewH
+                                        val sx = if (videoRatio > viewRatio) videoRatio / viewRatio else 1f
+                                        val sy = if (videoRatio > viewRatio) 1f else viewRatio / videoRatio
+                                        val m = android.graphics.Matrix()
+                                        m.setScale(sx, sy, viewW * 0.5f, viewH * 0.5f)
+                                        tv.setTransform(m)
+                                    }
+                                    tv.invalidateOutline()
+                                }
+                                persistentVideoView = this
+                                persistentOwnerToken = VideoPlaybackBridge.attachTextureView(this)
+                            }
+                        },
+                        update = { tv ->
+                            tv.isClickable = false
+                            tv.isFocusable = false
+                            tv.isFocusableInTouchMode = false
+                            if (persistentVideoView !== tv) {
+                                persistentVideoView = tv
+                                persistentOwnerToken = VideoPlaybackBridge.attachTextureView(tv)
+                            }
+                            if ((tv.tag as? Float) != curCornerPx) {
+                                tv.tag = curCornerPx
+                                tv.invalidateOutline()
+                            }
+                            val vw = videoState.videoWidth.toFloat()
+                            val vh = videoState.videoHeight.toFloat()
+                            val viewW = tv.width.toFloat()
+                            val viewH = tv.height.toFloat()
+                            if (vw > 0f && vh > 0f && viewW > 0f && viewH > 0f) {
+                                val videoRatio = vw / vh
+                                val viewRatio = viewW / viewH
+                                val sx = if (videoRatio > viewRatio) videoRatio / viewRatio else 1f
+                                val sy = if (videoRatio > viewRatio) 1f else viewRatio / videoRatio
+                                val matrix = android.graphics.Matrix()
+                                matrix.setScale(sx, sy, viewW * 0.5f, viewH * 0.5f)
+                                tv.setTransform(matrix)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Inline video controls rendered strictly ABOVE the persistent root TextureView
+                    // (below modal sheets like VideoQualitySheet / TrackSheets and FullscreenVideoOverlay).
+                    if (nowPlayingOpen && npPage == "artwork" && subT < 0.04f && t > 0.94f && kotlin.math.abs(liveDragY) < 4f && !videoState.isFullscreen) {
+                        com.mochy.android.ui.components.VideoQualityPill(
+                            label = com.mochy.android.playback.VideoSurfaceOwnership.formatPillLabel(
+                                isAuto = videoState.isAutoQuality,
+                                selectedHeight = videoState.selectedQualityHeight,
+                                activeHeight = videoState.videoHeight,
+                                fallbackLabel = videoState.resolutionLabel,
+                                isSwitching = videoState.isSwitchingQuality,
+                                switchingTargetLabel = videoState.switchingTargetLabel,
+                            ),
+                            isSwitching = videoState.isSwitchingQuality,
+                            enabled = true,
+                            onClick = { videoQualitySheetOpen = true },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp),
+                        )
+                        // Redesigned modern bottom-right 4-corner outward bracket fullscreen button.
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                                .size(44.dp)
+                                .clickable(onClick = { VideoPlaybackBridge.setFullscreen(true) }),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.Black.copy(alpha = 0.48f))
+                                    .border(0.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                androidx.compose.foundation.Canvas(modifier = Modifier.size(16.dp)) {
+                                    val stroke = 1.75.dp.toPx()
+                                    val arm = size.minDimension * 0.30f
+                                    val w = size.width
+                                    val h = size.height
+                                    val cap = androidx.compose.ui.graphics.StrokeCap.Round
+                                    val c = Color(0xF2FFFFFF)
+                                    // Top-left bracket
+                                    drawLine(c, Offset(0f, arm), Offset(0f, 0f), stroke, cap)
+                                    drawLine(c, Offset(0f, 0f), Offset(arm, 0f), stroke, cap)
+                                    // Top-right bracket
+                                    drawLine(c, Offset(w - arm, 0f), Offset(w, 0f), stroke, cap)
+                                    drawLine(c, Offset(w, 0f), Offset(w, arm), stroke, cap)
+                                    // Bottom-left bracket
+                                    drawLine(c, Offset(0f, h - arm), Offset(0f, h), stroke, cap)
+                                    drawLine(c, Offset(0f, h), Offset(arm, h), stroke, cap)
+                                    // Bottom-right bracket
+                                    drawLine(c, Offset(w - arm, h), Offset(w, h), stroke, cap)
+                                    drawLine(c, Offset(w, h), Offset(w, h - arm), stroke, cap)
+                                }
+                            }
+                        }
+                    }
+                }
+                androidx.compose.runtime.DisposableEffect(Unit) {
+                    onDispose {
+                        val tv = persistentVideoView
+                        val tok = persistentOwnerToken
+                        if (tv != null && tok != 0) {
+                            VideoPlaybackBridge.detachTextureView(tv, tok)
+                        }
+                        persistentVideoView = null
+                        persistentOwnerToken = 0
+                    }
+                }
             }
 
             // Crisp opaque single-image fullscreen layer (no scale double-image bleed-through).
@@ -975,6 +1332,25 @@ fun MochyApp(
                 )
             }
 
+            com.mochy.android.ui.components.SwitchAccountPopoverOverlay(
+                visible = showAccountPopover,
+                signedIn = state.ytSignedIn,
+                accountName = state.ytAccountName,
+                accountHandle = state.ytAccountHandle,
+                accountAvatarUrl = state.ytAccountAvatarUrl,
+                accounts = state.ytAccounts,
+                selectedAccountIndex = state.ytAccounts.indexOfFirst { it.isSelected }.coerceAtLeast(0),
+                onDismiss = { showAccountPopover = false },
+                onSelectAccount = viewModel::selectAccountProfile,
+                onAddAccount = { showWebLogin = true },
+                onManageAccounts = {
+                    activeTab = 4
+                },
+                onOpenSettings = {
+                    activeTab = 4
+                },
+            )
+
             if (showWebLogin) {
                 YouTubeLoginOverlay(
                     onCookiesReady = { cookies ->
@@ -1005,6 +1381,9 @@ private fun HomeScreen(
             if (p.playlistId == "LM") liked = p else rest += p
         }
         listOf(liked) + rest
+    }
+    val visibleShelves = remember(state.ytHomeShelves) {
+        state.ytHomeShelves.filterNot { it.title.contains("radio", ignoreCase = true) }
     }
 
     LazyColumn(
@@ -1058,7 +1437,7 @@ private fun HomeScreen(
                     contentPadding = PaddingValues(horizontal = 18.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(MOOD_CHIPS) { mood ->
+                    items(MOOD_CHIPS, key = { it }) { mood ->
                         val active = state.selectedMoodFilter == mood
                         Box(
                             modifier = Modifier
@@ -1094,8 +1473,7 @@ private fun HomeScreen(
                 item { Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White) } }
             }
 
-            val visibleShelves = state.ytHomeShelves.filterNot { it.title.contains("radio", ignoreCase = true) }
-            items(visibleShelves) { shelf ->
+            itemsIndexed(visibleShelves, key = { i, s -> "shelf_${s.title}_$i" }) { _, shelf ->
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(shelf.title, color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 18.dp))
                     if (shelf.playlists.isNotEmpty()) {
@@ -1147,7 +1525,7 @@ private fun SearchScreen(
     onQueryChange: (String) -> Unit,
     onClearRecents: () -> Unit,
     onRemoveRecent: (String) -> Unit,
-    onTapRecent: (String) -> Unit,
+    onTapRecent: (RecentSearchEntry) -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
     onMore: (Track) -> Unit,
     onOpenArtist: (ArtistSummary) -> Unit = {},
@@ -1180,8 +1558,8 @@ private fun SearchScreen(
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = Color.White.copy(alpha = 0.42f),
                 unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
-                focusedContainerColor = Color(0x66121624),
-                unfocusedContainerColor = Color(0x4D121624),
+                focusedContainerColor = Color(0x55101012),
+                unfocusedContainerColor = Color(0x3D101012),
                 focusedTextColor = Color.White,
                 unfocusedTextColor = Color.White,
             ),
@@ -1200,7 +1578,7 @@ private fun SearchScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(if (active) Color.White else Color(0x55121624))
+                            .background(if (active) Color.White else Color(0x40101012))
                             .border(
                                 width = 1.dp,
                                 color = if (active) Color.White else Color.White.copy(alpha = 0.22f),
@@ -1229,7 +1607,7 @@ private fun SearchScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(if (active) Color.White else Color(0x55121624))
+                                .background(if (active) Color.White else Color(0x40101012))
                                 .border(
                                     width = 1.dp,
                                     color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
@@ -1256,7 +1634,7 @@ private fun SearchScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(if (active) Color.White else Color(0x55121624))
+                                .background(if (active) Color.White else Color(0x40101012))
                                 .border(
                                     width = 1.dp,
                                     color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
@@ -1334,29 +1712,74 @@ private fun SearchScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (state.recentSearches.isNotEmpty()) {
-                    item {
+                    item(key = "hdr_recently_searched") {
                         Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Recent Searches", color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            Text("Clear", color = Color.White.copy(alpha = 0.68f), fontFamily = InterFontFamily, fontSize = 12.sp, modifier = Modifier.clickable(onClick = onClearRecents).padding(6.dp))
+                            Text("Recently Searched", color = Color.White, fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                            Text("Clear", color = Color(0xFFFF453A), fontFamily = InterFontFamily, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.clickable(onClick = onClearRecents).padding(6.dp))
                         }
                     }
-                    items(state.recentSearches, key = { it.query }) { entry ->
+                    items(state.recentSearches, key = { it.stableKey }) { entry ->
                         val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(entry.artUrl, 192), entry.artUrl) {
                             if (value == null && entry.artUrl.isNotEmpty()) value = ArtworkLoader.load(entry.artUrl, maxDimPx = 192)
                         }
-                        LiquidGlassSurface(
-                            modifier = Modifier.fillMaxWidth().clickable { onTapRecent(entry.query) },
-                            cornerRadius = 15.dp,
-                            tintAlpha = 0.48f,
-                            borderAlpha = 0.22f,
-                            elevation = 4.dp,
+                        val recentTrack = remember(entry.trackJson) { entry.toTrackOrNull() }
+                        val isLiked = (entry.entityType == "song" || entry.entityType == "video") &&
+                            recentTrack != null && state.likedKeys.contains(MochyDatabase.trackKey(recentTrack))
+                        val isArtist = entry.entityType == "artist"
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onTapRecent(entry) },
                         ) {
-                            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                ArtworkBox(bitmap = bmp, size = 38.dp, corner = 9.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(modifier = Modifier.width(16.dp), contentAlignment = Alignment.Center) {
+                                    if (isLiked) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Star,
+                                            contentDescription = "Liked",
+                                            tint = Color(0xFFFFD60A),
+                                            modifier = Modifier.size(11.dp),
+                                        )
+                                    }
+                                }
+                                if (isArtist) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0x40141416))
+                                            .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (bmp != null) {
+                                            Image(bmp!!.asImageBitmap(), contentDescription = entry.displayTitle, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                        } else {
+                                            Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                } else {
+                                    ArtworkBox(bitmap = bmp, size = 42.dp, corner = 9.dp)
+                                }
                                 Spacer(Modifier.width(12.dp))
-                                Text(entry.query, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                IconButton(onClick = { onRemoveRecent(entry.query) }, modifier = Modifier.size(32.dp)) {
-                                    Icon(painterResource(R.drawable.ic_close), contentDescription = "Remove", tint = Color.White.copy(alpha = 0.62f), modifier = Modifier.size(15.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(entry.displayTitle, color = Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val sub = entry.subtitle.ifBlank { entry.entityType.replaceFirstChar { it.uppercase() } }
+                                    if (sub.isNotBlank()) {
+                                        Text(sub, color = Color.White.copy(alpha = 0.64f), fontFamily = InterFontFamily, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (recentTrack != null) {
+                                    IconButton(onClick = { onMore(recentTrack) }, modifier = Modifier.size(32.dp)) {
+                                        Icon(painterResource(R.drawable.ic_more), contentDescription = "More", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(16.dp))
+                                    }
+                                } else {
+                                    IconButton(onClick = { onRemoveRecent(entry.stableKey) }, modifier = Modifier.size(32.dp)) {
+                                        Icon(painterResource(R.drawable.ic_close), contentDescription = "Remove", tint = Color.White.copy(alpha = 0.62f), modifier = Modifier.size(15.dp))
+                                    }
                                 }
                             }
                         }
@@ -1366,6 +1789,12 @@ private fun SearchScreen(
                 }
             }
         } else {
+            val rankedYtSongs = remember(state.ytSearchResults, state.likedKeys) {
+                sortTracksLikedFirst(state.ytSearchResults, state.likedKeys)
+            }
+            val rankedLocalSongs = remember(filteredLocal, state.likedKeys) {
+                sortTracksLikedFirst(filteredLocal, state.likedKeys)
+            }
             if (state.ytSearchLoading) {
                 Box(Modifier.fillMaxWidth().padding(14.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.dp) }
             }
@@ -1393,20 +1822,28 @@ private fun SearchScreen(
                 ) {
                     when (state.selectedSearchCategory) {
                         SearchCategory.TOP_RESULTS -> {
-                            if (state.ytSearchResults.isNotEmpty()) {
+                            if (rankedYtSongs.isNotEmpty()) {
                                 item(key = "hdr_songs") { SearchSectionHeader("Songs") }
-                                itemsIndexed(state.ytSearchResults, key = { i, t -> "yt_${t.ytVideoId}_$i" }) { _, track ->
-                                    TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
-                                        onPlayTrack(listOf(track), 0)
-                                    }
+                                itemsIndexed(rankedYtSongs, key = { i, t -> "yt_${t.ytVideoId}_$i" }) { _, track ->
+                                    SearchLikedTrackRow(
+                                        track = track,
+                                        isLiked = state.likedKeys.contains(MochyDatabase.trackKey(track)),
+                                        isCurrent = state.currentTrack?.id == track.id,
+                                        onMore = { onMore(track) },
+                                        onClick = { onPlayTrack(listOf(track), 0) },
+                                    )
                                 }
                             }
-                            if (filteredLocal.isNotEmpty()) {
+                            if (rankedLocalSongs.isNotEmpty()) {
                                 item(key = "hdr_local") { SearchSectionHeader("Local Library", topPad = 8.dp) }
-                                itemsIndexed(filteredLocal, key = { i, t -> "sl_${t.id}_$i" }) { idx, track ->
-                                    TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
-                                        onPlayTrack(filteredLocal, idx)
-                                    }
+                                itemsIndexed(rankedLocalSongs, key = { i, t -> "sl_${t.id}_$i" }) { idx, track ->
+                                    SearchLikedTrackRow(
+                                        track = track,
+                                        isLiked = state.likedKeys.contains(MochyDatabase.trackKey(track)),
+                                        isCurrent = state.currentTrack?.id == track.id,
+                                        onMore = { onMore(track) },
+                                        onClick = { onPlayTrack(rankedLocalSongs, idx) },
+                                    )
                                 }
                             }
                             if (state.ytAlbumResults.isNotEmpty()) {
@@ -1460,22 +1897,30 @@ private fun SearchScreen(
                             }
                         }
                         SearchCategory.SONGS -> {
-                            if (state.ytSearchResults.isNotEmpty()) {
-                                itemsIndexed(state.ytSearchResults, key = { i, t -> "tab_song_${t.ytVideoId}_$i" }) { _, track ->
-                                    TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
-                                        onPlayTrack(listOf(track), 0)
-                                    }
+                            if (rankedYtSongs.isNotEmpty()) {
+                                itemsIndexed(rankedYtSongs, key = { i, t -> "tab_song_${t.ytVideoId}_$i" }) { _, track ->
+                                    SearchLikedTrackRow(
+                                        track = track,
+                                        isLiked = state.likedKeys.contains(MochyDatabase.trackKey(track)),
+                                        isCurrent = state.currentTrack?.id == track.id,
+                                        onMore = { onMore(track) },
+                                        onClick = { onPlayTrack(listOf(track), 0) },
+                                    )
                                 }
                             }
-                            if (filteredLocal.isNotEmpty()) {
+                            if (rankedLocalSongs.isNotEmpty()) {
                                 item(key = "hdr_songs_local") { SearchSectionHeader("Local Library", topPad = 8.dp) }
-                                itemsIndexed(filteredLocal, key = { i, t -> "tab_sl_${t.id}_$i" }) { idx, track ->
-                                    TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
-                                        onPlayTrack(filteredLocal, idx)
-                                    }
+                                itemsIndexed(rankedLocalSongs, key = { i, t -> "tab_sl_${t.id}_$i" }) { idx, track ->
+                                    SearchLikedTrackRow(
+                                        track = track,
+                                        isLiked = state.likedKeys.contains(MochyDatabase.trackKey(track)),
+                                        isCurrent = state.currentTrack?.id == track.id,
+                                        onMore = { onMore(track) },
+                                        onClick = { onPlayTrack(rankedLocalSongs, idx) },
+                                    )
                                 }
                             }
-                            if (!state.ytSearchLoading && state.ytSearchResults.isEmpty() && filteredLocal.isEmpty()) {
+                            if (!state.ytSearchLoading && rankedYtSongs.isEmpty() && rankedLocalSongs.isEmpty()) {
                                 item(key = "empty_songs") { EmptyNote("No songs found.") }
                             }
                         }
@@ -1539,6 +1984,70 @@ private fun SearchSectionHeader(title: String, topPad: Dp = 0.dp) {
     )
 }
 
+private fun sortTracksLikedFirst(tracks: List<Track>, likedKeys: Set<String>): List<Track> {
+    if (tracks.isEmpty()) return tracks
+    val seen = LinkedHashSet<String>(tracks.size)
+    val likedOfficial = ArrayList<Track>()
+    val official = ArrayList<Track>(tracks.size)
+    val likedOther = ArrayList<Track>()
+    val others = ArrayList<Track>(tracks.size)
+    for (t in tracks) {
+        val k = MochyDatabase.trackKey(t)
+        if (!seen.add(k)) continue
+        val isLiked = k in likedKeys
+        val isOfficial = t.musicVideoType == com.mochy.android.online.YouTubeMusicClient.MUSIC_VIDEO_TYPE_ATV
+        when {
+            isOfficial && isLiked -> likedOfficial.add(t)
+            isOfficial -> official.add(t)
+            isLiked -> likedOther.add(t)
+            else -> others.add(t)
+        }
+    }
+    return likedOfficial + official + likedOther + others
+}
+
+@Composable
+private fun SearchLikedTrackRow(
+    track: Track,
+    isLiked: Boolean,
+    isCurrent: Boolean,
+    onMore: () -> Unit,
+    onClick: () -> Unit,
+) {
+    val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(track.artUrl, 192), track.artUrl) {
+        if (value == null && track.artUrl.isNotEmpty()) value = ArtworkLoader.load(track.artUrl, maxDimPx = 192)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (isCurrent) Color.White.copy(alpha = 0.14f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(start = 6.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(modifier = Modifier.width(16.dp), contentAlignment = Alignment.Center) {
+            if (isLiked) {
+                Icon(
+                    imageVector = Icons.Rounded.Star,
+                    contentDescription = "Liked",
+                    tint = Color(0xFFFFD60A),
+                    modifier = Modifier.size(11.dp),
+                )
+            }
+        }
+        ArtworkBox(bitmap = bmp, size = 44.dp, corner = 9.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(track.title, color = if (isCurrent) Color(0xFF8BE9FD) else Color.White, fontFamily = InterFontFamily, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(track.artist, color = Color.White.copy(alpha = 0.64f), fontFamily = InterFontFamily, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconButton(onClick = onMore, modifier = Modifier.size(32.dp)) {
+            Icon(painterResource(R.drawable.ic_more), contentDescription = "More", tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
 @Composable
 private fun SearchArtistChipCard(artist: ArtistSummary, onClick: () -> Unit) {
     val bmp by produceState<Bitmap?>(initialValue = ArtworkLoader.getMemoryCached(artist.thumbnailUrl, 220), artist.thumbnailUrl) {
@@ -1553,14 +2062,14 @@ private fun SearchArtistChipCard(artist: ArtistSummary, onClick: () -> Unit) {
             modifier = Modifier
                 .size(80.dp)
                 .clip(CircleShape)
-                .background(Color(0x55181C2C))
+                .background(Color(0x40141416))
                 .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             if (bmp != null) {
                 Image(bmp!!.asImageBitmap(), contentDescription = artist.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
-                Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(30.dp))
+                Icon(painterResource(R.drawable.ic_about_brand_logo), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(30.dp))
             }
         }
         Text(artist.name, color = Color.White, fontFamily = InterFontFamily, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1584,14 +2093,14 @@ private fun SearchArtistRow(artist: ArtistSummary, onClick: () -> Unit) {
             modifier = Modifier
                 .size(54.dp)
                 .clip(CircleShape)
-                .background(Color(0x55181C2C))
+                .background(Color(0x40141416))
                 .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             if (bmp != null) {
                 Image(bmp!!.asImageBitmap(), contentDescription = artist.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             } else {
-                Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(22.dp))
+                Icon(painterResource(R.drawable.ic_small_brand_logo), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(22.dp))
             }
         }
         Spacer(Modifier.width(12.dp))
@@ -1659,7 +2168,7 @@ private fun SearchVideoPreviewCard(track: Track, onClick: () -> Unit) {
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color(0x55181C2C))
+                .background(Color(0x40141416))
                 .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center,
         ) {
@@ -1701,7 +2210,7 @@ private fun SearchVideoRow(
                 .width(112.dp)
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0x55181C2C))
+                .background(Color(0x40141416))
                 .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center,
         ) {
@@ -1816,7 +2325,7 @@ private fun LibraryScreen(
         when (selectedFilter) {
             "Liked" -> {
                 if (state.likedTracks.isEmpty()) {
-                    item { EmptyNote("No liked songs yet. Tap ♡ in Now Playing to save favorites.") }
+                    item { EmptyNote("No liked songs yet. Tap ★ in Now Playing to save favorites.") }
                 } else {
                     itemsIndexed(state.likedTracks, key = { i, t -> "lk_${t.id}_$i" }) { idx, track ->
                         TrackRow(track, isCurrent = state.currentTrack?.id == track.id, onMore = { onMore(track) }) {
@@ -1916,14 +2425,14 @@ private fun LibraryScreen(
                                     modifier = Modifier
                                         .size(44.dp)
                                         .clip(CircleShape)
-                                        .background(Color(0x55181C2C))
+                                        .background(Color(0x40141416))
                                         .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (bmp != null) {
                                         Image(bmp!!.asImageBitmap(), contentDescription = artist.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                                     } else {
-                                        Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
+                                        Icon(painterResource(R.drawable.ic_account_brand_logo), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
                                     }
                                 }
                                 Spacer(Modifier.width(12.dp))
@@ -2373,7 +2882,7 @@ private fun PermissionCard(onRequestPermission: () -> Unit, onPickFile: () -> Un
     LiquidGlassSurface(modifier = Modifier.fillMaxWidth().padding(20.dp), cornerRadius = 22.dp, tintAlpha = 0.65f) {
         Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Allow Audio Access", color = Color.White, fontFamily = InterFontFamily, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("Grant access to your music files so Mochy can scan FLAC, ALAC, MP3, M4A, Opus, and WAV tracks.", color = Color.White.copy(alpha = 0.80f), fontFamily = InterFontFamily, fontSize = 14.sp)
+            Text("Grant access to your music files so Shruti can scan FLAC, ALAC, MP3, M4A, Opus, and WAV tracks.", color = Color.White.copy(alpha = 0.80f), fontFamily = InterFontFamily, fontSize = 14.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = onRequestPermission, colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF0C0D12)), shape = RoundedCornerShape(50)) {
                     Text("Grant Access", fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold)
@@ -2387,19 +2896,35 @@ private fun PermissionCard(onRequestPermission: () -> Unit, onPickFile: () -> Un
 }
 
 @Composable
+private fun HeroProgressBridge(
+    progressState: State<Float>,
+    content: @Composable (Float) -> Unit,
+) {
+    content(progressState.value)
+}
+
+@Composable
 internal fun ArtworkBox(bitmap: Bitmap?, size: Dp, corner: Dp) {
     Box(
         modifier = Modifier
             .size(size)
             .clip(RoundedCornerShape(corner))
-            .background(Color(0x55181C2C))
+            .background(Color(0x40141416))
             .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(corner)),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
             Image(bitmap = bitmap.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         } else {
-            Icon(painterResource(R.drawable.ic_mochy_mark), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(size * 0.44f))
+            val markDp = size * 0.44f
+            val markRes = when {
+                markDp <= 21.dp -> R.drawable.ic_account_brand_logo
+                markDp <= 24.dp -> R.drawable.ic_small_brand_logo
+                markDp <= 28.dp -> R.drawable.ic_header_brand_logo
+                markDp <= 36.dp -> R.drawable.ic_about_brand_logo
+                else -> R.drawable.ic_mochy_mark
+            }
+            Icon(painterResource(markRes), contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(markDp))
         }
     }
 }

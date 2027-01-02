@@ -47,8 +47,8 @@ internal fun MiniPlayerProgressBar(
     durationMs: Long,
     modifier: Modifier = Modifier,
 ) {
-    val positionMs by positionMsFlow.collectAsState()
-    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    // Read positionMs strictly inside Canvas draw lambda so 31 Hz ticks never recompose.
+    val positionMsState = positionMsFlow.collectAsState()
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -56,6 +56,7 @@ internal fun MiniPlayerProgressBar(
             .height(2.dp)
             .clip(RoundedCornerShape(1.dp)),
     ) {
+        val progress = if (durationMs > 0L) (positionMsState.value.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
         drawRect(color = Color.White.copy(alpha = 0.16f))
         val fillW = size.width * progress
         if (fillW > 0.5f) {
@@ -85,7 +86,7 @@ internal fun MiniPlayerBar(
             .clickable(onClick = onOpen),
         cornerRadius = 32.dp,
         tintAlpha = 0.94f,
-        tintColor = Color(0xFF0E111A),
+        tintColor = Color(0xFF0C0C0E),
         borderAlpha = 0.32f,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -105,9 +106,17 @@ internal fun MiniPlayerBar(
                         .onGloballyPositioned { onArtPositioned(it.boundsInRoot()) }
                         .graphicsLayer { alpha = if (hideThumbForHero) 0f else 1f },
                 ) {
-                    ArtworkBox(bitmap = state.artwork, size = 44.dp, corner = 12.dp)
+                    if (track.preferVideo) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 64.dp, height = 36.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                    } else {
+                        ArtworkBox(bitmap = state.artwork, size = 44.dp, corner = 12.dp)
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         track.title,
@@ -134,7 +143,9 @@ internal fun MiniPlayerBar(
                                 modifier = Modifier.weight(1f, fill = false),
                             )
                         }
-                        AudioQualityBadge(track = track, compact = true, onClick = onQualityClick)
+                        if (!track.preferVideo) {
+                            AudioQualityBadge(track = track, compact = true, onClick = onQualityClick)
+                        }
                     }
                 }
                 IconButton(onClick = onPrevious, modifier = Modifier.size(32.dp)) {

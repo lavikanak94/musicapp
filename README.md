@@ -1,4 +1,4 @@
-# Mochy for Android
+# Shruti for Android
 
 Native **Kotlin / Jetpack Compose / Media3 ExoPlayer** music player for Android with a GPU-accelerated **OKLab Voronoi mosaic backdrop**, **Liquid Glass** chrome, **word-level karaoke lyrics**, local lossless library playback, and YouTube Music discovery/streaming.
 
@@ -20,7 +20,7 @@ Android companion port of the native desktop player (`mochy-omarchy`), built in 
 
 - **Local-First Lossless Playback & YouTube Music Integration**
   - Scans device audio via `MediaStore` (automatically filtering short voice notes and call recordings by default, with an optional toggle in Settings), parses raw FLAC `STREAMINFO` headers when `MediaExtractor` omits bit depth/sample rate (preserving `Hi-Res Lossless` for 24-bit/96 kHz files), and supports opening single files via system file picker ([MediaScanner.kt](app/src/main/java/com/mochy/android/data/MediaScanner.kt)).
-  - **Local-First Lossless Matching:** When an online result matches a local FLAC, ALAC, or WAV track on your device, Mochy automatically plays the local lossless master instead ([LocalTrackMatcher.kt](app/src/main/java/com/mochy/android/online/LocalTrackMatcher.kt)).
+  - **Local-First Lossless Matching:** When an online result matches a local FLAC, ALAC, or WAV track on your device, Shruti automatically plays the local lossless master instead ([LocalTrackMatcher.kt](app/src/main/java/com/mochy/android/online/LocalTrackMatcher.kt)).
   - **YouTube Music Discovery & Account Sign-In:** Browse Home shelves and playlists, search songs/albums/artists, and optionally sign in locally via in-app WebView (including multi-profile switching; credentials stay on device in local app preferences) ([YouTubeMusicClient.kt](app/src/main/java/com/mochy/android/online/YouTubeMusicClient.kt), [YouTubeAuthManager.kt](app/src/main/java/com/mochy/android/online/YouTubeAuthManager.kt)).
   - **Audio-Only Streaming:** Resolves adaptive Opus/AAC streams via **NewPipeExtractor** (and TVHTML5 Samsung fallback) with HTTP stream pre-verification (un-ranged GET + open-ended `bytes=0-` reading up to 8 KB from byte 0; bounded `bytes=0-65535` slice probe for `C=ANDROID`/`C=IOS` clients) and matching HTTP headers to minimize mid-track `403` errors ([NewPipeStreamResolver.kt](app/src/main/java/com/mochy/android/online/NewPipeStreamResolver.kt)).
   - **Queue + Infinite `Automix (∞)`:** Separate **Up Next** user queue and **Automix (`RDAMVM`)** autoplay recommendations inside Now Playing.
@@ -93,7 +93,7 @@ app/src/main/java/com/mochy/android/
 
 - **Honest quality labels:** Online streams are compressed adaptive audio (Opus/AAC) from YouTube and are never labeled lossless. True lossless badges apply only to verified local lossless files (`FLAC`, `ALAC`, `WAV`).
 - **Local-only credentials:** Optional YouTube Music sign-in cookies are stored strictly locally on-device to fetch your personalized Home shelves and playlists.
-- **Online lyrics lookup:** When enabled in Settings, Mochy sends track title, artist, album, and duration to public lyrics APIs (`lrclib.net`, BetterLyrics, Unison, LyricsPlus, BiniLyrics, SimpMusic). Can be toggled off in Settings.
+- **Online lyrics lookup:** When enabled in Settings, Shruti sends track title, artist, album, and duration to public lyrics APIs (`lrclib.net`, BetterLyrics, Unison, LyricsPlus, BiniLyrics, SimpMusic). Can be toggled off in Settings.
 
 ---
 

@@ -823,7 +823,7 @@ class MochyPlaybackService : MediaSessionService() {
             .build()
         val trackSelector = DefaultTrackSelector(this).apply {
             parameters = buildUponParameters()
-                .setMaxVideoSize(Int.MAX_VALUE, 1080)
+                .setMaxVideoSize(Int.MAX_VALUE, 2160)
                 .setMaxAudioBitrate(Int.MAX_VALUE)
                 .build()
         }
@@ -833,6 +833,7 @@ class MochyPlaybackService : MediaSessionService() {
             .setBandwidthMeter(bandwidthMeter)
             .setTrackSelector(trackSelector)
             .setAudioAttributes(audioAttributes, true)
+            .setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
             .setHandleAudioBecomingNoisy(true)
             .build()
         // Keep volume locked at 1.0 (matches desktop policy; hardware buttons control output level).
@@ -865,11 +866,20 @@ class MochyPlaybackService : MediaSessionService() {
         return mediaSession
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        return START_NOT_STICKY
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         val p = player
-        if (p == null || !p.playWhenReady || p.mediaItemCount == 0) {
-            stopSelf()
-        }
+        Log.i("MochyTask", "onTaskRemoved fired -> pausing, stopping, clearing foreground, stopping self")
+        p?.playWhenReady = false
+        p?.pause()
+        p?.stop()
+        VideoPlaybackBridge.detachService()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {

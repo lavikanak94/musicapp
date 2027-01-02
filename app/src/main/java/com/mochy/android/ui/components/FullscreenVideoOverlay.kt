@@ -64,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -141,7 +142,7 @@ fun FullscreenVideoOverlay(
 
     val handleClose: () -> Unit = {
         qualitySheetOpen = false
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         onClose()
     }
     val curHandleClose by rememberUpdatedState(handleClose)
@@ -162,7 +163,7 @@ fun FullscreenVideoOverlay(
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
@@ -170,7 +171,7 @@ fun FullscreenVideoOverlay(
         activity?.requestedOrientation = if (isLandscapeRequested) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
@@ -216,8 +217,8 @@ fun FullscreenVideoOverlay(
     val safeAspect = videoState.aspectRatio.coerceIn(0.5f, 2.5f)
     val videoFrameModifier = if (isInLandscape) {
         Modifier
-            .fillMaxHeight()
-            .aspectRatio(safeAspect, matchHeightConstraintsFirst = true)
+            .fillMaxWidth()
+            .aspectRatio(safeAspect, matchHeightConstraintsFirst = false)
     } else {
         Modifier
             .fillMaxWidth()
@@ -227,7 +228,8 @@ fun FullscreenVideoOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .clipToBounds(),
         contentAlignment = Alignment.Center,
     ) {
         Box(

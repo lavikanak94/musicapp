@@ -40,6 +40,7 @@ data class AccountInfo(
     val name: String = "",
     val handle: String = "",
     val accounts: List<AccountProfile> = emptyList(),
+    val avatarUrl: String = "",
 )
 
 data class AccountProfile(
@@ -49,6 +50,7 @@ data class AccountProfile(
     val authUser: Int = 0,
     val isSelected: Boolean = false,
     val datasyncIdToken: String = "",
+    val avatarUrl: String = "",
 )
 
 data class AutomixPage(
@@ -936,24 +938,25 @@ object YouTubeMusicClient {
     suspend fun searchSongs(query: String, authHeaders: Map<String, String>): List<Track> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
-        val onBehalfOf = authHeaders["X-Goog-PageId"].orEmpty()
+        // Query the public un-personalized catalog so signed-in cookies/history don't bury official ATV masters.
+        val searchHeaders = emptyMap<String, String>()
         // Fetch general search first to capture YouTube Music's top musicCardShelfRenderer match.
         val generalBody = postJson(
             "$ORIGIN/youtubei/v1/search?prettyPrint=false",
-            webRemixPayload(mapOf("query" to trimmed), onBehalfOf),
-            authHeaders,
+            webRemixPayload(mapOf("query" to trimmed)),
+            searchHeaders,
         ) ?: return@withContext emptyList()
         val generalTracks = parseSearchSongs(generalBody)
         val topCard = generalTracks.firstOrNull()
 
-        val filterParams = cachedSongsFilterParams.ifEmpty {
-            extractFilterParam(generalBody, "songs").also { if (it.isNotEmpty()) cachedSongsFilterParams = it }
+        val filterParams = extractFilterParam(generalBody, "songs").also {
+            if (it.isNotEmpty()) cachedSongsFilterParams = it
         }
         val filteredTracks = if (filterParams.isNotEmpty()) {
             postJson(
                 "$ORIGIN/youtubei/v1/search?prettyPrint=false",
-                webRemixPayload(mapOf("query" to trimmed, "params" to filterParams), onBehalfOf),
-                authHeaders,
+                webRemixPayload(mapOf("query" to trimmed, "params" to filterParams)),
+                searchHeaders,
             )?.let(::parseSearchSongs).orEmpty()
         } else emptyList()
 
@@ -1614,7 +1617,8 @@ object YouTubeMusicClient {
         val hdr = findFirstObject(root, "activeAccountHeaderRenderer") ?: return AccountInfo(false)
         val name = joinRuns(hdr.optJSONObject("accountName"))
         val handle = joinRuns(hdr.optJSONObject("channelHandle"))
-        return AccountInfo(signedIn = true, name = name, handle = handle)
+        val avatarUrl = extractThumb(hdr.optJSONObject("accountPhoto"))
+        return AccountInfo(signedIn = true, name = name, handle = handle, avatarUrl = avatarUrl)
     }
 
     fun parseAccountsList(json: String): List<AccountProfile> {
@@ -1646,8 +1650,9 @@ object YouTubeMusicClient {
                             }
                         }
                         val dedupKey = "$name|$handle|$pageId|$datasyncIdToken"
+                        val avatarUrl = extractThumb(ai.optJSONObject("accountPhoto"))
                         if (name.isNotEmpty() && seen.add(dedupKey)) {
-                            out += AccountProfile(name, handle, pageId, authUser, selected, datasyncIdToken)
+                            out += AccountProfile(name, handle, pageId, authUser, selected, datasyncIdToken, avatarUrl)
                         }
                     }
                     val keys = value.keys()

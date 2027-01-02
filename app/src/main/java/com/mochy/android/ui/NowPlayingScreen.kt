@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -135,6 +136,7 @@ internal fun NowPlayingScreen(
     onQueueTap: () -> Unit = { onPageChange(if (activePage == "queue") "artwork" else "queue") },
     onClose: () -> Unit,
     onCloseFromDrag: (Float) -> Unit,
+    onDragOffsetChanged: (Float) -> Unit = {},
     onPlayPause: () -> Unit,
     onSeek: (Long) -> Unit,
     onNext: () -> Unit,
@@ -156,6 +158,8 @@ internal fun NowPlayingScreen(
     onMoreTrack: (Track) -> Unit,
     onPlayPlayedHistoryIndex: (Int) -> Unit = {},
     onArtistClick: (() -> Unit)? = null,
+    onArtistNameClick: ((String) -> Unit)? = null,
+    onAlbumClick: (() -> Unit)? = null,
     videoState: VideoPlaybackState = VideoPlaybackState(),
     isVideoQualitySheetOpen: Boolean = false,
     onOpenFullscreenVideo: () -> Unit = {},
@@ -254,6 +258,10 @@ internal fun NowPlayingScreen(
         }
     }
     val animatedDragY by animateFloatAsState(dragOffsetY, spring(stiffness = Spring.StiffnessMedium), label = "dragY")
+    val visualDragOffsetY = if (dragOffsetY > 0f) dragOffsetY else animatedDragY
+    LaunchedEffect(visualDragOffsetY) {
+        onDragOffsetChanged(visualDragOffsetY)
+    }
     val canCaptureRestingRects = !isDismissing && dragOffsetY <= 0.5f && animatedDragY <= 0.5f && heroProgress >= 0.9999f && !heroFlyActive
     var stageOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var localNpArtRect by remember { mutableStateOf<Rect?>(null) }
@@ -276,8 +284,8 @@ internal fun NowPlayingScreen(
         state.artwork != null &&
         localNpArtRect != null && !localNpArtRect!!.isEmpty
     // Phased text fades so the flying cover clears header/lyrics before text turns legible (zero slicing/double title).
-    val artTitleAlpha = (1f - (morphProgress / 0.35f)).coerceIn(0f, 1f)
-    val morphedContentAlpha = ((morphProgress - 0.48f) / 0.52f).coerceIn(0f, 1f)
+    val artTitleAlpha = (1f - (morphProgress / 0.28f)).coerceIn(0f, 1f)
+    val morphedContentAlpha = ((morphProgress - 0.50f) / 0.50f).coerceIn(0f, 1f)
     val morphedContentSlidePx = with(density) { 8.dp.toPx() }
 
     Box(
@@ -437,7 +445,7 @@ internal fun NowPlayingScreen(
                                     spotColor = glowColor,
                                 )
                                 .clip(RoundedCornerShape(if (isVideoTrack) 18.dp else 14.dp))
-                                .background(if (isVideoTrack) Color.Black else Color(0x44181C2C))
+                                .background(if (isVideoTrack) Color.Transparent else Color(0x44181C2C))
                                 .then(
                                     if (isVideoTrack) {
                                         Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
@@ -447,7 +455,7 @@ internal fun NowPlayingScreen(
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (attachInlineSurface) {
+                            if (false && attachInlineSurface) {
                                 AndroidView(
                                     factory = { ctx ->
                                         TextureView(ctx).apply {
@@ -483,7 +491,8 @@ internal fun NowPlayingScreen(
                             }
                             // Keep high-res artwork directly underneath until the currently attached
                             // TextureView paints a live frame (fades cleanly over 180ms — zero black flash).
-                            if (!isVideoTrack || inlineCoverAlpha > 0.01f) {
+                            val hasLiveVideoDims = isVideoTrack && videoState.videoWidth > 0 && videoState.videoHeight > 0
+                            if (!hasLiveVideoDims && (!isVideoTrack || inlineCoverAlpha > 0.01f)) {
                                 if (state.artwork != null) {
                                     Image(
                                         bitmap = state.artwork.asImageBitmap(),
@@ -502,7 +511,7 @@ internal fun NowPlayingScreen(
                                     )
                                 }
                             }
-                            if (isVideoTrack && (inlineBuffering || (attachInlineSurface && !inlineSurfaceReady))) {
+                            if (isVideoTrack && inlineBuffering) {
                                 CircularProgressIndicator(
                                     color = Color.White,
                                     strokeWidth = 2.5.dp,
@@ -527,9 +536,9 @@ internal fun NowPlayingScreen(
                             // Auto-hiding inline corner controls (hidden buttons removed from hit-testing so blind
                             // corner taps wake controls instead of opening fullscreen or the quality sheet).
                             androidx.compose.animation.AnimatedVisibility(
-                                visible = isVideoTrack && !videoState.isFullscreen && !isMorphed && inlineControlsVisible,
-                                enter = fadeIn(tween(180)),
-                                exit = fadeOut(tween(220)),
+                                visible = false,
+                                enter = fadeIn(tween(150)),
+                                exit = fadeOut(tween(120)),
                                 modifier = Modifier.fillMaxSize(),
                             ) {
                                 Box(modifier = Modifier.fillMaxSize()) {
@@ -600,31 +609,42 @@ internal fun NowPlayingScreen(
                         .padding(bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val linkEnabled = !isMorphed && morphProgress < 0.5f
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            track.title,
-                            color = Color.White,
-                            fontFamily = InterFontFamily,
-                            fontSize = 23.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        com.mochy.android.ui.components.SyncedAppleMarquee(
+                            title = track.title,
+                            artist = "",
+                            titleStyle = androidx.compose.ui.text.TextStyle(
+                                color = Color.White,
+                                fontFamily = InterFontFamily,
+                                fontSize = 23.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.5).sp,
+                            ),
+                            artistStyle = androidx.compose.ui.text.TextStyle(
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            enabled = !isMorphed && heroProgress > 0.94f,
                         )
-                        val sub = FormatBadge.formatTrackSubtitle(track.artist, track.album)
-                        Text(
-                            sub,
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontFamily = InterFontFamily,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = if (onArtistClick != null && !isMorphed && morphProgress < 0.5f && track.artist.isNotBlank() && track.artist != "Unknown Artist") {
-                                Modifier.clickable(onClick = onArtistClick)
-                            } else {
-                                Modifier
-                            },
+                        com.mochy.android.ui.components.ClickableMetadataLine(
+                            artist = track.artist,
+                            album = track.album,
+                            style = androidx.compose.ui.text.TextStyle(
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            enabled = linkEnabled,
+                            onArtistClick = if (onArtistNameClick != null) {
+                                onArtistNameClick
+                            } else if (onArtistClick != null) {
+                                { onArtistClick() }
+                            } else null,
+                            onAlbumClick = onAlbumClick,
                         )
                     }
                     Spacer(Modifier.width(8.dp))
@@ -699,7 +719,15 @@ internal fun NowPlayingScreen(
                                 .clickable(enabled = isMorphed) { onPageChange("artwork") }
                                 .shadow(10.dp, RoundedCornerShape(11.dp), clip = false),
                         ) {
-                            ArtworkBox(bitmap = state.artwork, size = 58.dp, corner = 11.dp)
+                            if (track.preferVideo && videoState.isVideoActive) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 78.dp, height = 44.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                            } else {
+                                ArtworkBox(bitmap = state.artwork, size = 58.dp, corner = 11.dp)
+                            }
                         }
                         Spacer(Modifier.width(14.dp))
                         Column(
@@ -779,16 +807,11 @@ internal fun NowPlayingScreen(
                             targetState = displayedMorphedPage,
                             transitionSpec = {
                                 val toQueue = targetState == "queue"
-                                (fadeIn(tween(260, easing = OutCubicEase)) +
-                                    slideInVertically(tween(280, easing = OutCubicEase)) { h ->
-                                        (if (toQueue) 1 else -1) * (h / 24)
+                                (fadeIn(tween(150, delayMillis = 40, easing = OutCubicEase)) +
+                                    slideInVertically(tween(180, delayMillis = 40, easing = OutCubicEase)) { h ->
+                                        (if (toQueue) 1 else -1) * (h / 28)
                                     })
-                                    .togetherWith(
-                                        fadeOut(tween(180, easing = OutCubicEase)) +
-                                            slideOutVertically(tween(220, easing = OutCubicEase)) { h ->
-                                                (if (toQueue) -1 else 1) * (h / 24)
-                                            },
-                                    )
+                                    .togetherWith(fadeOut(tween(90, easing = OutCubicEase)))
                             },
                             label = "morphedSubPage",
                         ) { subPage ->
@@ -817,8 +840,7 @@ internal fun NowPlayingScreen(
                                         .graphicsLayer {
                                             compositingStrategy = CompositingStrategy.Offscreen
                                         }
-                                        .drawWithContent {
-                                            drawContent()
+                                        .drawWithCache {
                                             val topFadePx = 24.dp.toPx().coerceAtMost(size.height * 0.15f)
                                             val topFadeEnd = if (size.height > 0f) {
                                                 (topFadePx / size.height).coerceIn(0f, 0.25f)
@@ -831,15 +853,21 @@ internal fun NowPlayingScreen(
                                             } else {
                                                 1f
                                             }
-                                            drawRect(
-                                                brush = Brush.verticalGradient(
-                                                    0.0f to Color.Transparent,
-                                                    topFadeEnd to Color.White,
-                                                    botFadeStart to Color.White,
-                                                    1.0f to Color.Transparent,
-                                                ),
-                                                blendMode = BlendMode.DstIn,
+                                            val queueFadeBrush = Brush.verticalGradient(
+                                                0.0f to Color.Transparent,
+                                                topFadeEnd to Color.White,
+                                                botFadeStart to Color.White,
+                                                1.0f to Color.Transparent,
+                                                startY = 0f,
+                                                endY = size.height,
                                             )
+                                            onDrawWithContent {
+                                                drawContent()
+                                                drawRect(
+                                                    brush = queueFadeBrush,
+                                                    blendMode = BlendMode.DstIn,
+                                                )
+                                            }
                                         },
                                 )
                             } else {
