@@ -202,7 +202,11 @@ object LrcParser {
                             if (txt.isEmpty()) continue
                             val targetList = if (inheritedBg) bgWords else leadWords
                             if (txt.isBlank()) {
-                                if (targetList.isNotEmpty() && !targetList.last().text.endsWith(" ")) {
+                                // Ignore pretty-printed XML newlines/indentation between inline spans so
+                                // split words like "<span>Good</span>\n    <span>bye</span>" stay in ONE WordGroup.
+                                // Preserve genuine inline spaces/tabs (no newline).
+                                val isPrettyPrintBreak = txt.contains('\n') || txt.contains('\r')
+                                if (!isPrettyPrintBreak && targetList.isNotEmpty() && !targetList.last().text.endsWith(" ")) {
                                     val prev = targetList.removeAt(targetList.lastIndex)
                                     targetList += prev.copy(text = prev.text + " ")
                                 }
@@ -433,8 +437,13 @@ object LrcParser {
             val bgWords = mutableListOf<LyricWord>()
             var lastIdx = 0
             for (sm in spanRegex.findAll(inner)) {
-                val between = unescapeXml(inner.substring(lastIdx, sm.range.first))
-                if (between.isNotEmpty() && mainWords.isNotEmpty() && !mainWords.last().text.endsWith(" ")) {
+                val rawBetween = inner.substring(lastIdx, sm.range.first)
+                val hasBr = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE).containsMatchIn(rawBetween)
+                val between = unescapeXml(rawBetween.replace(Regex("<[^>]+>"), ""))
+                val isPrettyPrintBreak = !hasBr && between.isBlank() && (between.contains('\n') || between.contains('\r'))
+                if ((hasBr || (between.isNotEmpty() && !isPrettyPrintBreak)) &&
+                    mainWords.isNotEmpty() && !mainWords.last().text.endsWith(" ")
+                ) {
                     val prev = mainWords.removeAt(mainWords.lastIndex)
                     mainWords += prev.copy(text = prev.text + " ")
                 }

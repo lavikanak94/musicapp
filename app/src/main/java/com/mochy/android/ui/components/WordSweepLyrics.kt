@@ -58,7 +58,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -110,9 +110,9 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-// Gentle glide easing curve [0.28, 0.08, 0.22, 1.0] shared by scroll glide and active-line scale.
-internal const val LYRIC_GLIDE_DURATION_MS = 520
-internal val GlideEasing = CubicBezierEasing(0.28f, 0.08f, 0.22f, 1.0f)
+// Apple Music-inspired whole-page glide curve verified on device.
+internal const val LYRIC_GLIDE_DURATION_MS = 580
+internal val GlideEasing = CubicBezierEasing(0.30f, 0.05f, 0.22f, 1.0f)
 internal val InOutCubicEasing = CubicBezierEasing(0.645f, 0.045f, 0.355f, 1f)
 internal val OutCubicEasing = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
 
@@ -354,7 +354,6 @@ fun WordSweepLyricsPanel(
     val exitingMidGapAfterLine = if (!interludeState.active && lastMidGapAfterLine >= 0) lastMidGapAfterLine else -2
 
     val anchorState = remember(lyrics) { LyricAnchorState() }
-    var staggerSerial by remember(lyrics) { mutableIntStateOf(0) }
 
     val frameSnapshot = remember(lyrics, effectivePosDouble, glassQualityStr, interludeGaps) {
         if (lyrics == null) {
@@ -384,7 +383,6 @@ fun WordSweepLyricsPanel(
                     "[anchor-glide] idx=$scrollAnchorIdx effMs=${effectivePosDouble.roundToInt()} firstWordMs=$firstW leadMs=${if (firstW >= 0L) (effectivePosDouble - firstW).roundToInt() else 0}",
                 )
                 anchorState.monotonicAnchor = scrollAnchorIdx
-                staggerSerial++
             }
         }
     }
@@ -501,7 +499,7 @@ fun WordSweepLyricsPanel(
         val curEntry = displayEntries.getOrNull(desiredItem)
         lastScrolledTargetItem = desiredItem
         // Stepping straight from a collapsing IntroDots / MidInterludeDots to the very next Line:
-        // let the interlude slot's own 520 ms height collapse glide that Line up to offset 0 with zero overshoot.
+        // let the interlude slot's own height collapse glide that Line up to offset 0 with zero overshoot.
         val followsCollapsingDots = (prevEntry is LyricDisplayEntry.IntroDots || prevEntry is LyricDisplayEntry.MidInterludeDots) &&
             curEntry is LyricDisplayEntry.Line
         if (followsCollapsingDots && isFirstLineStarting) {
@@ -677,18 +675,23 @@ fun WordSweepLyricsPanel(
                             }
                             .nestedScroll(userScrollWatcher)
                             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                            .drawWithContent {
-                                drawContent()
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        0.0f to Color.Transparent,
-                                        topFeatherEnd to Color.White,
-                                        botFadeStart to Color.White,
-                                        botFadeEnd to Color.Transparent,
-                                        1.0f to Color.Transparent,
-                                    ),
-                                    blendMode = BlendMode.DstIn,
+                            .drawWithCache {
+                                val fadeBrush = Brush.verticalGradient(
+                                    0.0f to Color.Transparent,
+                                    topFeatherEnd to Color.White,
+                                    botFadeStart to Color.White,
+                                    botFadeEnd to Color.Transparent,
+                                    1.0f to Color.Transparent,
+                                    startY = 0f,
+                                    endY = size.height,
                                 )
+                                onDrawWithContent {
+                                    drawContent()
+                                    drawRect(
+                                        brush = fadeBrush,
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
                             },
                         contentPadding = PaddingValues(start = pagePadX, end = pagePadX, top = topPad, bottom = botPad),
                     ) {
@@ -743,10 +746,19 @@ fun WordSweepLyricsPanel(
                                     val bgStartMs = line.backgroundWords.firstOrNull()?.startMs ?: line.startMs
                                     val bgEndMs = line.backgroundWords.lastOrNull()?.endMs
                                         ?: (if (line.endMs > line.startMs) line.endMs else line.startMs + 4_000L)
+                                    val lineEndMs = maxOf(
+                                        line.endMs.toDouble(),
+                                        line.words.lastOrNull()?.endMs?.toDouble() ?: 0.0,
+                                    )
+                                    val inElevationReleaseTail = lyrics.isWordSynced &&
+                                        line.words.isNotEmpty() &&
+                                        effectivePosDouble >= line.startMs.toDouble() &&
+                                        effectivePosDouble <= lineEndMs + WORD_ELEVATION_RELEASE_TAIL_MS
                                     val rowPosDouble = if (
                                         st.active ||
                                         st.awakening > 0f ||
                                         rowAnchorDist in -1..1 ||
+                                        inElevationReleaseTail ||
                                         (hasBg && isBackgroundRowHot(effectivePosDouble, line.startMs, line.endMs, bgStartMs, bgEndMs))
                                     ) {
                                         effectivePosDouble
@@ -766,8 +778,6 @@ fun WordSweepLyricsPanel(
                                             isSynced = lyrics.isSynced,
                                             isWordSynced = lyrics.isWordSynced,
                                             isManualScroll = isManual,
-                                            staggerSerial = staggerSerial,
-                                            autoFollow = autoFollow,
                                             effectivePosDouble = rowPosDouble,
                                             metrics = metrics,
                                             glassQuality = glassQualityStr,

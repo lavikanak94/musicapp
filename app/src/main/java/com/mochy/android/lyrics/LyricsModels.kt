@@ -189,21 +189,21 @@ fun computeLyricsLayoutMetrics(
     // Desktop NowPlayingView.qml:235-243 dimensionless ratios, damped gently above fontScale=1.0
     // so accessibility large text stays clearly larger without blowing up wraps on compact phones.
     val rawMain = if (wide) {
-        minOf(safeH * 0.0485f, safeW * 0.068f).coerceIn(30f, 44f)
+        minOf(safeH * 0.056f, safeW * 0.080f).coerceIn(36f, 50f)
     } else {
-        minOf(safeW * 0.079f, safeH * 0.038f).coerceIn(27f, 36f)
+        minOf(safeW * 0.107f, safeH * 0.050f).coerceIn(34f, 45f)
     }
     val fsDamp = if (safeFs > 1f) 1f + (safeFs - 1f) * 0.45f else 1f
-    val mainFontSp = (rawMain / fsDamp).coerceIn(24f, 44f)
+    val mainFontSp = (rawMain / fsDamp).coerceIn(30f, 50f)
     val effectiveMainForSpacing = mainFontSp * safeFs
     val bgFontSp = (mainFontSp * 0.58f).coerceIn(17f, 24f)
     val entrySpacingDp = (effectiveMainForSpacing * (if (wide) 1.02f else 0.80f)).coerceIn(22f, 44f)
     val subLineGapDp = (effectiveMainForSpacing * (5f / 38f)).coerceIn(3f, 6f)
     val horizontalInsetDp = (safeW * 0.060f).coerceIn(20f, 36f)
-    val topPadDp = (effectiveMainForSpacing * 0.45f).coerceIn(12f, 20f)
-    val activeScale = 1.04f
-    val inactiveScale = 0.96f
-    // Reserve layout width headroom so scaling active lines to 1.04x around their edge TransformOrigin
+    val topPadDp = (effectiveMainForSpacing * 0.50f).coerceIn(14f, 24f)
+    val activeScale = 1.015f
+    val inactiveScale = 1.00f
+    // Reserve layout width headroom so scaling active lines to 1.015x around their edge TransformOrigin
     // stays flush to the margin rail without clipping or triggering line re-wraps.
     val textWidthFraction = 1f / activeScale
     return LyricsLayoutMetrics(

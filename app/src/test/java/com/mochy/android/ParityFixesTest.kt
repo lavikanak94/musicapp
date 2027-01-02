@@ -3938,4 +3938,433 @@ class ParityFixesTest {
             ),
         )
     }
+
+    @Test
+    fun ttmlPrettyPrintNewlineJoinsSplitWordWhileInlineSpaceSplits() {
+        val xml = """
+            <tt><body><div>
+              <p begin="00:01.000" end="00:04.000">
+                <span begin="00:01.000" end="00:01.500">Good</span>
+                <span begin="00:01.500" end="00:02.200">bye</span>
+              </p>
+              <p begin="00:05.000" end="00:07.000">
+                <span begin="00:05.000" end="00:05.600">Hello</span> <span begin="00:05.600" end="00:06.400">world</span>
+              </p>
+            </div></body></tt>
+        """.trimIndent()
+
+        // Both DOM walk and regex fallback must behave identically.
+        for (parsed in listOf(LrcParser.parseTtml(xml, "TTML"), LrcParser.parseTtmlFallbackRegex(xml, "TTML"))) {
+            assertEquals(2, parsed.lines.size)
+            assertEquals("Goodbye", parsed.lines[0].text)
+            assertEquals(1, parsed.lines[0].wordGroups.size)
+            assertEquals(2, parsed.lines[0].wordGroups[0].syllables.size)
+
+            assertEquals("Hello world", parsed.lines[1].text)
+            assertEquals(2, parsed.lines[1].wordGroups.size)
+            assertEquals("Hello ", parsed.lines[1].wordGroups[0].syllables[0].text)
+            assertEquals("world", parsed.lines[1].wordGroups[1].syllables[0].text)
+        }
+    }
+
+    @Test
+    fun flatBaselineWideFeatherAndDiffusedBloomEnvelope() {
+        // Locked flat baseline: zero vertical lift/displacement across all durations & progress.
+        assertEquals(0f, com.mochy.android.ui.components.WORD_LIFT_MAX_DP, 0.0001f)
+        for (p in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
+            assertEquals(0f, com.mochy.android.ui.components.computeWordLiftDp(p, 150.0, true), 0.0001f)
+            assertEquals(0f, com.mochy.android.ui.components.computeWordLiftDp(p, 1_100.0, true), 0.0001f)
+        }
+
+        // Envelope endpoints are strictly exact 0.
+        assertEquals(0f, com.mochy.android.ui.components.computeWordEnvelope(0f, 300.0), 0.0001f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWordEnvelope(1f, 300.0), 0.0001f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWordEnvelope(0f, 1_200.0), 0.0001f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWordEnvelope(1f, 1_200.0), 0.0001f)
+
+        // Short word (< 750 ms): C1-smooth zero-slope sin^2(pi * p).
+        assertEquals(1.0f, com.mochy.android.ui.components.computeWordEnvelope(0.5f, 400.0), 0.001f)
+        assertEquals(0.5f, com.mochy.android.ui.components.computeWordEnvelope(0.25f, 400.0), 0.001f)
+        assertEquals(0.5f, com.mochy.android.ui.components.computeWordEnvelope(0.75f, 400.0), 0.001f)
+
+        // Held word (>= 750 ms): C2 attack (0..0.26), flat sustained plateau (0.26..0.74), release (0.74..1.0).
+        assertEquals(1f, com.mochy.android.ui.components.computeWordEnvelope(0.30f, 1_200.0), 0.0001f)
+        assertEquals(1f, com.mochy.android.ui.components.computeWordEnvelope(0.50f, 1_200.0), 0.0001f)
+        assertEquals(1f, com.mochy.android.ui.components.computeWordEnvelope(0.70f, 1_200.0), 0.0001f)
+
+        // Whole-word continuous sweep maps real syllable timestamps onto prefix width breakpoints.
+        val syls = listOf(LyricWord("Good", 1_000L, 1_500L), LyricWord("bye", 1_500L, 2_500L))
+        val widths = floatArrayOf(0f, 0.6f, 1f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWholeWordSweep(true, 900.0, syls, widths), 0.0001f)
+        assertEquals(0.3f, com.mochy.android.ui.components.computeWholeWordSweep(true, 1_250.0, syls, widths), 0.001f)
+        assertEquals(0.6f, com.mochy.android.ui.components.computeWholeWordSweep(true, 1_500.0, syls, widths), 0.001f)
+        assertEquals(0.8f, com.mochy.android.ui.components.computeWholeWordSweep(true, 2_000.0, syls, widths), 0.001f)
+        assertEquals(1f, com.mochy.android.ui.components.computeWholeWordSweep(true, 2_600.0, syls, widths), 0.0001f)
+
+        // Wide font-proportional feather spans ~1.20x fontSize on medium/held words ("Why", "above?")
+        // and stays clamped smoothly on short connectors ("do").
+        val fDo = com.mochy.android.ui.components.computeSweepFeather(spanWidthPx = 48f, fontPx = 42f)
+        val fWhy = com.mochy.android.ui.components.computeSweepFeather(spanWidthPx = 84f, fontPx = 42f)
+        val fAbove = com.mochy.android.ui.components.computeSweepFeather(spanWidthPx = 140f, fontPx = 42f)
+        assertEquals(0.46f, fDo, 0.001f)
+        assertEquals(50.4f, 2f * fWhy * 84f, 0.5f)
+        assertEquals(50.4f, 2f * fAbove * 140f, 0.5f)
+
+        // Soft diffused bloom peaks higher on held words than quick connectors, returning to exact 0 at sweep = 0 / 1.
+        val shortBloom = com.mochy.android.ui.components.computeWholeWordBloom(SyllableVisualState.ACTIVE, 0.5f, 150.0, highQuality = true, glowScale = 0.78f)
+        val heldBloom = com.mochy.android.ui.components.computeWholeWordBloom(SyllableVisualState.ACTIVE, 0.5f, 1_100.0, highQuality = true, glowScale = 0.78f)
+        assertTrue(shortBloom > 0f && shortBloom < 0.6f)
+        assertTrue(heldBloom > shortBloom * 2.5f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWholeWordBloom(SyllableVisualState.ACTIVE, 0f, 1_100.0, highQuality = true), 0.0001f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWholeWordBloom(SyllableVisualState.ACTIVE, 1f, 1_100.0, highQuality = true), 0.0001f)
+        assertEquals(0f, com.mochy.android.ui.components.computeWholeWordBloom(SyllableVisualState.PAST, 0.5f, 1_100.0, highQuality = true), 0.0001f)
+
+        // Larger font metrics and near-flat active scale remain intact.
+        val phone = computeLyricsLayoutMetrics(393f, 852f, fontScale = 1.0f)
+        assertTrue(phone.mainFontSp in 34f..45f)
+        assertEquals(1.015f, phone.activeScale, 0.0001f)
+        assertEquals(1.00f, phone.inactiveScale, 0.0001f)
+    }
+
+    @Test
+    fun wordElevationSmoothC2ReleaseTailAndPreferredGlowLocked() {
+        // Preferred glow constant remains locked at 1.05f.
+        assertEquals(1.05f, com.mochy.android.ui.components.WHOLE_WORD_BLOOM_AMOUNT, 0.0001f)
+        // Exact dual-layer rest budget sum: 0.70 + 0.45 == 1.15dp.
+        assertEquals(
+            com.mochy.android.ui.components.SUNG_REST_LIFT_DP,
+            com.mochy.android.ui.components.WORD_REST_LIFT_DP + com.mochy.android.ui.components.LETTER_REST_LIFT_DP,
+            0.0001f,
+        )
+        assertEquals(1.15f, com.mochy.android.ui.components.SUNG_REST_LIFT_DP, 0.0001f)
+        assertEquals(0.70f, com.mochy.android.ui.components.WORD_REST_LIFT_DP, 0.0001f)
+        assertEquals(0.45f, com.mochy.android.ui.components.LETTER_REST_LIFT_DP, 0.0001f)
+        assertEquals(2000.0, com.mochy.android.ui.components.EMPHASIS_START_MS, 0.0001)
+        assertEquals(2700.0, com.mochy.android.ui.components.EMPHASIS_FULL_MS, 0.0001)
+        assertEquals(0.30f, com.mochy.android.ui.components.WORD_EXTRA_LIFT_DP, 0.0001f)
+        assertEquals(1.20f, com.mochy.android.ui.components.LETTER_EXTRA_LIFT_DP, 0.0001f)
+        assertEquals(0.007f, com.mochy.android.ui.components.WORD_PULSE_SCALE_DELTA, 0.0001f)
+        assertEquals(0.030f, com.mochy.android.ui.components.LETTER_PULSE_SCALE_DELTA, 0.0001f)
+
+        assertEquals(2100.0, com.mochy.android.ui.components.WORD_ELEVATION_RELEASE_TAIL_MS, 0.0001)
+
+        // Normal phrasing words up to 2000 ms (including "does" ~1500ms and "beating?" ~1900ms):
+        // zero extra pulse, exact scale == 1.000f throughout, calm one-way lift 0 -> 1.15dp, parked forever.
+        for (dur in listOf(400.0, 650.0, 950.0, 1_500.0, 1_900.0, 2_000.0)) {
+            val s = 1_000.0
+            val e = s + dur
+            assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f), com.mochy.android.ui.components.computeWordMotion(s - 50.0, s, e))
+            assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f), com.mochy.android.ui.components.computeWordMotion(s, s, e))
+            val endRise = s + (dur * 1.55).coerceIn(580.0, 1650.0)
+            var prevLift = 0f
+            for (frac in listOf(0.15, 0.35, 0.5, 0.75, 0.9, 1.0)) {
+                val m = com.mochy.android.ui.components.computeWordMotion(s + (endRise - s) * frac, s, e)
+                assertTrue("normal dur=$dur frac=$frac lift=${m.liftDp} < $prevLift", m.liftDp >= prevLift)
+                assertEquals(1f, m.scale, 0.0001f)
+                prevLift = m.liftDp
+            }
+            assertEquals(1.15f, prevLift, 0.0001f)
+            assertTrue("normal settle inside 1700ms tail", endRise < e + 1_700.0)
+            for (dt in listOf(600.0, 1_700.0, 10_000.0)) {
+                val after = com.mochy.android.ui.components.computeWordMotion(e + dt, s, e)
+                assertEquals(1.15f, after.liftDp, 0.0001f)
+                assertEquals(1f, after.scale, 0.0001f)
+            }
+        }
+
+        // Mid-emphasis word (2350 ms): partial smooth emphasis (0 < w < 1), holds strictly inside bounds.
+        val midDur = 2_350.0
+        val midStart = 1_500.0
+        val midEnd = midStart + midDur
+        val midAllUp = midEnd
+        val midReleaseEnd = com.mochy.android.ui.components.computeWordHoldReleaseEndMs(midStart, midEnd, midAllUp)
+        val midHold = com.mochy.android.ui.components.computeWordMotion(midAllUp, midStart, midEnd, midAllUp, midReleaseEnd)
+        assertTrue("mid-hold peak lift (${midHold.liftDp}) strictly between 1.15 and 2.65", midHold.liftDp > 1.15f && midHold.liftDp < 2.65f)
+        assertTrue("mid-hold peak scale (${midHold.scale}) strictly between 1.00 and 1.038", midHold.scale > 1.00f && midHold.scale < 1.038f)
+        val midSettle = com.mochy.android.ui.components.computeWordLayerSettleEndMs(midStart, midEnd, midAllUp)
+        assertTrue("midSettle ($midSettle) strictly inside midEnd + 1700ms", midSettle < midEnd + 1_700.0)
+        assertEquals(1.15f, com.mochy.android.ui.components.computeWordMotion(midSettle, midStart, midEnd, midAllUp, midReleaseEnd).liftDp, 0.0001f)
+        assertEquals(1f, com.mochy.android.ui.components.computeWordMotion(midSettle, midStart, midEnd, midAllUp, midReleaseEnd).scale, 0.0001f)
+
+        // Combined fallback motion on long held word ("cry?" ~3050 ms):
+        // rises cleanly in 450..950 ms to peak (2.65dp, 1.007*1.030), holds flat until allUpMs == wordEndMs,
+        // then releases C2-smoothly over 750..1250 ms to rest.
+        val longDur = 3_050.0
+        val longStart = 2_000.0
+        val longEnd = longStart + longDur
+        val longAllUp = longEnd
+        val longReleaseEnd = com.mochy.android.ui.components.computeWordHoldReleaseEndMs(longStart, longEnd, longAllUp)
+        val wordRiseDone = longStart + minOf((longDur * 0.35).coerceIn(450.0, 950.0), longDur)
+        assertEquals(longStart + 950.0, wordRiseDone, 0.0001)
+        assertEquals(longEnd + (longDur * 0.34).coerceIn(750.0, 1_250.0), longReleaseEnd, 0.0001)
+
+        val atRiseDone = com.mochy.android.ui.components.computeWordMotion(wordRiseDone, longStart, longEnd, longAllUp, longReleaseEnd)
+        val atAllUp = com.mochy.android.ui.components.computeWordMotion(longAllUp, longStart, longEnd, longAllUp, longReleaseEnd)
+        assertEquals(2.65f, atRiseDone.liftDp, 0.0005f)
+        assertEquals(1.007f * 1.030f, atRiseDone.scale, 0.0005f)
+        assertEquals(2.65f, atAllUp.liftDp, 0.0005f)
+        assertEquals(1.007f * 1.030f, atAllUp.scale, 0.0005f)
+
+        // Strictly falling during unified release (allUpMs -> releaseEndMs).
+        var prevDown = atAllUp.scale
+        for (frac in listOf(0.15, 0.35, 0.5, 0.7, 0.85, 1.0)) {
+            val pos = longAllUp + (longReleaseEnd - longAllUp) * frac
+            val m = com.mochy.android.ui.components.computeWordMotion(pos, longStart, longEnd, longAllUp, longReleaseEnd)
+            assertTrue("expected monotonic release descent at frac=$frac: ${m.scale} >= $prevDown", m.scale < prevDown)
+            prevDown = m.scale
+        }
+        assertEquals(1f, prevDown, 0.0001f)
+
+        val settleEnd = com.mochy.android.ui.components.computeWordLayerSettleEndMs(longStart, longEnd, longAllUp)
+        assertTrue("settleEnd ($settleEnd) strictly inside wordEnd + 1700ms (${longEnd + 1_700.0})", settleEnd < longEnd + 1_700.0)
+        assertEquals(1.15f, com.mochy.android.ui.components.computeWordMotion(settleEnd, longStart, longEnd, longAllUp, longReleaseEnd).liftDp, 0.0001f)
+        assertEquals(1f, com.mochy.android.ui.components.computeWordMotion(settleEnd, longStart, longEnd, longAllUp, longReleaseEnd).scale, 0.0001f)
+        assertEquals(2.65f, com.mochy.android.ui.components.computeWordElevationDp(longAllUp, longStart, longEnd), 0.0005f)
+        assertEquals(1.15f, com.mochy.android.ui.components.computeWordElevationDp(settleEnd + 500.0, longStart, longEnd), 0.0001f)
+
+        // Smooth continuity across start, riseDone, allUpMs (wordEndMs), and settleEnd.
+        for (boundary in listOf(longStart, wordRiseDone, longEnd, settleEnd)) {
+            val before = com.mochy.android.ui.components.computeWordMotion(boundary - 0.5, longStart, longEnd, longAllUp, longReleaseEnd)
+            val at = com.mochy.android.ui.components.computeWordMotion(boundary, longStart, longEnd, longAllUp, longReleaseEnd)
+            val after = com.mochy.android.ui.components.computeWordMotion(boundary + 0.5, longStart, longEnd, longAllUp, longReleaseEnd)
+            assertTrue("combined lift jump at $boundary: ${before.liftDp} -> ${at.liftDp} -> ${after.liftDp}",
+                kotlin.math.abs(at.liftDp - before.liftDp) < 0.01f && kotlin.math.abs(after.liftDp - at.liftDp) < 0.01f)
+            assertTrue("combined scale jump at $boundary: ${before.scale} -> ${at.scale} -> ${after.scale}",
+                kotlin.math.abs(at.scale - before.scale) < 0.002f && kotlin.math.abs(after.scale - at.scale) < 0.002f)
+        }
+    }
+
+    @Test
+    fun letterWaveStaggersSmoothlyAndSettlesFlushAtSungRest() {
+        // Normal words up to 2000 ms ("does" ~1500ms, "beating?" ~1900ms):
+        // word parks at (0.70, 1f), every letter parks at (0.45, 1f), combined == (1.15, 1f), zero scale pulse.
+        for (dur in listOf(400.0, 650.0, 950.0, 1_500.0, 1_900.0, 2_000.0)) {
+            val sStart = 3_000.0
+            val sEnd = sStart + dur
+            assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f),
+                com.mochy.android.ui.components.computeWordLayerMotion(sStart, sStart, sEnd))
+            val cDur = dur / 4.0
+            for (i in 0 until 4) {
+                val cs = sStart + i * cDur
+                val ce = cs + cDur
+                assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f),
+                    com.mochy.android.ui.components.computeLetterLayerMotion(sStart, sStart, sEnd, cs, ce))
+                var prev = 0f
+                for (t in 0..(dur.toInt() + 1_400) step 50) {
+                    val m = com.mochy.android.ui.components.computeLetterLayerMotion(sStart + t, sStart, sEnd, cs, ce)
+                    assertTrue("normal dur=$dur letter $i dipped at +$t: ${m.liftDp} < $prev", m.liftDp >= prev)
+                    assertEquals("normal dur=$dur letter $i magnified at +$t", 1f, m.scale, 0.0001f)
+                    prev = m.liftDp
+                }
+                val wParked = com.mochy.android.ui.components.computeWordLayerMotion(sEnd + 5_000.0, sStart, sEnd)
+                val lParked = com.mochy.android.ui.components.computeLetterLayerMotion(sEnd + 5_000.0, sStart, sEnd, cs, ce)
+                assertEquals(0.70f, wParked.liftDp, 0.0001f)
+                assertEquals(1f, wParked.scale, 0.0001f)
+                assertEquals(0.45f, lParked.liftDp, 0.0001f)
+                assertEquals(1f, lParked.scale, 0.0001f)
+                assertEquals(1.15f, wParked.liftDp + lParked.liftDp, 0.0001f)
+            }
+        }
+
+        // Long held word ("cry?", 3050 ms, 4 letters):
+        // Each letter rises smoothly with C2 cosine-tapered glide (950ms min floor, bounded 2.00x/+500ms stretch,
+        // capped at wordEndMs + 650ms), holds flat until allUpMs = max(wordEndMs, maxCharTraceEndMs),
+        // then ALL letters + word release together in exact unison!
+        val wStart = 1_000.0
+        val wDur = 3_050.0
+        val wEnd = wStart + wDur
+        val charCount = 4
+        val charDur = wDur / charCount // 762.5 ms each
+        val charStarts = DoubleArray(charCount) { i -> wStart + i * charDur }
+        val charEnds = DoubleArray(charCount) { i -> wStart + (i + 1) * charDur }
+        fun expectedTraceEnd(cs: Double, ce: Double): Double {
+            val cd = (ce - cs).coerceAtLeast(1.0)
+            val extra = (cd * 1.00).coerceAtMost(500.0)
+            return minOf(cs + maxOf(cd + extra, 950.0), wEnd + 650.0)
+        }
+        val c0DoneMs = expectedTraceEnd(charStarts[0], charEnds[0]) // wStart + 1262.5 ms
+        val allUpMs = maxOf(wEnd, (0 until charCount).maxOf { expectedTraceEnd(charStarts[it], charEnds[it]) }) // wEnd + 500.0 ms
+        val releaseEndMs = com.mochy.android.ui.components.computeWordHoldReleaseEndMs(wStart, wEnd, allUpMs)
+        assertEquals(wStart + 1_262.5, c0DoneMs, 0.0001)
+        assertEquals(wEnd + 500.0, allUpMs, 0.0001)
+        assertEquals(allUpMs + (wDur * 0.34).coerceIn(750.0, 1_250.0), releaseEndMs, 0.0001)
+        assertTrue("releaseEndMs ($releaseEndMs) strictly inside wordEnd + 2100ms", releaseEndMs < wEnd + 2_100.0)
+
+        // Unsung rest (0f, 1f) on both layers at posMs <= wordStartMs.
+        assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f),
+            com.mochy.android.ui.components.computeWordLayerMotion(wStart - 20.0, wStart, wEnd, allUpMs, releaseEndMs))
+        assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f),
+            com.mochy.android.ui.components.computeWordLayerMotion(wStart, wStart, wEnd, allUpMs, releaseEndMs))
+        for (i in 0 until charCount) {
+            assertEquals(com.mochy.android.ui.components.WordMotion(0f, 1f),
+                com.mochy.android.ui.components.computeLetterLayerMotion(wStart, wStart, wEnd, charStarts[i], charEnds[i], allUpMs, releaseEndMs))
+        }
+
+        // C2 cosine-tapered glide check on letter 0 at u=0.25, u=0.5, u=0.75 (max velocity 1.500x, F(u)+F(1-u)=1).
+        val c0Q1 = com.mochy.android.ui.components.computeLetterLayerMotion(
+            charStarts[0] + (c0DoneMs - charStarts[0]) * 0.25,
+            wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs,
+        )
+        val c0Mid = com.mochy.android.ui.components.computeLetterLayerMotion(
+            charStarts[0] + (c0DoneMs - charStarts[0]) * 0.5,
+            wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs,
+        )
+        val c0Q3 = com.mochy.android.ui.components.computeLetterLayerMotion(
+            charStarts[0] + (c0DoneMs - charStarts[0]) * 0.75,
+            wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs,
+        )
+        val rGlide = 1.0 / 3.0
+        val expectedGlideQ1 = (1.5 * (0.5 * 0.25 - (rGlide / (2.0 * Math.PI)) * kotlin.math.sin(Math.PI * 0.25 / rGlide))).toFloat()
+        assertEquals(1.65f * expectedGlideQ1, c0Q1.liftDp, 0.001f)
+        assertEquals(1f + 0.030f * expectedGlideQ1, c0Q1.scale, 0.0005f)
+        assertEquals(1.65f * 0.5f, c0Mid.liftDp, 0.001f)
+        assertEquals(1.65f, c0Q1.liftDp + c0Q3.liftDp, 0.001f)
+
+        // Unsung letters y and ? have NOT lifted early when letter 0 finishes tracing (charEnds[0] = 762.5 ms).
+        for (unsungIdx in 2 until charCount) {
+            val um = com.mochy.android.ui.components.computeLetterLayerMotion(charEnds[0], wStart, wEnd, charStarts[unsungIdx], charEnds[unsungIdx], allUpMs, releaseEndMs)
+            assertEquals("unsung letter $unsungIdx lifted early before charStartMs", 0f, um.liftDp, 0.0001f)
+            assertEquals("unsung letter $unsungIdx scaled early before charStartMs", 1f, um.scale, 0.0001f)
+        }
+        // When letter 0 completes its stretched rise (c0DoneMs = +1102.5 ms), it is at exact (1.65dp, 1.030f),
+        // r is smoothly rising with overlap, and y / ? are still untouched at (0dp, 1.000f).
+        val c0AtDone = com.mochy.android.ui.components.computeLetterLayerMotion(c0DoneMs, wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs)
+        assertEquals(1.65f, c0AtDone.liftDp, 0.0005f)
+        assertEquals(1.030f, c0AtDone.scale, 0.0005f)
+        val rAtC0Done = com.mochy.android.ui.components.computeLetterLayerMotion(c0DoneMs, wStart, wEnd, charStarts[1], charEnds[1], allUpMs, releaseEndMs)
+        assertTrue("r should be smoothly climbing during overlap (${rAtC0Done.liftDp})", rAtC0Done.liftDp > 0f && rAtC0Done.liftDp < 1.65f)
+        for (unsungIdx in 2 until charCount) {
+            val um = com.mochy.android.ui.components.computeLetterLayerMotion(c0DoneMs, wStart, wEnd, charStarts[unsungIdx], charEnds[unsungIdx], allUpMs, releaseEndMs)
+            assertEquals("unsung letter $unsungIdx lifted early at c0DoneMs", 0f, um.liftDp, 0.0001f)
+            assertEquals("unsung letter $unsungIdx scaled early at c0DoneMs", 1f, um.scale, 0.0001f)
+        }
+
+        // c stays locked flat at (1.65dp, 1.030f) across the entire hold until allUpMs.
+        var holdPos = c0DoneMs
+        while (holdPos <= allUpMs) {
+            val cm = com.mochy.android.ui.components.computeLetterLayerMotion(holdPos, wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs)
+            assertEquals("c drifted before allUpMs at $holdPos", 1.65f, cm.liftDp, 0.0005f)
+            assertEquals("c scale drifted before allUpMs at $holdPos", 1.030f, cm.scale, 0.0005f)
+            holdPos += 50.0
+        }
+
+        // Narrow-glyph anti-pop floor: a 120ms glyph stretches its rise to charStart + 950ms (never snaps at 700ms).
+        val narrowStart = wStart + 500.0
+        val narrowEnd = narrowStart + 120.0
+        val narrowAt700 = com.mochy.android.ui.components.computeLetterLayerMotion(narrowStart + 700.0, wStart, wEnd, narrowStart, narrowEnd, allUpMs, releaseEndMs)
+        assertTrue("narrow glyph finished too fast at 700ms: ${narrowAt700.liftDp}", narrowAt700.liftDp > 0f && narrowAt700.liftDp < 1.65f)
+        val narrowAtFloor = com.mochy.android.ui.components.computeLetterLayerMotion(narrowStart + 950.0, wStart, wEnd, narrowStart, narrowEnd, allUpMs, releaseEndMs)
+        assertEquals(1.65f, narrowAtFloor.liftDp, 0.0005f)
+        assertEquals(1.030f, narrowAtFloor.scale, 0.0005f)
+
+        // Short final glyph overhang cap: 100ms final glyph capped strictly at wordEndMs + 650ms,
+        // and worst-case releaseEndMs = wordEndMs + 650 + 1250 = wordEndMs + 1900 < wordEndMs + 2100.
+        val shortFinalStart = wEnd - 100.0
+        val shortFinalAllUp = minOf(shortFinalStart + 950.0, wEnd + 650.0)
+        assertEquals(wEnd + 650.0, shortFinalAllUp, 0.0001)
+        val worstCaseRelease = com.mochy.android.ui.components.computeWordHoldReleaseEndMs(wStart, wEnd, shortFinalAllUp)
+        assertTrue("worst-case releaseEnd ($worstCaseRelease) must stay < wordEnd + 2100ms", worstCaseRelease < wEnd + 2_100.0)
+        assertEquals(1.65f, com.mochy.android.ui.components.computeLetterLayerMotion(shortFinalAllUp, wStart, wEnd, shortFinalStart, wEnd, shortFinalAllUp, worstCaseRelease).liftDp, 0.0005f)
+
+        // At allUpMs, ALL 4 letters are flush at (1.65dp, 1.030f) and word carrier is flush at (1.00dp, 1.007f).
+        val wAtAllUp = com.mochy.android.ui.components.computeWordLayerMotion(allUpMs, wStart, wEnd, allUpMs, releaseEndMs)
+        assertEquals(1.00f, wAtAllUp.liftDp, 0.0005f)
+        assertEquals(1.007f, wAtAllUp.scale, 0.0005f)
+        for (i in 0 until charCount) {
+            val lm = com.mochy.android.ui.components.computeLetterLayerMotion(allUpMs, wStart, wEnd, charStarts[i], charEnds[i], allUpMs, releaseEndMs)
+            assertEquals("letter $i lift at allUpMs", 1.65f, lm.liftDp, 0.0005f)
+            assertEquals("letter $i scale at allUpMs", 1.030f, lm.scale, 0.0005f)
+        }
+
+        // UNIFIED slow release: all 4 letters descend in EXACT unison from allUpMs to releaseEndMs.
+        var prevLetterLift = 1.65f
+        var prevWordLift = 1.00f
+        for (frac in listOf(0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 1.0)) {
+            val pos = allUpMs + (releaseEndMs - allUpMs) * frac
+            val wm = com.mochy.android.ui.components.computeWordLayerMotion(pos, wStart, wEnd, allUpMs, releaseEndMs)
+            assertTrue("word release not strictly falling at frac=$frac: ${wm.liftDp} >= $prevWordLift", wm.liftDp < prevWordLift)
+            val l0 = com.mochy.android.ui.components.computeLetterLayerMotion(pos, wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs)
+            assertTrue("letter release not strictly falling at frac=$frac: ${l0.liftDp} >= $prevLetterLift", l0.liftDp < prevLetterLift)
+            for (i in 1 until charCount) {
+                val li = com.mochy.android.ui.components.computeLetterLayerMotion(pos, wStart, wEnd, charStarts[i], charEnds[i], allUpMs, releaseEndMs)
+                assertEquals("letter $i lift diverged from letter 0 during release at frac=$frac", l0.liftDp, li.liftDp, 0.0001f)
+                assertEquals("letter $i scale diverged from letter 0 during release at frac=$frac", l0.scale, li.scale, 0.0001f)
+            }
+            prevLetterLift = l0.liftDp
+            prevWordLift = wm.liftDp
+        }
+
+        // Combined dual-layer bounds: word <= (1.00dp, 1.007f), letter <= (1.65dp, 1.030f), combined <= (2.65dp, 1.038f).
+        var maxCombinedLift = 0f
+        var maxCombinedScale = 1f
+        for (t in 0..4_600 step 40) {
+            val pos = wStart + t.toDouble()
+            val wm = com.mochy.android.ui.components.computeWordLayerMotion(pos, wStart, wEnd, allUpMs, releaseEndMs)
+            assertTrue("word exceeded 1.00dp at +$t: ${wm.liftDp}", wm.liftDp <= 1.0001f && wm.liftDp >= 0f)
+            assertTrue("word exceeded 1.007f at +$t: ${wm.scale}", wm.scale <= 1.0071f && wm.scale >= 1f)
+            for (i in 0 until charCount) {
+                val lm = com.mochy.android.ui.components.computeLetterLayerMotion(pos, wStart, wEnd, charStarts[i], charEnds[i], allUpMs, releaseEndMs)
+                assertTrue("letter $i exceeded 1.65dp at +$t: ${lm.liftDp}", lm.liftDp <= 1.6501f && lm.liftDp >= 0f)
+                assertTrue("letter $i exceeded 1.030f at +$t: ${lm.scale}", lm.scale <= 1.0301f && lm.scale >= 1f)
+                val combinedLift = wm.liftDp + lm.liftDp
+                val combinedScale = wm.scale * lm.scale
+                assertTrue("combined lift exceeded 2.65dp at +$t: $combinedLift", combinedLift <= 2.6502f)
+                assertTrue("combined scale exceeded 1.038f at +$t: $combinedScale", combinedScale <= 1.038f)
+                if (combinedLift > maxCombinedLift) maxCombinedLift = combinedLift
+                if (combinedScale > maxCombinedScale) maxCombinedScale = combinedScale
+            }
+        }
+        assertEquals("expected exact dual peak lift", 2.65f, maxCombinedLift, 0.001f)
+        assertEquals("expected exact dual peak scale", 1.007f * 1.030f, maxCombinedScale, 0.001f)
+
+        // Settled tail: word == (0.70, 1f), every letter == (0.45, 1f), sum == (1.15, 1f), all < wordEnd + 2100ms.
+        val wordSettleEnd = com.mochy.android.ui.components.computeWordLayerSettleEndMs(wStart, wEnd, allUpMs)
+        val allSettledMs = maxOf(wordSettleEnd, releaseEndMs)
+        assertTrue("allSettledMs ($allSettledMs) strictly inside wordEnd + 2100ms (${wEnd + 2_100.0})", allSettledMs < wEnd + 2_100.0)
+        for (pos in listOf(allSettledMs, allSettledMs + 50.0, wEnd + 5_000.0)) {
+            val wm = com.mochy.android.ui.components.computeWordLayerMotion(pos, wStart, wEnd, allUpMs, releaseEndMs)
+            assertEquals("word lift at $pos", 0.70f, wm.liftDp, 0.0001f)
+            assertEquals("word scale at $pos", 1f, wm.scale, 0.0001f)
+            for (i in 0 until charCount) {
+                val lm = com.mochy.android.ui.components.computeLetterLayerMotion(pos, wStart, wEnd, charStarts[i], charEnds[i], allUpMs, releaseEndMs)
+                assertEquals("letter $i lift at $pos", 0.45f, lm.liftDp, 0.0001f)
+                assertEquals("letter $i scale at $pos", 1f, lm.scale, 0.0001f)
+                assertEquals("combined rest at $pos", 1.15f, wm.liftDp + lm.liftDp, 0.0001f)
+                assertEquals("combined scale at $pos", 1f, wm.scale * lm.scale, 0.0001f)
+            }
+        }
+
+        // Long 7-letter word ("Goodbye", 4800 ms) releases over 1250ms after allUpMs, strictly inside wordEnd + 2100ms.
+        val gStart = 5_000.0
+        val gDur = 4_800.0
+        val gEnd = gStart + gDur
+        val gCharDur = gDur / 7.0
+        val gLastStart = gStart + 6.0 * gCharDur
+        val gLastTraceEnd = minOf(gLastStart + maxOf(gCharDur + (gCharDur * 1.00).coerceAtMost(500.0), 950.0), gEnd + 650.0)
+        val gAllUp = maxOf(gEnd, gLastTraceEnd)
+        val gReleaseEnd = com.mochy.android.ui.components.computeWordHoldReleaseEndMs(gStart, gEnd, gAllUp)
+        assertEquals(gAllUp + 1_250.0, gReleaseEnd, 0.0001)
+        assertTrue("Goodbye releaseEnd ($gReleaseEnd) strictly inside gEnd + 2100ms", gReleaseEnd < gEnd + 2_100.0)
+        assertEquals(0.45f, com.mochy.android.ui.components.computeLetterLayerMotion(gReleaseEnd, gStart, gEnd, gStart, gStart + gCharDur, gAllUp, gReleaseEnd).liftDp, 0.0001f)
+
+        // Smooth continuity across start, c0Done, wordEndMs, allUpMs, and releaseEndMs on BOTH layers.
+        for (boundary in listOf(wStart, wStart + 950.0, wEnd, allUpMs, releaseEndMs)) {
+            val before = com.mochy.android.ui.components.computeWordLayerMotion(boundary - 0.5, wStart, wEnd, allUpMs, releaseEndMs)
+            val at = com.mochy.android.ui.components.computeWordLayerMotion(boundary, wStart, wEnd, allUpMs, releaseEndMs)
+            val after = com.mochy.android.ui.components.computeWordLayerMotion(boundary + 0.5, wStart, wEnd, allUpMs, releaseEndMs)
+            assertTrue("word lift jump at $boundary: ${before.liftDp} -> ${at.liftDp} -> ${after.liftDp}",
+                kotlin.math.abs(at.liftDp - before.liftDp) < 0.01f && kotlin.math.abs(after.liftDp - at.liftDp) < 0.01f)
+            assertTrue("word scale jump at $boundary: ${before.scale} -> ${at.scale} -> ${after.scale}",
+                kotlin.math.abs(at.scale - before.scale) < 0.002f && kotlin.math.abs(after.scale - at.scale) < 0.002f)
+        }
+        for (boundary in listOf(wStart, c0DoneMs, wEnd, allUpMs, releaseEndMs)) {
+            val before = com.mochy.android.ui.components.computeLetterMotion(boundary - 0.5, wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs)
+            val at = com.mochy.android.ui.components.computeLetterMotion(boundary, wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs)
+            val after = com.mochy.android.ui.components.computeLetterMotion(boundary + 0.5, wStart, wEnd, charStarts[0], charEnds[0], allUpMs, releaseEndMs)
+            assertTrue("letter lift jump at $boundary: ${before.liftDp} -> ${at.liftDp} -> ${after.liftDp}",
+                kotlin.math.abs(at.liftDp - before.liftDp) < 0.01f && kotlin.math.abs(after.liftDp - at.liftDp) < 0.01f)
+            assertTrue("letter scale jump at $boundary: ${before.scale} -> ${at.scale} -> ${after.scale}",
+                kotlin.math.abs(at.scale - before.scale) < 0.002f && kotlin.math.abs(after.scale - at.scale) < 0.002f)
+        }
+    }
 }
